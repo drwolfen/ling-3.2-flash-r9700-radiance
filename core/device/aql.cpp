@@ -1700,6 +1700,30 @@ int host_wait(hsa_signal_t sig) {
             device_set_error("a host wait on a signal that raises no interrupt");
             return RAD_E_DEVICE;
         }
+        static const int64_t spin_us = []() -> int64_t {
+            const char* e = std::getenv("RADIANCE_HOST_WAIT_SPIN_US");
+            if (!e || !*e) return 150;
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (*end != '\0' || v <= 0) return 0;
+            return std::min<int64_t>(v, 5000);
+        }();
+        if (spin_us > 0) {
+            const auto t0 = std::chrono::steady_clock::now();
+            int iter = 0;
+            while (hsa_signal_load_scacquire(sig) != 0) {
+                if (G().faulted.load(std::memory_order_acquire)) return RAD_E_DEVICE;
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#endif
+                if ((++iter & 63) == 0) {
+                    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - t0).count();
+                    if (us >= spin_us) break;
+                }
+            }
+            if (hsa_signal_load_scacquire(sig) == 0) return RAD_OK;
+        }
         Stall st("a synchronisation");
         kfd_event_data ev[2] = {};
         ev[0].event_id = reinterpret_cast<const amd_signal_t*>(sig.handle)->event_id;
@@ -4640,7 +4664,15 @@ void prefer_numa_node(void* p, int64_t len, int node) {
     if (node < 0 || node >= kMaxNodes) return;
     unsigned long mask[kMaxNodes / kBits] = {};
     mask[node / kBits] |= 1ul << (node % kBits);
-    constexpr int kMpolPreferred = 1, kMpolStaticNodes = 1 << 15;
+    constexpr int kMpolPreferred = 1, kMpolBind = 2, kMpolStaticNodes = 1 << 15;
+    static const bool strict_bind = [] {
+        const char* e = std::getenv("RADIANCE_PLE_NUMA_THP");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    if (strict_bind &&
+        ::syscall(SYS_mbind, p, (unsigned long)len, kMpolBind | kMpolStaticNodes, mask,
+                  (unsigned long)kMaxNodes + 1, 0u) == 0)
+        return;
     if (::syscall(SYS_mbind, p, (unsigned long)len, kMpolPreferred | kMpolStaticNodes, mask,
                   (unsigned long)kMaxNodes + 1, 0u) == 0)
         return;
@@ -4697,14 +4729,26 @@ const char* hsa_why(hsa_status_t st) {
  * gains nothing, the driver serialises them. Small ranges are not worth a thread. */
 void prefault(char* p, int64_t len) {
     constexpr int64_t kMin = (int64_t)16 << 20;
-    constexpr int kThreads = 4;
     if (len < kMin) return;
-    const int64_t per = align_up((len + kThreads - 1) / kThreads, (int64_t)RAD_ALIGN_POOL);
+    static const bool opt = [] {
+        const char* e = std::getenv("RADIANCE_PLE_NUMA_THP");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    const int n_threads = (opt && len >= ((int64_t)256 << 20))
+        ? std::min(24, std::max(4, (int)std::thread::hardware_concurrency()))
+        : 4;
+    const int64_t per = align_up((len + n_threads - 1) / n_threads, (int64_t)RAD_ALIGN_POOL);
     auto touch = [p, len](int64_t lo, int64_t hi) {
-        for (int64_t o = lo; o < std::min(hi, len); o += 4096) ((volatile char*)p)[o] = 0;
+        const int64_t end = std::min(hi, len);
+        if (lo >= end) return;
+#ifdef MADV_POPULATE_WRITE
+        if (opt && ::madvise(p + lo, (size_t)(end - lo), MADV_POPULATE_WRITE) == 0) return;
+#endif
+        for (int64_t o = lo; o < end; o += 4096) ((volatile char*)p)[o] = 0;
     };
-    std::thread th[kThreads - 1];
-    for (int t = 1; t < kThreads; ++t) th[t - 1] = std::thread(touch, t * per, (t + 1) * per);
+    std::vector<std::thread> th;
+    th.reserve((size_t)(n_threads - 1));
+    for (int t = 1; t < n_threads; ++t) th.emplace_back(touch, t * per, (t + 1) * per);
     touch(0, per);
     for (std::thread& x : th) if (x.joinable()) x.join();
 }
@@ -5153,6 +5197,29 @@ int aql_vmem_device_of(const void* addr, int* dev) {
     if (d < 0) return RAD_E_NOTFOUND;
     *dev = d;
     return RAD_OK;
+}
+
+std::string aql_foreign_holders(int ord) {
+    if (!aql::G().ok || ord < 0 || ord >= (int)aql::G().dev.size()) return std::string();
+    const uint32_t id = aql::G().dev[(size_t)ord].kfd_id;
+    std::vector<std::pair<int64_t, long>> held;
+    if (DIR* d = opendir("/sys/class/kfd/kfd/proc")) {
+        while (dirent* e = readdir(d)) {
+            char* end = nullptr;
+            const long pid = std::strtol(e->d_name, &end, 10);
+            if (end == e->d_name || *end) continue;
+            char path[128];
+            std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/proc/%ld/vram_%u", pid, id);
+            FILE* f = std::fopen(path, "r");
+            if (!f) continue;
+            long long v = 0;
+            if (std::fscanf(f, "%lld", &v) == 1 && v > 0) held.push_back({ (int64_t)v, pid });
+            std::fclose(f);
+        }
+        closedir(d);
+    }
+    if (held.size() <= 1) return std::string();
+    return card_holders(ord);
 }
 
 }  // namespace rad

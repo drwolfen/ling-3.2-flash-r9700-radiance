@@ -863,6 +863,7 @@ int64_t dev_page_fill_host(int owner, int64_t max_bytes);
 /* Bytes backed by every VMem in the process, for Engine::start's receipt. VMem commits bypass the
  * rad_dev_alloc ledger, so without this the engine's accounting would miss the elastic pools. */
 int64_t rad_dev_vmem_committed(void);
+std::string rad_dev_foreign_holders(int ord);
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 /* Null when the build has HIP but the machine shows no device, so a machine with ROCm installed
@@ -880,6 +881,7 @@ int     aql_force_host_kargs(void);
  * build's exported symbols and see every dlopen'ed plugin's device code, card or not. Serves as
  * the host backend's code_mark in a HIP build. */
 size_t  aql_code_registered(void);
+std::string aql_foreign_holders(int ord);
 #endif
 
 /* ------------------------------------------------------------------ the error slot */

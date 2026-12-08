@@ -14,6 +14,7 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace rad {
 
@@ -43,12 +44,18 @@ public:
     /* A step of `rows` query rows took `ms`. Nonsense is not a sample. */
     void sample(int64_t rows, double ms) {
         if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
+        static const bool rec_v2 = [] {
+            const char* e = std::getenv("RADIANCE_SPEC_RECOVERY_V2");
+            return e && e[0] == '1';
+        }();
         const int k = key(rows);
         double&  m = ms_[k];
         double&  r = r_[k];
         int64_t& n = n_[k];
+        if (rec_v2 && n >= 1 && n < kClipAfter && ms > 1.5 * m) ms = 1.5 * m;
         if (n >= kClipAfter && ms > kOutlier * m) ms = kOutlier * m;
-        const double w = std::fmax(1.0 - std::exp2(-1.0 / kHalfLife), 1.0 / (double)(n + 1));
+        double w = std::fmax(1.0 - std::exp2(-1.0 / kHalfLife), 1.0 / (double)(n + 1));
+        if (rec_v2 && n >= kClipAfter && ms < 0.9 * m) w = std::fmax(0.30, w);
         m = n ? m + w * (ms - m) : ms;
         r = n ? r + w * ((double)rows - r) : (double)rows;
         ++n;
