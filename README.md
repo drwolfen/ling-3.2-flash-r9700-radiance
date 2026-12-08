@@ -23,21 +23,21 @@ Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radia
 For maximum intelligence and runaway reasoning-loop suppression on long multi-turn agentic sessions, the production `radiance.yaml` profile sets:
 
 - **Bit-exact TP wire:** `tp-wire: exact` (removes lossy `wht6` quantization on prefill / large-batch all-reduces).
-- **Highest Qwen4 reasoning tier + soft budget:** `reasoning-effort: xhigh`, `reasoning-effort-map: high=xhigh`, `thinking-token-budget: 12288` (prevents unbounded `<think>` spirals from exhausting `max_tokens` before emitting tool calls/answers).
-- **DRY + Penalty + Min-P sampling defaults:** `temp: 1.0`, `top-p: 0.95`, `top-k: 20`, `min-p: 0.01`, `presence-penalty: 0.25`, `repeat-last-n: 128`, `dry-multiplier: 0.8`, `dry-base: 1.75`, `dry-allowed-length: 3`, `dry-penalty-last-n: 2048`, `dry-sequence-breakers: [":","\""]` (excludes `\n` and `*` from breakers so multi-line reasoning mantras and markdown filler phrases receive exponential DRY penalties).
+- **Highest Qwen4 reasoning tier + soft budget:** `reasoning-effort-map: high=xhigh` (paired with client `reasoning_effort: xhigh`; omitted as an unconditional server default so `enable_thinking: false` requests never trigger a Jinja HTTP 400 conflict) and `thinking-token-budget: 12288` (prevents unbounded `<think>` spirals from exhausting `max_tokens` before emitting tool calls/answers).
+- **DRY + Penalty + Min-P sampling defaults:** `temp: 1.0`, `top-p: 0.95`, `top-k: 20`, `min-p: 0.01`, `presence-penalty: 0.35`, `repeat-last-n: 128`, `dry-multiplier: 0.5`, `dry-base: 1.75`, `dry-allowed-length: 4`, `dry-penalty-last-n: 2048`, `dry-sequence-breakers: ["\n",":","\"","<",">","="]` (retains `\n`, `<`, `>`, `=` XML tag breakers so parallel `<tool_call>` emission stays intact while suppressing repetitive reasoning loops and filler mantras).
 
 ### Verified Benchmarks (`v2.0.0` vs `v1.2.0`, Dual R9700 `gfx1201`, 235 W cap)
 
-| Metric | `v2.0.0` (Rust Host + Pass 2) | `v1.2.0` (`d=3`, `QSA_NT=0`) | `v1.2.0` Baseline |
-|---|---|---|---|
-| **Cold model load / 248K GBNF vocab index** | **18.012 s / 78–83 ms** | — | 18.651 s / 90–98 ms (`v120_final`) |
-| **Single-stream decode (`c1`)** | 298.24 tok/s (**279.7** `cardclock`) | **320.06 tok/s** | 302.65 tok/s (`269.4` `cardclock`) |
-| **4-stream decode (`c4`)** | **661.61 tok/s** (`165.40`/s) | **670.26 tok/s** (`167.57`/s) | 662.08 tok/s (`165.52`/s) |
-| **Prefill (`4K / 16K / 64K`)** | **11,207 / 12,273 / 12,173 tok/s** | — | 11,602 / 12,326 / 12,064 tok/s |
-| **Prefill (`250K` cold / warm)** | **11,324.3 tok/s / 0.229 s** | 11,302.7 tok/s / 0.248 s | 11,006.2 tok/s / 0.238 s |
-| **KLD vs BF16 (`1,157` pos)** | **0.018040 mean** (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) |
-| **CPU host paths (`chain_block_hash` / `lanczos` / BPE no-norm)** | **0.38–0.39 ns/tok / 6.8–7.1 ms / 75.2–77.2 MB/s** | — | 0.86 ns/tok / 13.1 ms / 53.1 MB/s |
-| **Checks (`Cargo` / `ISA` / `CTest` / `ELF` / `autodiagnose` / 5-func)** | 176 / 0 / 253 / 0 / 4/4 / PASS | — | — / — / 253 / 0 / 4/4 / PASS |
+| Metric | `v2.0.0` (Rust Host + Pass 2) | `v2.0.0` Smart (`exact` + DRY) | `v1.2.0` (`d=3`, `QSA_NT=0`) | `v1.2.0` Baseline |
+|---|---|---|---|---|
+| **Cold model load / 248K GBNF vocab index** | **18.012 s / 78–83 ms** | **17.9 s** | — | 18.651 s / 90–98 ms (`v120_final`) |
+| **Single-stream decode (`c1`)** | 298.24 tok/s (**279.7** `cardclock`) | 292.61 tok/s (**282.4** eng / **278.4** win) | **320.06 tok/s** | 302.65 tok/s (`269.4` `cardclock`) |
+| **4-stream decode (`c4`)** | **661.61 tok/s** (`165.40`/s) | 563.43 tok/s (**593.9** eng / **592.4** win) | **670.26 tok/s** (`167.57`/s) | 662.08 tok/s (`165.52`/s) |
+| **Prefill (`4K / 16K / 64K`)** | **11,207 / 12,273 / 12,173 tok/s** | 10,104 / 11,004 / 10,891 tok/s | — | 11,602 / 12,326 / 12,064 tok/s |
+| **Prefill (`250K` cold / warm)** | **11,324.3 tok/s / 0.229 s** | 10,203.0 tok/s / 0.255 s | 11,302.7 tok/s / 0.248 s | 11,006.2 tok/s / 0.238 s |
+| **KLD vs BF16 (`1,157` pos)** | **0.018040 mean** (`96.456%` top-1) | `exact` wire (**0** `LOSSY` steps) | 0.018040 mean (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) |
+| **CPU host paths (`chain_block_hash` / `lanczos` / BPE no-norm)** | **0.38–0.39 ns/tok / 6.8–7.1 ms / 75.2–77.2 MB/s** | same (`v2.0.0` binary) | — | 0.86 ns/tok / 13.1 ms / 53.1 MB/s |
+| **Checks (`Cargo` / `ISA` / `CTest` / `ELF` / `autodiagnose` / 5-func)** | 176 / 0 / 253 / 0 / 4/4 / PASS | `5/5` + `enable_thinking=false` + NYT parallel XML + Hermes E2E | — | — / — / 253 / 0 / 4/4 / PASS |
 
 ### Model Format & Quality vs BF16
 
