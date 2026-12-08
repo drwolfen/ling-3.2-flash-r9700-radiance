@@ -1,8 +1,9 @@
 # qwen4-35b-a3b-r9700-radiance (v1.2.0)
 
-Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (`v2.6.0`) tuned for **Qwen4-35B-A3B Uncensored** (`AtomicChat/qwen4-35b-a3b-uncensored`) on **dual AMD Radeon AI PRO R9700 (`gfx1201`, 64 GiB VRAM)** + dual Xeon Platinum 8160 AVX-512 hosts over PCIe 3.0 x16.
+Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (`v2.6.0`) tuned for **Qwen4-35B-A3B Uncensored** ([`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`bf16/`)](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main/bf16)) on **dual AMD Radeon AI PRO R9700 (`gfx1201`, 64 GiB VRAM)** + dual Xeon Platinum 8160 AVX-512 hosts over PCIe 3.0 x16.
 
-- **Pre-built Docker image:** `ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0` (`:latest`)
+- **Pre-built model weights (Hugging Face):** [`Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ) ([`qwen4-35b-a3b-uncensored-iq8r-df2.rad`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ/resolve/main/qwen4-35b-a3b-uncensored-iq8r-df2.rad) DFlash2 & [`qwen4-35b-a3b-uncensored-iq8r-mtp.rad`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ/resolve/main/qwen4-35b-a3b-uncensored-iq8r-mtp.rad) MTP)
+- **Pre-built Docker image (GHCR):** `ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0` (`:latest`)
 - **Quantization recipe:** [`data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe`](data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe) (`54.22 GiB` with DFlash2 drafter; PLE n-gram `0x3ba8` pinned in NUMA-0 host RAM `19.07 GiB`; trunk + experts 100% VRAM-resident `17.98 GiB/card`; `10.73 GiB/card` `i8` KV = `1,936,388` tokens = `3.7` full `512K` sessions)
 - **Release changelog:** [`CHANGELOG.md`](CHANGELOG.md)
 - **Audits:** [`docs/AFFINITY_PORT_AUDIT.md`](docs/AFFINITY_PORT_AUDIT.md) · [`docs/PEER_ENGINES_AUDIT.md`](docs/PEER_ENGINES_AUDIT.md)
@@ -20,9 +21,10 @@ Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radia
 
 ### Model Format & Quality vs BF16
 
-**Container & on-disk artifacts:** Self-contained Radiance **`RAD2`** (`qwen4exp`, little-endian) containers built from `AtomicChat/Qwen4-35B-A3B-Uncensored-BF16`:
-- **Active serving file:** `qwen4-35b-a3b-uncensored-iq8r-df2.rad` (`54.23 GiB` container / `54.22 GiB` weight payload, `21,685` tensors, bundled DFlash2 drafter)
-- **Other local variants:** `qwen4-35b-a3b-uncensored-iq8r-mtp.rad` (`55 GiB` on disk, MTP variant) and `qwen4-35b-a3b-uncensored-bf16-mtp.rad` (`106 GiB` on disk, unquantised BF16 reference)
+**Container & on-disk artifacts:** Self-contained Radiance **`RAD2`** (`qwen4exp`, little-endian) containers built from [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`bf16/`)](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main/bf16), published at [`Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ):
+- **Active serving file (DFlash2):** [`qwen4-35b-a3b-uncensored-iq8r-df2.rad`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ/resolve/main/qwen4-35b-a3b-uncensored-iq8r-df2.rad) (`54.23 GiB` container / `54.22 GiB` weight payload, `21,685` tensors, bundled DFlash2 drafter)
+- **MTP variant:** [`qwen4-35b-a3b-uncensored-iq8r-mtp.rad`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ/resolve/main/qwen4-35b-a3b-uncensored-iq8r-mtp.rad) (`54.55 GiB` container, native `blk.40` MTP head)
+- **Local BF16 reference (not re-uploaded; build from `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` `bf16/` via `rad-convert`):** `qwen4-35b-a3b-uncensored-bf16-mtp.rad` (`106 GiB` on disk)
 
 **Tensor encoding breakdown (`IQ8R-HQ` via [`rad-info`](docs/TOOLS.md) + [`qwen4-35b-a3b-uncensored-iq8r-hq.recipe`](data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe)):**
 
@@ -58,14 +60,60 @@ Per-domain breakdown (`IQ8R-HQ` + `i8` KV, exact wire):
 
 ### Quick Start (`v1.2.0`)
 
+#### 1. Download the pre-quantized `.rad` container & config from Hugging Face
+
+```sh
+pip install -U huggingface_hub
+mkdir -p /mnt/fast-storage/Qwen4-35B-A3B-Uncensored-rad
+
+# Recommended: DFlash2 container (54.23 GiB) + config + checksums
+hf download Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ \
+  qwen4-35b-a3b-uncensored-iq8r-df2.rad \
+  radiance.yaml \
+  SHA256SUMS \
+  --local-dir /mnt/fast-storage/Qwen4-35B-A3B-Uncensored-rad
+
+# Optional: also download the native MTP variant (54.55 GiB)
+# hf download Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ \
+#   qwen4-35b-a3b-uncensored-iq8r-mtp.rad --local-dir /mnt/fast-storage/Qwen4-35B-A3B-Uncensored-rad
+```
+
+Verify file integrity before booting:
+
+```sh
+cd /mnt/fast-storage/Qwen4-35B-A3B-Uncensored-rad
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+#### 2. Pull the tuned image & launch on dual R9700 (`gfx1201`) GPUs
+
+Check your `video` and `render` group GIDs (`getent group video render | cut -d: -f3` — `44` and `992` on Ubuntu 24.04) and verify no other container holds `/dev/kfd` (`ls -A /sys/class/kfd/kfd/proc/` should be empty):
+
 ```sh
 docker pull ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0
+
 docker run -d --name qwen4-radiance \
-  --device=/dev/kfd --device=/dev/dri --group-add 44 --group-add 992 \
-  --ipc=host --ulimit memlock=-1 --security-opt seccomp=unconfined --cpuset-cpus=0-95 \
-  -e GPU_MAX_HW_QUEUES=1 -e RADIANCE_SPEC_RECOVERY_V2=1 -e RADIANCE_QSA_SCORE_NT=0 \
-  -p 8000:8000 -v /mnt/fast-storage/Qwen4-35B-A3B-Uncensored-rad:/models \
-  ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0 --config /models/radiance.yaml
+  --device=/dev/kfd --device=/dev/dri \
+  --group-add 44 --group-add 992 \
+  --ipc=host --ulimit memlock=-1 \
+  --security-opt seccomp=unconfined \
+  --cpuset-cpus=0-95 \
+  -e GPU_MAX_HW_QUEUES=1 \
+  -e RADIANCE_SPEC_RECOVERY_V2=1 \
+  -e RADIANCE_QSA_SCORE_NT=0 \
+  -p 8000:8000 \
+  -v /mnt/fast-storage/Qwen4-35B-A3B-Uncensored-rad:/models \
+  ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0 \
+  --config /models/radiance.yaml
+```
+
+#### 3. Verify the live endpoint (~18 s cold load)
+
+```sh
+curl -sf http://127.0.0.1:8000/v1/models
+curl -sf http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b-uncensored","messages":[{"role":"user","content":"Compute 17 * 23."}],"max_tokens":128}'
 ```
 
 On this host, swap between `qwen4-radiance.service` and `deepseek-v41-affinity.service` safely (with KFD wait and Hermes config sync) via `~/.local/bin/switch-heavy-engine.sh {status|qwen4|affinity}`.
