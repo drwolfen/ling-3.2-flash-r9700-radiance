@@ -11,6 +11,7 @@ namespace mm {
 namespace {
 
 const int32_t kRates[] = { 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000 };
+#ifndef RAD_WITH_RUST
 /* The sinc's zero crossings either side of an output sample, at the lower of the two rates. */
 constexpr double kLobes = 16.0;
 /* The cut-off as a fraction of the lower Nyquist frequency, and the Kaiser window's shape: about
@@ -30,6 +31,7 @@ double bessel_i0(double x) {
     }
     return sum;
 }
+#endif
 
 }  /* namespace */
 
@@ -46,6 +48,36 @@ std::string Resampler::rates() {
     return s;
 }
 
+#ifdef RAD_WITH_RUST
+Resampler::Resampler(int32_t from, int32_t to) : r_(rad_rust_resampler_new(from, to)) {}
+
+Resampler::~Resampler() {
+    if (r_) {
+        rad_rust_resampler_free(r_);
+        r_ = nullptr;
+    }
+}
+
+void Resampler::reset() {
+    if (r_) rad_rust_resampler_reset(r_);
+}
+
+void Resampler::push(const float* in, size_t n, std::vector<float>* out) {
+    if (!r_ || !out || n == 0 || !in) return;
+    const size_t cap = n * 6 + 256;
+    std::vector<float> tmp(cap);
+    const size_t got = rad_rust_resampler_push(r_, in, n, tmp.data(), cap);
+    out->insert(out->end(), tmp.begin(), tmp.begin() + (std::ptrdiff_t)got);
+}
+
+void Resampler::flush(std::vector<float>* out) {
+    if (!r_ || !out) return;
+    constexpr size_t kFlushCap = 4096;
+    std::vector<float> tmp(kFlushCap);
+    const size_t got = rad_rust_resampler_flush(r_, tmp.data(), kFlushCap);
+    out->insert(out->end(), tmp.begin(), tmp.begin() + (std::ptrdiff_t)got);
+}
+#else
 Resampler::Resampler(int32_t from, int32_t to) {
     const int32_t g = std::gcd(from, to);
     up_ = to / g;
@@ -126,6 +158,8 @@ void Resampler::flush(std::vector<float>* out) {
     }
     reset();
 }
+
+#endif
 
 }  /* namespace mm */
 }  /* namespace rad */

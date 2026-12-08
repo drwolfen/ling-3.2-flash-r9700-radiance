@@ -38,6 +38,35 @@ list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp
 add_library(rad_core STATIC ${RAD_CORE_SRC})
 target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads)
 
+if(RAD_RUST)
+  find_program(RAD_CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" /usr/local/cargo/bin ENV CARGO_HOME REQUIRED)
+  set(RAD_RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/rust-target")
+  set(RAD_RUST_LIB "${CMAKE_BINARY_DIR}/librad_rust.a")
+  set(RAD_RUST_OFFLINE_FLAG "")
+  if(RAD_RUST_OFFLINE)
+    set(RAD_RUST_OFFLINE_FLAG "--offline")
+  endif()
+  file(GLOB_RECURSE RAD_RUST_SRCS CONFIGURE_DEPENDS
+       "${CMAKE_SOURCE_DIR}/Cargo.toml"
+       "${CMAKE_SOURCE_DIR}/Cargo.lock"
+       "${CMAKE_SOURCE_DIR}/crates/*/Cargo.toml"
+       "${CMAKE_SOURCE_DIR}/crates/*/src/*.rs")
+  add_custom_command(
+    OUTPUT "${RAD_RUST_LIB}"
+    COMMAND ${RAD_CARGO} build --release ${RAD_RUST_OFFLINE_FLAG}
+            --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml"
+            --target-dir "${RAD_RUST_TARGET_DIR}"
+            -p rad-ffi
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${RAD_RUST_TARGET_DIR}/release/librad_rust.a"
+            "${RAD_RUST_LIB}"
+    DEPENDS ${RAD_RUST_SRCS}
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    COMMENT "Building Rust crates (librad_rust.a)"
+    VERBATIM)
+  add_custom_target(rad_rust_build DEPENDS "${RAD_RUST_LIB}")
+endif()
+
 add_library(rad_simd STATIC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp)
 target_include_directories(rad_simd PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
                                            ${CMAKE_SOURCE_DIR}/abi)
@@ -45,10 +74,22 @@ set_property(TARGET rad_simd PROPERTY POSITION_INDEPENDENT_CODE ON)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   target_compile_definitions(rad_simd PRIVATE RAD_SIMD_HAVE_X86_LEVELS=1)
 endif()
-include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
-rad_simd_level_objects(rad_simd ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp RAD_SIMD_OBJS
-  INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/abi)
-target_sources(rad_simd PRIVATE ${RAD_SIMD_OBJS})
+if(RAD_RUST)
+  add_dependencies(rad_simd rad_rust_build)
+  target_compile_definitions(rad_simd PUBLIC RAD_WITH_RUST=1)
+  target_link_libraries(rad_simd PUBLIC "${RAD_RUST_LIB}" ${CMAKE_DL_LIBS} m pthread)
+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
+    rad_simd_level_objects(rad_simd ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp RAD_SIMD_OBJS
+      INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/abi)
+    target_sources(rad_simd PRIVATE ${RAD_SIMD_OBJS})
+  endif()
+else()
+  include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
+  rad_simd_level_objects(rad_simd ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp RAD_SIMD_OBJS
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/abi)
+  target_sources(rad_simd PRIVATE ${RAD_SIMD_OBJS})
+endif()
 target_link_libraries(rad_core PUBLIC rad_simd)
 
 # The ordered JSON DOM (util/json.h), its own small library for the same reason rad_simd is:

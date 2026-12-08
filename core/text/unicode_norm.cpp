@@ -1,10 +1,59 @@
 #include "text/unicode_norm.h"
 #include "llama/src/unicode.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <algorithm>
 
 namespace rad {
 
+#ifdef RAD_WITH_RUST
+static const RadRustNormTablesRef& rust_norm_tables() {
+    static const RadRustNormTablesRef t{
+        k_decomp_pool, k_decomp_pool_n,
+        k_decomp_rows, k_decomp_rows_n,
+        k_compose,     k_compose_n,
+        k_ccc,         k_ccc_n,
+    };
+    return t;
+}
+
+uint32_t unorm_ccc(uint32_t cpt) {
+    return rad_rust_unorm_ccc(k_ccc, k_ccc_n, cpt);
+}
+
+void unorm_decompose(std::vector<uint32_t>& cpts, bool compat) {
+    if (cpts.empty()) return;
+    std::vector<uint32_t> out(cpts.size() * 4 + 16);
+    size_t need = rad_rust_unorm_decompose(&rust_norm_tables(), cpts.data(), cpts.size(), compat,
+                                           out.data(), out.size());
+    if (need > out.size()) {
+        out.resize(need);
+        need = rad_rust_unorm_decompose(&rust_norm_tables(), cpts.data(), cpts.size(), compat,
+                                        out.data(), out.size());
+    }
+    out.resize(need);
+    cpts.swap(out);
+}
+
+void unorm_compose(std::vector<uint32_t>& cpts) {
+    if (cpts.empty()) return;
+    const size_t n = rad_rust_unorm_compose(&rust_norm_tables(), cpts.data(), cpts.size());
+    cpts.resize(n);
+}
+
+std::string unorm_utf8(const std::string& in, bool compat, bool compose) {
+    if (in.empty()) return in;
+    std::string out;
+    auto cb = +[](const uint8_t* p, size_t n, void* ctx) {
+        static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(p), n);
+    };
+    rad_rust_unorm_utf8(&rust_norm_tables(), reinterpret_cast<const uint8_t*>(in.data()),
+                        in.size(), compat, compose, cb, &out);
+    return out;
+}
+#else
 /* Hangul syllables are (de)composed arithmetically per UAX #15 instead of with 11172 table rows. */
 static constexpr uint32_t k_s_base = 0xAC00, k_l_base = 0x1100, k_v_base = 0x1161,
                           k_t_base = 0x11A7, k_l_count = 19, k_v_count = 21, k_t_count = 28,
@@ -140,5 +189,6 @@ std::string unorm_utf8(const std::string& in, bool compat, bool compose) {
     for (uint32_t c : cpts) out += unicode_cpt_to_utf8(c);
     return out;
 }
+#endif
 
 }  /* namespace rad */

@@ -6,6 +6,9 @@
  */
 #include "diag/diag.h"
 #include "rad_internal.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <cerrno>
 #include <cctype>
@@ -92,6 +95,11 @@ std::string hexid(const std::string& path) { return line(path); }
 /* The lowest and highest level of a pp_dpm_* table, "500-2350 MHz"; the levels are listed in
  * order, one a line, as "N: 2350Mhz *". */
 std::string dpm_range(const std::string& path) {
+#ifdef RAD_WITH_RUST
+    char buf[64];
+    const size_t n = rad_rust_diag_dpm_range(path.c_str(), buf, sizeof buf);
+    return n == 0 ? std::string() : std::string(buf, n < sizeof buf ? n : sizeof buf - 1);
+#else
     std::istringstream in(slurp(path));
     std::string l;
     long lo = -1, hi = -1;
@@ -105,6 +113,7 @@ std::string dpm_range(const std::string& path) {
     }
     if (lo < 0) return std::string();
     return fmt("%ld-%ld MHz", lo, hi);
+#endif
 }
 
 /* `pm`: whether the power-management files are read as well (collect's `managed`). */

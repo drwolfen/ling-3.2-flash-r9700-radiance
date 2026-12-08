@@ -1,6 +1,10 @@
 /* vram_budget.cpp -- the budget arithmetic and its printed report. See vram_budget.h for why a
  * derived budget does not violate §6. */
 #include "mem/vram_budget.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#include <cstddef>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -28,9 +32,13 @@ constexpr int64_t kDriverDrift = 16 * kMiB;
 /* One buffer of the prefill staging ring: a layer's share of the experts left off the card
  * (`off` of `experts`), the most one step can see, RAD_ALIGN_UNIT-aligned. */
 static int64_t stage_buffer(int64_t off, int64_t experts, int64_t layer_max) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_vram_budget_stage_buffer(off, experts, layer_max);
+#else
     const double f = (double)off / (double)experts;
     return ((int64_t)std::ceil(f * (double)layer_max) + RAD_ALIGN_UNIT - 1) / RAD_ALIGN_UNIT *
            RAD_ALIGN_UNIT;
+#endif
 }
 
 /* The fraction of the paged (context) part of the ceiling the cache backs. The ceiling also
@@ -562,6 +570,16 @@ int vram_budget_trial(const Config& cfg, const std::vector<VramFacts>& per_rank,
 
 RankSplit vram_budget_rank_split(int64_t common_weights_mib, int64_t common_kv_mib,
                                  int64_t need_kv_mib, int64_t weights_cap_bytes) {
+#ifdef RAD_WITH_RUST
+    const RadRustRankSplit r = rad_rust_vram_budget_rank_split(
+        common_weights_mib, common_kv_mib, need_kv_mib, weights_cap_bytes);
+    RankSplit s;
+    s.weights_mib  = r.weights_mib;
+    s.kv_mib       = r.kv_mib;
+    s.unusable_mib = r.unusable_mib;
+    s.resplit      = r.resplit;
+    return s;
+#else
     RankSplit s;
     s.weights_mib = common_weights_mib;
     s.kv_mib      = common_kv_mib;
@@ -576,10 +594,22 @@ RankSplit vram_budget_rank_split(int64_t common_weights_mib, int64_t common_kv_m
     s.unusable_mib = saved - (grown - common_weights_mib);
     s.resplit      = true;
     return s;
+#endif
 }
 
 RankStage vram_budget_rank_stage(int64_t weights_mib, int64_t statics, int64_t experts,
                                  int64_t layer_max, int64_t pool_room_mib) {
+#ifdef RAD_WITH_RUST
+    const RadRustRankStage r = rad_rust_vram_budget_rank_stage(
+        weights_mib, statics, experts, layer_max, pool_room_mib);
+    RankStage st;
+    st.stage       = r.stage;
+    st.weights_mib = r.weights_mib;
+    st.pool_mib    = r.pool_mib;
+    st.off_card    = r.off_card;
+    st.no_room     = r.no_room;
+    return st;
+#else
     RankStage st;
     st.weights_mib = weights_mib;
     if (experts <= 0 || layer_max <= 0) return st;
@@ -597,11 +627,19 @@ RankStage vram_budget_rank_stage(int64_t weights_mib, int64_t statics, int64_t e
     st.weights_mib = weights_mib - cut;
     st.pool_mib    = cut;
     return st;
+#endif
 }
 
 /* What a fleet grants against (docs/MULTIMODEL.md §6.3): the same fixed terms resolve() charges,
  * plus the floor or the ceiling of the two elastic shares. */
 void vram_budget_need(const std::vector<VramFacts>& per_rank, int64_t* need, int64_t* want) {
+#ifdef RAD_WITH_RUST
+    static_assert(sizeof(VramFacts) == sizeof(RadRustVramFacts), "VramFacts layout mismatch");
+    static_assert(offsetof(VramFacts, host_pinned) == offsetof(RadRustVramFacts, host_pinned),
+                  "VramFacts field offset mismatch");
+    rad_rust_vram_budget_need(reinterpret_cast<const RadRustVramFacts*>(per_rank.data()),
+                              per_rank.size(), need, want);
+#else
     int64_t arena = 0, staging = 0, prefetch = 0, queues = 0, statics = 0, floor = 0, kv_one = 0,
             experts = 0, kv_ceiling = 0, host_pinned = 0;
     for (const VramFacts& f : per_rank) {
@@ -620,6 +658,7 @@ void vram_budget_need(const std::vector<VramFacts>& per_rank, int64_t* need, int
     /* MiB of rounding on each pool, as resolve() rounds them up out of the claim. */
     *need = fixed + std::min(floor, experts) + kv_one + 2 * kMiB;
     *want = fixed + experts + std::max(kv_ceiling, kv_one) + 2 * kMiB;
+#endif
 }
 
 bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64_t total_host_mib,

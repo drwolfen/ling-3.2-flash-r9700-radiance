@@ -2,6 +2,9 @@
 #include "table_copy.h"
 
 #include "../rad_internal.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -20,6 +23,13 @@
 namespace rad {
 
 int table_copy_check(const uint8_t* src, int64_t n, const uint8_t* buf, std::string* why) {
+#ifdef RAD_WITH_RUST
+    if (!why || !src || !buf || n <= 0) return RAD_E_INVAL;
+    char wbuf[512] = "";
+    const int32_t rc = rad_rust_table_copy_check(src, n, buf, wbuf, sizeof wbuf);
+    if (rc != RAD_OK && wbuf[0]) *why = wbuf;
+    return (int)rc;
+#else
     if (!why || !src || !buf || n <= 0) return RAD_E_INVAL;
     const int64_t probe = std::min<int64_t>(n, 4096);
     bool same = std::memcmp(buf, src, (size_t)probe) == 0 &&
@@ -31,10 +41,19 @@ int table_copy_check(const uint8_t* src, int64_t n, const uint8_t* buf, std::str
         return RAD_E_IO;
     }
     return RAD_OK;
+#endif
 }
 
 int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
                     uint8_t* buf, std::string* why) {
+#ifdef RAD_WITH_RUST
+    if (!why || !src || !buf || n <= 0) return RAD_E_INVAL;
+    char wbuf[512] = "";
+    const int32_t rc = rad_rust_table_copy_fill(file.path(), file.fd(), src, n, foff, buf,
+                                                wbuf, sizeof wbuf);
+    if (rc != RAD_OK && wbuf[0]) *why = wbuf;
+    return (int)rc;
+#else
     if (!why || !src || !buf || n <= 0) return RAD_E_INVAL;
     const int64_t huge = (int64_t)2 << 20;
 
@@ -69,10 +88,26 @@ int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
         return RAD_E_IO;
     }
     return table_copy_check(src, n, buf, why);
+#endif
 }
 
 int table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
                     TableCopy* out, std::string* why) {
+#ifdef RAD_WITH_RUST
+    if (!out || !why || !src || n <= 0) return RAD_E_INVAL;
+    *out = TableCopy{};
+    RadRustTableCopy rc_out{};
+    char wbuf[512] = "";
+    const int32_t rc = rad_rust_table_copy_make(file.path(), file.fd(), src, n, foff, &rc_out,
+                                                wbuf, sizeof wbuf);
+    if (rc == RAD_OK) {
+        out->base = rc_out.base;
+        out->bytes = rc_out.bytes;
+    } else if (wbuf[0]) {
+        *why = wbuf;
+    }
+    return (int)rc;
+#else
     if (!out || !why || !src || n <= 0) return RAD_E_INVAL;
     *out = TableCopy{};
     const size_t huge = (size_t)2 << 20;
@@ -133,10 +168,29 @@ int table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
     out->base = m;
     out->bytes = sz;
     return RAD_OK;
+#endif
 }
 
 int table_file_open(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
                     const std::string& path, TableCopy* out, bool* filled, std::string* why) {
+#ifdef RAD_WITH_RUST
+    if (!out || !filled || !why || !src || n <= 0 || path.empty()) return RAD_E_INVAL;
+    *out = TableCopy{};
+    *filled = false;
+    RadRustTableCopy rc_out{};
+    bool f = false;
+    char wbuf[512] = "";
+    const int32_t rc = rad_rust_table_file_open(file.path(), file.fd(), src, n, foff,
+                                                path.c_str(), &rc_out, &f, wbuf, sizeof wbuf);
+    if (rc == RAD_OK) {
+        out->base = rc_out.base;
+        out->bytes = rc_out.bytes;
+        *filled = f;
+    } else if (wbuf[0]) {
+        *why = wbuf;
+    }
+    return (int)rc;
+#else
     if (!out || !filled || !why || !src || n <= 0 || path.empty()) return RAD_E_INVAL;
     *out = TableCopy{};
     *filled = false;
@@ -196,13 +250,21 @@ int table_file_open(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
     }
     *out = TableCopy{ m, (size_t)n };
     return RAD_OK;
+#endif
 }
 
 void table_copy_free(TableCopy* c) {
+#ifdef RAD_WITH_RUST
+    if (!c || !c->base) return;
+    RadRustTableCopy rc{ c->base, c->bytes };
+    rad_rust_table_copy_free(&rc);
+    *c = TableCopy{};
+#else
     if (!c || !c->base) return;
     ::munlock(c->base, c->bytes);
     ::munmap(c->base, c->bytes);
     *c = TableCopy{};
+#endif
 }
 
 }  /* namespace rad */

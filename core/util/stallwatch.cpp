@@ -2,6 +2,9 @@
 #include "util/stallwatch.h"
 
 #include "rad_internal.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +35,7 @@ std::string read_first_line(const std::string& path) {
     return s;
 }
 
+#ifndef RAD_WITH_RUST
 /* KFD ioctl numbers (type 'K') from <linux/kfd_ioctl.h>, listed by number because the build's
  * header can be older than the running driver. */
 const char* kfd_ioctl_name(unsigned nr) {
@@ -70,6 +74,7 @@ const char* syscall_name(long nr) {
     return nullptr;
 #endif
 }
+#endif
 
 bool is_ioctl(long nr) { return nr == SYS_ioctl; }
 
@@ -104,6 +109,7 @@ void install_stack_handler() {
     });
 }
 
+#ifndef RAD_WITH_RUST
 std::string stack_of(pid_t tid) {
     install_stack_handler();
     g_have.store(0, std::memory_order_relaxed);
@@ -123,6 +129,7 @@ std::string stack_of(pid_t tid) {
         s += (s.empty() ? "" : " ") + stall_module_offset((uintptr_t)g_frames[i]);
     return s;
 }
+#endif
 
 }  /* namespace */
 
@@ -158,6 +165,16 @@ std::string stall_module_offset(uintptr_t addr) {
 }
 
 std::string stall_decode_syscall(const std::string& line) {
+#ifdef RAD_WITH_RUST
+    std::string buf(512, '\0');
+    const size_t need = rad_rust_stall_decode_syscall(line.c_str(), buf.data(), buf.size());
+    if (need >= buf.size()) {
+        buf.resize(need + 1);
+        rad_rust_stall_decode_syscall(line.c_str(), buf.data(), buf.size());
+    }
+    buf.resize(need);
+    return buf;
+#else
     if (line.empty()) return "unknown";
     if (line == "running") return "running";
     std::istringstream in(line);
@@ -188,9 +205,20 @@ std::string stall_decode_syscall(const std::string& line) {
     }
     if (pc) s += ", called from " + stall_module_offset(pc);
     return s;
+#endif
 }
 
 std::string stall_describe_thread(pid_t tid, bool stack) {
+#ifdef RAD_WITH_RUST
+    std::string buf(2048, '\0');
+    const size_t need = rad_rust_stall_describe_thread((int32_t)tid, stack ? 1 : 0, buf.data(), buf.size());
+    if (need >= buf.size()) {
+        buf.resize(need + 1);
+        rad_rust_stall_describe_thread((int32_t)tid, stack ? 1 : 0, buf.data(), buf.size());
+    }
+    buf.resize(need);
+    return buf;
+#else
     const std::string dir = fmt("/proc/self/task/%d/", (int)tid);
     const std::string stat = read_first_line(dir + "stat");
     /* The state is the field after the parenthesised name, which may itself hold spaces. */
@@ -209,6 +237,7 @@ std::string stall_describe_thread(pid_t tid, bool stack) {
      * signal could end the wait early instead of restarting it. */
     if (stack && !is_ioctl(nr) && state != 'D') s += "\n    stack: " + stack_of(tid);
     return s;
+#endif
 }
 
 struct StallWatch::Impl {

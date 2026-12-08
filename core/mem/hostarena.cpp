@@ -16,10 +16,20 @@ int HostArena::open(int64_t slot_bytes, int64_t cap_bytes) {
     base_ = rad_dev_alloc(n * slot_bytes, RAD_MEM_HOST_PINNED);
     if (!base_) return RAD_E_NOMEM;
     slot_bytes_ = slot_bytes;
+#ifdef RAD_WITH_RUST
+    bm_ = rad_rust_host_arena_bitmap_new(n);
+    if (!bm_) {
+        rad_dev_free(base_, RAD_MEM_HOST_PINNED);
+        base_ = nullptr;
+        slot_bytes_ = 0;
+        return RAD_E_NOMEM;
+    }
+#else
     used_ = 0;
     cap_slots_ = n;
     cursor_ = 0;
     bits_.assign((size_t)((n + 63) / 64), 0ull);
+#endif
     return RAD_OK;
 }
 
@@ -27,16 +37,30 @@ void HostArena::close() {
     if (base_) rad_dev_free(base_, RAD_MEM_HOST_PINNED);
     base_ = nullptr;
     slot_bytes_ = 0;
+#ifdef RAD_WITH_RUST
+    if (bm_) {
+        rad_rust_host_arena_bitmap_free(bm_);
+        bm_ = nullptr;
+    }
+#else
     used_ = 0;
     cap_slots_ = 0;
     cursor_ = 0;
     bits_.clear();
+#endif
 }
 
 /* First free run at or after the cursor, wrapping once. A fully used word is skipped in one
  * compare, so a nearly full arena costs one bitmap scan. The cursor makes consecutive calls hand
  * out consecutive slots, so a batch transfers as one copy per run. */
 int32_t HostArena::alloc_run(int32_t want, int32_t* got) {
+#ifdef RAD_WITH_RUST
+    if (!base_ || !bm_) {
+        if (got) *got = 0;
+        return -1;
+    }
+    return rad_rust_host_arena_bitmap_alloc_run(bm_, want, got);
+#else
     *got = 0;
     if (want <= 0 || !base_ || full()) return -1;
     int64_t s = -1;
@@ -60,19 +84,25 @@ int32_t HostArena::alloc_run(int32_t want, int32_t* got) {
     cursor_ = s + n >= cap_slots_ ? 0 : s + n;
     *got = (int32_t)n;
     return (int32_t)s;
+#endif
 }
 
 void HostArena::free(int32_t slot) {
+#ifdef RAD_WITH_RUST
+    if (bm_) rad_rust_host_arena_bitmap_free_slot(bm_, slot);
+#else
     if (slot < 0 || slot >= cap_slots_) return;
     /* A double free is ignored so the used count, which `full` and the sessions view read, stays
      * correct. */
     if (!is_used(slot)) return;
     bits_[(size_t)(slot >> 6)] &= ~(1ull << (slot & 63));
     --used_;
+#endif
 }
 
 void* HostArena::at(int32_t slot) const {
-    if (!base_ || slot < 0 || slot >= cap_slots_) return nullptr;
+    const int64_t cap = capacity();
+    if (!base_ || slot < 0 || slot >= cap) return nullptr;
     return (char*)base_ + (int64_t)slot * slot_bytes_;
 }
 

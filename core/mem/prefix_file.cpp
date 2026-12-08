@@ -17,6 +17,9 @@
 #include "mem/prefix.h"
 
 #include "rad_internal.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -40,6 +43,9 @@ constexpr uint64_t kRestoredId = 1ull << 63;
  * constants over 64-bit words with a shift to mix the high bits down. It guards against a short or
  * damaged file, not an adversary. Writer and reader call it with the same record boundaries. */
 uint64_t sum64(uint64_t h, const void* p, size_t n) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_pcache_sum64(h, static_cast<const uint8_t*>(p), n);
+#else
     const unsigned char* b = static_cast<const unsigned char*>(p);
     for (; n >= 8; n -= 8, b += 8) {
         uint64_t w;
@@ -49,6 +55,7 @@ uint64_t sum64(uint64_t h, const void* p, size_t n) {
     }
     for (; n; --n, ++b) h = (h ^ *b) * 0x100000001b3ull;
     return h;
+#endif
 }
 
 struct Out {

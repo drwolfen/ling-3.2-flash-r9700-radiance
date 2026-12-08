@@ -1,4 +1,7 @@
 #include "text/gguf.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -70,6 +73,9 @@ const GgufDtype* gguf_dtype(uint32_t t) {
 }
 
 uint32_t gguf_to_rad_dtype(uint32_t t) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_gguf_to_rad_dtype(t);
+#else
     /* Block-quantised types are deliberately absent: a q4_K block reinterpreted as RAD_I4 would
      * load and compute, and be wrong. */
     switch (t) {
@@ -82,6 +88,7 @@ uint32_t gguf_to_rad_dtype(uint32_t t) {
         case 30: return RAD_BF16;
         default: return RAD_DT_INVALID;
     }
+#endif
 }
 
 /* ------------------------------------------------------------------ cursor */

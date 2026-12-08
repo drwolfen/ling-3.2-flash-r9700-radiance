@@ -18,6 +18,9 @@
  */
 #pragma once
 #include "../rad_internal.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +40,34 @@ public:
         uint64_t off = 0;
     };
 
+#ifdef RAD_WITH_RUST
+    WordScanner() = default;
+    ~WordScanner();
+    WordScanner(const WordScanner&) = delete;
+    WordScanner& operator=(const WordScanner&) = delete;
+    WordScanner(WordScanner&& o) noexcept : rust_(o.rust_), max_len_(o.max_len_) {
+        o.rust_ = nullptr;
+        o.max_len_ = 0;
+    }
+    WordScanner& operator=(WordScanner&& o) noexcept;
+
+    int build(const std::vector<std::string>& words, std::string* err);
+
+    bool     empty()   const { return max_len_ == 0; }
+    uint32_t max_len() const { return max_len_; }
+
+    uint64_t feed(State& st, const char* p, size_t n) const {
+        if (!rust_) { st.off += n; return npos; }
+        static_assert(sizeof(State) == sizeof(RadRustWordScannerState), "State size");
+        return rad_rust_word_scanner_feed(rust_, reinterpret_cast<RadRustWordScannerState*>(&st),
+                                          reinterpret_cast<const uint8_t*>(p), n);
+    }
+
+private:
+    RadRustWordScanner* rust_    = nullptr;
+    uint32_t            max_len_ = 0;
+};
+#else
     /* Compile `words`. Every word must be non-empty; RAD_E_INVAL names the first that is not.
      * An empty set builds a scanner that never matches. */
     int build(const std::vector<std::string>& words, std::string* err);
@@ -68,5 +99,6 @@ private:
     std::vector<uint32_t> next_{ 0u };      /* [state * ncls_ + class] -> state */
     std::vector<uint32_t> out_len_{ 0u };   /* longest word ending in the state, 0 for none */
 };
+#endif
 
 }  /* namespace rad */

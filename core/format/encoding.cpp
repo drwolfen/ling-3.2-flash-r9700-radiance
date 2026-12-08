@@ -2,6 +2,9 @@
  * abi/rad_encoding.h for what each plane means. */
 #include "encoding.h"
 #include "rad_plugin.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -27,6 +30,9 @@ void enc_view(const RadEncoding& e, int64_t rows, int64_t cols, const void* cons
 }
 
 void fwht_inplace(float* v, int64_t n) {
+#ifdef RAD_WITH_RUST
+    rad_rust_fwht_inplace_f32(v, n);
+#else
     for (int64_t h = 1; h < n; h <<= 1)
         for (int64_t i = 0; i < n; i += h << 1)
             for (int64_t j = i; j < i + h; ++j) {
@@ -34,6 +40,7 @@ void fwht_inplace(float* v, int64_t n) {
                 v[j] = a + b;
                 v[j + h] = a - b;
             }
+#endif
 }
 
 std::string enc_name(const RadEncoding& e) {

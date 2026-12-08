@@ -8,6 +8,9 @@
  * OS has not enabled ZMM state, and executing it then faults.
  */
 #include "util/simd.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <atomic>
 
@@ -80,6 +83,9 @@ const Table kTables[kLevels] = {
 }  /* namespace */
 
 int detect_level() {
+#ifdef RAD_WITH_RUST
+    return (int)rad_rust_simd_detect_level();
+#else
     static const int lvl = [] {
 #if defined(__x86_64__) && defined(RAD_SIMD_HAVE_X86_LEVELS)
         __builtin_cpu_init();
@@ -102,26 +108,38 @@ int detect_level() {
         return (int)kScalar;
     }();
     return lvl;
+#endif
 }
 
 namespace {
+#ifndef RAD_WITH_RUST
 /* The live level. Read on every call (one relaxed atomic load) so force_level takes effect for
  * the test that flips it between calls; production never writes it after static init. */
 std::atomic<int> g_level{ -1 };
+#endif
 
 const Table& live() {
+#ifdef RAD_WITH_RUST
+    int l = (int)rad_rust_simd_level();
+    if (l < 0 || l >= kLevels) l = kScalar;
+#else
     int l = g_level.load(std::memory_order_relaxed);
     if (l < 0) {
         l = detect_level();
         g_level.store(l, std::memory_order_relaxed);
     }
+#endif
     return kTables[l];
 }
 }  /* namespace */
 
 int level() {
+#ifdef RAD_WITH_RUST
+    return (int)rad_rust_simd_level();
+#else
     const int l = g_level.load(std::memory_order_relaxed);
     return l < 0 ? detect_level() : l;
+#endif
 }
 
 const char* level_name(int lvl) {
@@ -136,11 +154,15 @@ const char* level_name(int lvl) {
 }
 
 int force_level(int lvl) {
+#ifdef RAD_WITH_RUST
+    return (int)rad_rust_simd_force_level(lvl);
+#else
     const int top = detect_level();
     if (lvl > top) lvl = top;
     if (lvl < 0) lvl = 0;
     g_level.store(lvl, std::memory_order_relaxed);
     return lvl;
+#endif
 }
 
 int32_t max_i32(const int32_t* v, size_t n) { return live().max_i32(v, n); }

@@ -3,6 +3,9 @@
 
 #include "rad_internal.h"
 #include "rad_plugin.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 #include "text/tokenizer.h"
 
 #include "util/json.h"
@@ -31,9 +34,13 @@ constexpr const char* kFormat    = "radiance-kld-1";
 constexpr const char* kFormatTop = "radiance-kld-top-1";
 
 uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_kld_fnv1a(p, n, h);
+#else
     const auto* b = static_cast<const uint8_t*>(p);
     for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
     return h;
+#endif
 }
 
 bool pwrite_all(int fd, const void* p, size_t n, int64_t off) {
@@ -95,6 +102,7 @@ int worker_count() {
     return (int)std::clamp<unsigned>(h > 2 ? h - 2 : 1, 1, 32);
 }
 
+#ifndef RAD_WITH_RUST
 /* The q-quantile by linear interpolation between order statistics, numpy's default. */
 double quantile(const std::vector<float>& sorted, double q) {
     if (sorted.empty()) return 0.0;
@@ -103,6 +111,7 @@ double quantile(const std::vector<float>& sorted, double q) {
     if (i + 1 >= sorted.size()) return sorted.back();
     return sorted[i] + (x - (double)i) * (sorted[i + 1] - sorted[i]);
 }
+#endif
 
 struct Summary {
     int64_t n = 0;
@@ -111,6 +120,13 @@ struct Summary {
 };
 
 Summary summarise(std::vector<float> kl, int64_t top1, double nll_q, double nll_p) {
+#ifdef RAD_WITH_RUST
+    static_assert(sizeof(Summary) == sizeof(RadRustKldSummary), "Kld Summary layout mismatch");
+    const RadRustKldSummary r = rad_rust_kld_summarise(kl.data(), (int64_t)kl.size(), top1, nll_q, nll_p);
+    Summary s;
+    std::memcpy(&s, &r, sizeof s);
+    return s;
+#else
     Summary s;
     s.n = (int64_t)kl.size();
     if (!s.n) return s;
@@ -129,6 +145,7 @@ Summary summarise(std::vector<float> kl, int64_t top1, double nll_q, double nll_
     s.ppl_q  = std::exp(nll_q / (double)s.n);
     s.ppl_p  = std::exp(nll_p / (double)s.n);
     return s;
+#endif
 }
 
 json summary_json(const Summary& s) {
@@ -177,7 +194,9 @@ inline bool worse(const TopEntry& a, const TopEntry& b) {
     return x < -87.3f ? 0.0f : y * scale;
 
 inline float exp_le0(float x) { RAD_KLD_EXP_BODY }
+#ifndef RAD_WITH_RUST
 __attribute__((target("avx2,fma"), always_inline)) inline float exp_le0_avx2(float x) { RAD_KLD_EXP_BODY }
+#endif
 #undef RAD_KLD_EXP_BODY
 
 /* Sums over one shard's row of n logits, against the row's max m:
@@ -188,6 +207,7 @@ __attribute__((target("avx2,fma"), always_inline)) inline float exp_le0_avx2(flo
  * in sixteen independent lanes, so the loop vectorises without reassociating a sum. */
 struct RowSums { double s = 0, t = 0, rest = 0; int64_t eq = 0; };
 
+#ifndef RAD_WITH_RUST
 #define RAD_KLD_ROW_BODY(EXP)                                                                   \
     constexpr int L = 16;                                                                       \
     double s[L] = {}, t[L] = {}, rest[L] = {};                                                  \
@@ -221,13 +241,22 @@ RowSums row_sums_avx2(const float* l, int64_t n, float m, float thr, const uint8
     RAD_KLD_ROW_BODY(exp_le0_avx2)
 }
 #undef RAD_KLD_ROW_BODY
+#endif
 
 RowSums row_sums(const float* l, int64_t n, float m, float thr, const uint8_t* mark) {
+#ifdef RAD_WITH_RUST
+    static_assert(sizeof(RowSums) == sizeof(RadRustKldRowSums), "Kld RowSums layout mismatch");
+    const RadRustKldRowSums r = rad_rust_kld_row_sums(l, n, m, thr, mark);
+    RowSums o;
+    std::memcpy(&o, &r, sizeof o);
+    return o;
+#else
     static const bool avx2 = [] {
         __builtin_cpu_init();
         return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
     }();
     return avx2 ? row_sums_avx2(l, n, m, thr, mark) : row_sums_base(l, n, m, thr, mark);
+#endif
 }
 
 }  /* namespace */

@@ -61,6 +61,7 @@ public:
     int  open(const char* path);
     void close();
     bool is_open() const { return base_ != nullptr; }
+    int  fd()      const { return fd_; }
 
     const char*          path()   const { return path_.c_str(); }
     const RadFileHeader& header() const { return *hdr_; }

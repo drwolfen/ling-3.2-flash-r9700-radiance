@@ -2,6 +2,9 @@
 #include "table_share.h"
 
 #include "../rad_internal.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -17,12 +20,13 @@
 namespace rad {
 namespace {
 
+#ifndef RAD_WITH_RUST
 constexpr char     kMagic[8] = { 'R', 'A', 'D', 'N', 'G', 'R', 'M', '1' };
 constexpr uint32_t kVersion = 1;
 constexpr int64_t  kHuge = (int64_t)2 << 20;
-/* A leaving holder tries for LOCK_EX for about a second (table_share_close). */
-constexpr int      kLeaveTries = 10;
-constexpr unsigned kLeaveWaitUs = 100 * 1000;
+[[maybe_unused]] constexpr int      kLeaveTries = 10;
+[[maybe_unused]] constexpr unsigned kLeaveWaitUs = 100 * 1000;
+[[maybe_unused]] const int64_t kUnusedHuge = kHuge;
 
 /* All integers host-endian: the file lives in a tmpfs, so it never leaves the machine. */
 struct Header {
@@ -73,25 +77,38 @@ Seen classify(int fd, const std::string& id, int64_t n, std::string* why) {
     }
     return Seen::Ready;
 }
+#endif
 
 std::string file_path(const std::string& dir, const std::string& id) {
     const bool slash = !dir.empty() && dir.back() == '/';
     return dir + (slash ? "" : "/") + "ngram-" + id + ".tab";
 }
 
+#ifndef RAD_WITH_RUST
 void fail(TableShare* s) {
     if (s->lock_fd >= 0) ::close(s->lock_fd);
     if (s->fd >= 0) ::close(s->fd);
     *s = TableShare{};
 }
+#endif
 
 }  /* namespace */
 
 int64_t table_share_file_bytes(int64_t n) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_table_share_file_bytes(n);
+#else
     return kTableShareHeader + ((n + kHuge - 1) & ~(kHuge - 1));
+#endif
 }
 
 std::string table_share_id(const std::string& container_path, int64_t foff, int64_t n) {
+#ifdef RAD_WITH_RUST
+    char buf[64] = "";
+    const int32_t got = rad_rust_table_share_id(container_path.c_str(), foff, n, buf, sizeof buf);
+    if (got <= 0) return std::string();
+    return std::string(buf, (size_t)got);
+#else
     char real[PATH_MAX];
     const std::string path = ::realpath(container_path.c_str(), real) ? std::string(real)
                                                                      : container_path;
@@ -107,10 +124,30 @@ std::string table_share_id(const std::string& container_path, int64_t foff, int6
     feed(path.data(), path.size());
     feed(parts, sizeof parts);
     return fmt("%016llx", (unsigned long long)h);
+#endif
 }
 
 int table_share_open(const std::string& dir, const std::string& id, int64_t n, TableShare* out,
                      std::string* why) {
+#ifdef RAD_WITH_RUST
+    if (!out || !why || dir.empty() || id.empty() || n <= 0) return RAD_E_INVAL;
+    *out = TableShare{};
+    out->path = file_path(dir, id);
+    out->lock_path = out->path + ".lock";
+    RadRustTableShare* rs = nullptr;
+    char wbuf[512] = "";
+    const int32_t rc = rad_rust_table_share_open(dir.c_str(), id.c_str(), n, &rs, wbuf, sizeof wbuf);
+    if (rc != RAD_OK) {
+        if (wbuf[0]) *why = wbuf;
+        *out = TableShare{};
+        return (int)rc;
+    }
+    out->rust_ = rs;
+    out->fd = rad_rust_table_share_fd(rs);
+    out->ready = rad_rust_table_share_ready(rs);
+    out->filler = rad_rust_table_share_filler(rs);
+    return RAD_OK;
+#else
     if (!out || !why || dir.empty() || id.empty() || n <= 0) return RAD_E_INVAL;
     *out = TableShare{};
     out->path = file_path(dir, id);
@@ -191,9 +228,21 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
     }
     out->filler = true;
     return RAD_OK;
+#endif
 }
 
 int table_share_mark_ready(TableShare* s, int64_t n, const std::string& id, std::string* why) {
+#ifdef RAD_WITH_RUST
+    if (!s || !why || !s->rust_ || s->fd < 0 || !s->filler) return RAD_E_INVAL;
+    char wbuf[512] = "";
+    const int32_t rc = rad_rust_table_share_mark_ready(s->rust_, n, id.c_str(), wbuf, sizeof wbuf);
+    if (rc != RAD_OK) {
+        if (wbuf[0]) *why = wbuf;
+        return (int)rc;
+    }
+    s->ready = rad_rust_table_share_ready(s->rust_);
+    return RAD_OK;
+#else
     if (!s || !why || s->fd < 0 || !s->filler || id.size() >= sizeof(Header::id))
         return RAD_E_INVAL;
     Header h{};
@@ -213,9 +262,15 @@ int table_share_mark_ready(TableShare* s, int64_t n, const std::string& id, std:
     }
     s->ready = true;
     return RAD_OK;
+#endif
 }
 
 void table_share_close(TableShare* s) {
+#ifdef RAD_WITH_RUST
+    if (!s) return;
+    if (s->rust_) rad_rust_table_share_close(s->rust_);
+    *s = TableShare{};
+#else
     if (!s) return;
     if (s->lock_fd >= 0) ::close(s->lock_fd);
     if (s->fd >= 0) {
@@ -246,9 +301,14 @@ void table_share_close(TableShare* s) {
         ::close(s->fd);
     }
     *s = TableShare{};
+#endif
 }
 
 bool table_share_is_ready(const std::string& dir, const std::string& id, int64_t n) {
+#ifdef RAD_WITH_RUST
+    if (dir.empty() || id.empty() || n <= 0) return false;
+    return rad_rust_table_share_is_ready(dir.c_str(), id.c_str(), n);
+#else
     if (dir.empty() || id.empty() || n <= 0) return false;
     const int fd = ::open(file_path(dir, id).c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
@@ -256,6 +316,7 @@ bool table_share_is_ready(const std::string& dir, const std::string& id, int64_t
     const bool ready = classify(fd, id, n, &why) == Seen::Ready;
     ::close(fd);
     return ready;
+#endif
 }
 
 }  /* namespace rad */

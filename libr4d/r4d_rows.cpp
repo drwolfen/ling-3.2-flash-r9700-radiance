@@ -5427,7 +5427,8 @@ extern "C" int rad_kernel_chain(int i) {
     if (!k) return 0;
     /* RADIANCE_R4D_CHAIN_SKIP=row,row: rows kept plain for one run, to measure a row's chained
      * form against its plain one without a rebuild. */
-    if (const char* skip = std::getenv("RADIANCE_R4D_CHAIN_SKIP")) {
+    static const char* const skip = std::getenv("RADIANCE_R4D_CHAIN_SKIP");
+    if (skip) {
         const size_t n = std::strlen(k->name);
         for (const char* p = skip; (p = std::strstr(p, k->name)) != nullptr; p += n)
             if ((p == skip || p[-1] == ',') && (p[n] == ',' || p[n] == '\0')) return 0;

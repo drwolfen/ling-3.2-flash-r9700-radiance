@@ -1,6 +1,9 @@
 /* recipe.cpp -- see recipe.h. */
 #include "recipe.h"
 #include "../plugin/registry.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -22,6 +25,9 @@ std::string RecipeRule::options_text() const {
 }
 
 bool recipe_glob(const char* p, const char* n) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_recipe_glob(p, n);
+#else
     /* Iterative, with one backtrack point: the last `*` and where it was tried from. */
     const char *star = nullptr, *retry = nullptr;
     while (*n) {
@@ -33,6 +39,7 @@ bool recipe_glob(const char* p, const char* n) {
     }
     while (*p == '*') ++p;
     return *p == 0;
+#endif
 }
 
 namespace {

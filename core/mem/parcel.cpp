@@ -4,6 +4,9 @@
 #include "device/device.h"
 #include "rad_device.h"
 #include "rad_internal.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <cstring>
 
@@ -13,6 +16,31 @@ bool parcel_intersect_intervals(const std::vector<int64_t>& pre_off,
                                 const std::vector<int64_t>& pre_len,
                                 int64_t d_lo, int64_t d_len,
                                 std::vector<ParcelSliceSpan>* out) {
+#ifdef RAD_WITH_RUST
+    if (out) out->clear();
+    if (d_len <= 0) return true;
+    if (d_lo < 0 || pre_off.size() != pre_len.size() || pre_off.empty()) return false;
+    static_assert(sizeof(ParcelSliceSpan) == sizeof(RadRustParcelSliceSpan),
+                  "ParcelSliceSpan layout mismatch");
+    int32_t n_spans = 0;
+    if (!rad_rust_parcel_intersect_intervals(pre_off.data(), pre_len.data(),
+                                             (int32_t)pre_off.size(), d_lo, d_len, nullptr, 0,
+                                             &n_spans)) {
+        return false;
+    }
+    if (out && n_spans > 0) {
+        out->resize((size_t)n_spans);
+        int32_t got = 0;
+        if (!rad_rust_parcel_intersect_intervals(
+                pre_off.data(), pre_len.data(), (int32_t)pre_off.size(), d_lo, d_len,
+                reinterpret_cast<RadRustParcelSliceSpan*>(out->data()), n_spans, &got)) {
+            out->clear();
+            return false;
+        }
+        out->resize((size_t)got);
+    }
+    return true;
+#else
     if (out) out->clear();
     if (d_len <= 0) return true;
     if (d_lo < 0 || pre_off.size() != pre_len.size() || pre_off.empty()) return false;
@@ -38,6 +66,7 @@ bool parcel_intersect_intervals(const std::vector<int64_t>& pre_off,
         cur += take;
     }
     return true;
+#endif
 }
 
 bool ParcelLayout::snap_effective_offs(const SnapGroup& g, int32_t tp_n,
