@@ -18,6 +18,44 @@ Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radia
 | **KLD vs BF16 (`1,157` pos)** | **0.018040 mean** (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) |
 | **Checks (`autodiagnose` / NIAH / vision / tools / uncensored)** | 4/4 / 100% / PASS / PASS / PASS | 4/4 / 100% / PASS / PASS / PASS | 4/4 / 100% / PASS / PASS / PASS |
 
+### Model Format & Quality vs BF16
+
+**Container & on-disk artifacts:** Self-contained Radiance **`RAD2`** (`qwen4exp`, little-endian) containers built from `AtomicChat/Qwen4-35B-A3B-Uncensored-BF16`:
+- **Active serving file:** `qwen4-35b-a3b-uncensored-iq8r-df2.rad` (`54.23 GiB` container / `54.22 GiB` weight payload, `21,685` tensors, bundled DFlash2 drafter)
+- **Other local variants:** `qwen4-35b-a3b-uncensored-iq8r-mtp.rad` (`55 GiB` on disk, MTP variant) and `qwen4-35b-a3b-uncensored-bf16-mtp.rad` (`106 GiB` on disk, unquantised BF16 reference)
+
+**Tensor encoding breakdown (`IQ8R-HQ` via [`rad-info`](docs/TOOLS.md) + [`qwen4-35b-a3b-uncensored-iq8r-hq.recipe`](data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe)):**
+
+| Encoding | Tensors | Size | Share | Covered Components |
+|---|---:|---:|---:|---|
+| `i8*bf16[1x128]/fwht128` | 20,673 | 32.03 GiB | 59.1% | 256 routed experts, shared experts, attention (`qg/k/v/o`), GDN (`ssm_inz/out`), PLE K/V, DFlash2 linears (Hadamard-rotated symmetric int8, `group=128`, BF16 scale) |
+| `fp8_e4m3*bf16[*x*]` | 1 | 19.07 GiB | 35.2% | `blk.1.ple_ngram.weight` in host RAM with exact 1.00x absmax-fitted scale (`2.296875 / 448 = 0.005126953125`, BF16 `0x3ba8`) |
+| `bf16` | 844 | 2.17 GiB | 4.0% | Full vision tower (333 tensors), embeddings, RMSNorms, routers, GDN `a/b`, QSA indexer, PLE inject, DFlash2 conv & codebooks |
+| `i8*bf16[1x128]` | 1 | 492.58 MiB | 0.9% | `output.weight` (`lm_head`, symmetric int8 `logits_gemm_i8`) |
+| `fp8_e4m3*f32[1x64]` + `[1x128]` | 162 | 339.18 MiB | 0.6% | Hyper-connection mixers (`*_hc_up`, `*_hc_down`) & MTP entry projections |
+| `u2*f16[1x128]-u8[1x128]` | 1 | 132.62 MiB | 0.2% | `mtp.draft_head.weight` (unused when DFlash2 serves) |
+
+**Quality vs pure BF16 reference ([`docs/benchmarks/kld_v120.json`](docs/benchmarks/kld_v120.json), 6 domains / 1,157 positions):**
+
+With `--tp-wire wht6 --tp-wire-min-kb 256`, every decode step up to `63` rows (`c1`–`c4`) stays **bit-exact** over P2P (`exact` wire), while `wht6` compression only activates on large prefill / `> 63`-row steps:
+
+| Configuration | Mean KLD | Median KLD | p99 KLD | Top-1 Agreement | PPL (vs 3.7463 BF16 Ref) |
+|---|---:|---:|---:|---:|---|
+| **`IQ8R-HQ` + `i8` KV (`exact` decode wire)** | **0.018040** | **0.002405** | **0.16489** | **96.46%** (`96.456%`) | **3.7042** (`0.9888x`) |
+| `IQ8R-HQ` + `bf16` KV (`exact` decode wire) | 0.018831 | 0.002496 | — | 96.02% | — |
+| `IQ8R-HQ` + `i8` KV (`wht6` wire on all ops) | 0.025505 | 0.002522 | — | 94.04% | — |
+
+Per-domain breakdown (`IQ8R-HQ` + `i8` KV, exact wire):
+
+| Domain | Positions | Mean KLD | Median KLD | Top-1 Agreement |
+|---|---:|---:|---:|---:|
+| `math_proof` | 280 | 0.00900 | 0.001063 | 98.57% |
+| `code_cpp` | 389 | 0.01366 | 0.000073 | 97.69% |
+| `multilingual_cjk` | 66 | 0.01947 | 0.010050 | 95.45% |
+| `reasoning_logic` | 134 | 0.02024 | 0.012754 | 94.78% |
+| `json_tool` | 162 | 0.02944 | 0.007574 | 94.44% |
+| `systems_rocm` | 126 | 0.03389 | 0.011421 | 92.86% |
+
 ### Quick Start (`v1.2.0`)
 
 ```sh
