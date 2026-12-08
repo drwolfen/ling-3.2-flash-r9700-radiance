@@ -1,4 +1,6 @@
 /build*/
+/target/
+*.profraw
 compile_commands.json
 *.o
 *.so

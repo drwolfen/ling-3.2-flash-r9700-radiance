@@ -1,0 +1,55 @@
+[workspace]
+members = [
+    "crates/rad-core",
+    "crates/rad-simd",
+    "crates/rad-io",
+    "crates/rad-format",
+    "crates/rad-text",
+    "crates/rad-sample",
+    "crates/rad-sched",
+    "crates/rad-mem",
+    "crates/rad-place",
+    "crates/rad-server",
+    "crates/rad-mm",
+    "crates/rad-kld",
+    "crates/rad-diag",
+    "crates/rad-ffi",
+]
+resolver = "2"
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+libc = "0.2"
+rayon = "1.12"
+memmap2 = "0.9"
+memchr = "2.8"
+aho-corasick = { version = "1.1", default-features = false }
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+rad-core = { path = "crates/rad-core" }
+rad-simd = { path = "crates/rad-simd" }
+rad-io = { path = "crates/rad-io" }
+rad-format = { path = "crates/rad-format" }
+rad-text = { path = "crates/rad-text" }
+rad-sample = { path = "crates/rad-sample" }
+rad-sched = { path = "crates/rad-sched" }
+rad-mem = { path = "crates/rad-mem" }
+rad-place = { path = "crates/rad-place" }
+rad-server = { path = "crates/rad-server" }
+rad-mm = { path = "crates/rad-mm" }
+rad-kld = { path = "crates/rad-kld" }
+rad-diag = { path = "crates/rad-diag" }
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+codegen-units = 1
+lto = "thin"

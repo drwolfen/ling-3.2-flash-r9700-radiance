@@ -1,0 +1,25 @@
+[package]
+name = "rad-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "rad_rust"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+rad-core = { workspace = true }
+rad-simd = { workspace = true }
+rad-io = { workspace = true }
+rad-format = { workspace = true }
+rad-text = { workspace = true }
+rad-sample = { workspace = true }
+rad-sched = { workspace = true }
+rad-mem = { workspace = true }
+rad-place = { workspace = true }
+rad-server = { workspace = true }
+rad-mm = { workspace = true }
+rad-kld = { workspace = true }
+rad-diag = { workspace = true }
+libc = { workspace = true }

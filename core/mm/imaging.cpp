@@ -2,6 +2,9 @@
  * every operation are Pillow's (src/libImaging/Resample.c, Convert.c, Paste.c). */
 #include "mm/imaging.h"
 #include "util/rowpool.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +14,7 @@
 namespace rad {
 namespace mm {
 
+#ifndef RAD_WITH_RUST
 namespace {
 
 constexpr int kPrecision = 32 - 8 - 2;
@@ -96,6 +100,7 @@ void run_rows(int rows, const std::function<void(int)>& row) {
 }
 
 }  /* namespace */
+#endif
 
 static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out);
 
@@ -115,6 +120,12 @@ static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinea
         *out = src;
         return;
     }
+#ifdef RAD_WITH_RUST
+    out->w = w;
+    out->h = h;
+    out->rgba.resize((size_t)w * (size_t)h * 4);
+    rad_rust_resize_rgba(src.rgba.data(), iw, ih, w, h, bilinear, out->rgba.data());
+#else
     /* RGBA -> RGBa: the colour premultiplied by the alpha */
     std::vector<uint8_t> pre((size_t)iw * ih * 4);
     run_rows(ih, [&](int y) {
@@ -188,6 +199,7 @@ static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinea
             out->rgba[i * 4 + 3] = (uint8_t)al;
         }
     });
+#endif
 }
 
 void resize_lanczos_rgb(const Frame& src, int32_t w, int32_t h, Frame* out) {

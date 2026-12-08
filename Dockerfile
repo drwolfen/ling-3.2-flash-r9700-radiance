@@ -143,8 +143,15 @@ FROM docker.io/rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS build
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       cmake ninja-build pkg-config g++-14 gawk libdav1d7 libwebp7 libopenh264-7 busybox-static \
-      libopenblas-dev ccache \
+      libopenblas-dev ccache curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+
+ENV CARGO_HOME=/root/.cargo \
+    RUSTUP_HOME=/root/.rustup \
+    PATH=/root/.cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0 \
+ && rustc --version && cargo --version \
+ && rm -rf /root/.rustup/tmp /root/.rustup/downloads
 
 COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
 # Register ROCm's library directory beside FFmpeg's: the ROCm 10 images register none, and the
@@ -197,13 +204,16 @@ ARG JOBS=
 # content-keyed cache keeps the compiles. The rebuilt libLLVM is part of the key, so a VOPD or ROCm
 # change starts clean.
 RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
+    --mount=type=cache,id=radiance-cargo-registry,target=/root/.cargo/registry \
     echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
     export CCACHE_DIR=/ccache CCACHE_MAXSIZE=30G CCACHE_DEPEND=1 \
       CCACHE_EXTRAFILES=/opt/rocm-repeatable/lib/llvm/lib/$(basename $(readlink -f /opt/rocm/lib/llvm/lib/libLLVM.so)); \
     ccache -z > /dev/null \
+ && cargo fetch --locked \
  && cmake -S . -B /build -G Ninja \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
       -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON \
+      -DRAD_RUST=ON -DRAD_RUST_OFFLINE=ON -DRAD_CPU_ARCH=portable \
       "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm-repeatable/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
       -DCMAKE_HIP_FLAGS=--rocm-path=/opt/rocm \
@@ -243,8 +253,10 @@ ARG TEST_EXCLUDE=
 # package) repeats this stage's whole compile, so it runs from the development tree instead
 # (tests/oot_plugins.sh). The `parity` entry (halo_parity: libhalo's tables against libr4d's) is
 # left out until libhalo has ported the ops libr4d added after it (the test names each one).
-RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
-    bash /src/docker/llvm-check.sh /build \
+RUN --mount=type=cache,id=radiance-cargo-registry,target=/root/.cargo/registry \
+    echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
+    RUSTFLAGS="-D warnings" cargo test --offline --workspace --release --target-dir /build/rust-target \
+ && bash /src/docker/llvm-check.sh /build \
  && RAD_TEST_CPU_BUDGET_SCALE="${TEST_CPU_BUDGET_SCALE}" \
     ctest --test-dir /build -LE 'gpu|oot|parity' ${TEST_EXCLUDE:+-E "${TEST_EXCLUDE}"} \
       -j"${TEST_JOBS:-${JOBS:-$(( ($(nproc) + 1) / 2 ))}}" --output-on-failure \

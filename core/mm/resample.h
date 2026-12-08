@@ -16,6 +16,9 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 namespace rad {
 namespace mm {
@@ -30,6 +33,20 @@ public:
 
     /* From `from` Hz to `to` Hz, both rates takes() accepts. Equal rates pass samples through. */
     Resampler(int32_t from, int32_t to);
+#ifdef RAD_WITH_RUST
+    ~Resampler();
+    Resampler(const Resampler&) = delete;
+    Resampler& operator=(const Resampler&) = delete;
+    Resampler(Resampler&& o) noexcept : r_(o.r_) { o.r_ = nullptr; }
+    Resampler& operator=(Resampler&& o) noexcept {
+        if (this != &o) {
+            if (r_) rad_rust_resampler_free(r_);
+            r_ = o.r_;
+            o.r_ = nullptr;
+        }
+        return *this;
+    }
+#endif
 
     /* Appends to `out` every output sample the input so far determines; the rest waits for more
      * input or flush(). */
@@ -40,6 +57,9 @@ public:
 private:
     void reset();
 
+#ifdef RAD_WITH_RUST
+    RadRustResampler* r_ = nullptr;
+#else
     int32_t up_ = 1, down_ = 1;   /* out/in as a ratio in lowest terms */
     int32_t half_ = 0;            /* taps either side of an output sample, in input samples */
     std::vector<float> taps_;     /* up_ phases of 2 * half_ taps */
@@ -48,6 +68,7 @@ private:
                                    * silence before the stream */
     int64_t next_ = 0;            /* the next output sample's index */
     int64_t n_in_ = 0;            /* input samples pushed since the start */
+#endif
 };
 
 }  /* namespace mm */

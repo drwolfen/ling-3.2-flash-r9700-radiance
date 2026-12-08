@@ -37,6 +37,55 @@ public:
      * follows the latest occurrence of the longest recurring suffix in that range. */
     enum { kExtra = 3, kMaxK = 12 };
 
+    struct Out {
+        int   n = 0;          /* tokens proposed */
+        int   match = 0;      /* how far the match behind the proposal runs back (>= min_match) */
+        float score = 0.0f;   /* D of the last proposed node: the chance the whole chain is taken */
+        float expect = 0.0f;  /* sum of D along the chain: expected accepted tokens */
+    };
+
+#ifdef RAD_WITH_RUST
+    SuffixIndex() = default;
+    ~SuffixIndex() { if (rust_) rad_rust_suffix_free(rust_); }
+    SuffixIndex(const SuffixIndex&) = delete;
+    SuffixIndex& operator=(const SuffixIndex&) = delete;
+    SuffixIndex(SuffixIndex&& o) noexcept : rust_(o.rust_) { o.rust_ = nullptr; }
+    SuffixIndex& operator=(SuffixIndex&& o) noexcept {
+        if (this != &o) {
+            if (rust_) rad_rust_suffix_free(rust_);
+            rust_ = o.rust_;
+            o.rust_ = nullptr;
+        }
+        return *this;
+    }
+
+    void reset(uint64_t owner = 0) {
+        if (!rust_ && owner != 0) rust_ = rad_rust_suffix_new();
+        if (rust_) rad_rust_suffix_reset(rust_, owner);
+    }
+    uint64_t owner() const { return rust_ ? rad_rust_suffix_owner(rust_) : 0; }
+
+    Out propose(const TokenSeq& seq, uint64_t owner, int min_match, int max_rows, float min_score,
+                int32_t* out) {
+        Out r;
+        if (min_match < 1 || min_match > kMaxK || max_rows < 1 || seq.size() <= min_match) return r;
+        if (!rust_) rust_ = rad_rust_suffix_new();
+        const RadRustSuffixOut ro = rad_rust_suffix_propose(
+            rust_, seq.a, seq.na, seq.b, seq.nb, owner, min_match, max_rows, min_score, out);
+        r.n = ro.n;
+        r.match = ro.match_len;
+        r.score = ro.score;
+        r.expect = ro.expect;
+        return r;
+    }
+
+    int64_t indexed() const { return rust_ ? rad_rust_suffix_indexed(rust_) : 0; }
+    size_t  bytes() const { return rust_ ? rad_rust_suffix_bytes(rust_) : 0; }
+
+private:
+    RadRustSuffixIndex* rust_ = nullptr;
+};
+#else
     /* Forget the sequence; `owner` is the request id the next lookups are for. */
     void reset(uint64_t owner = 0) {
         ix_.reset(owner);
@@ -46,13 +95,6 @@ public:
         k_ = 0;
     }
     uint64_t owner() const { return ix_.owner(); }
-
-    struct Out {
-        int   n = 0;          /* tokens proposed */
-        int   match = 0;      /* how far the match behind the proposal runs back (>= min_match) */
-        float score = 0.0f;   /* D of the last proposed node: the chance the whole chain is taken */
-        float expect = 0.0f;  /* sum of D along the chain: expected accepted tokens */
-    };
 
     /* The proposal for `seq`: at most `max_rows` tokens into `out` (the index is brought up to the
      * sequence first). n == 0 when the last `min_match` tokens did not occur before, or the first
@@ -167,5 +209,6 @@ private:
         filled_ = upto;
     }
 };
+#endif
 
 }  /* namespace rad */

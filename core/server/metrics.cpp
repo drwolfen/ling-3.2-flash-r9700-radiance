@@ -11,11 +11,18 @@ namespace server {
 /* ------------------------------------------------------------------ primitives */
 
 Histogram::Histogram(std::vector<double> bounds) : bounds_(std::move(bounds)) {
+#ifdef RAD_WITH_RUST
+    h_ = rad_rust_hist_new(bounds_.data(), bounds_.size());
+#else
     cnt_.reset(new std::atomic<uint64_t>[bounds_.size()]);
     for (size_t i = 0; i < bounds_.size(); ++i) cnt_[i].store(0);
+#endif
 }
 
 void Histogram::observe(double v) {
+#ifdef RAD_WITH_RUST
+    if (h_) rad_rust_hist_observe(h_, v);
+#else
     if (!std::isfinite(v)) return;    /* a NaN latency is a bug upstream, not a data point */
     /* Cumulative: every bucket whose bound is >= v counts this observation. A linear scan, since
      * the lists are twenty-odd entries.
@@ -29,6 +36,7 @@ void Histogram::observe(double v) {
         cnt_[i].fetch_add(1, std::memory_order_release);
     double cur = sum_.load(std::memory_order_relaxed);
     while (!sum_.compare_exchange_weak(cur, cur + v, std::memory_order_relaxed)) {}
+#endif
 }
 
 std::vector<double> buckets_ttft() {

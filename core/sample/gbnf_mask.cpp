@@ -53,6 +53,9 @@
  * with slow masks. Grammars from chat templates and the JSON Schema converter are not affected.
  */
 #include "gbnf_internal.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <bit>
 #include <chrono>
@@ -278,6 +281,59 @@ size_t vocab_index_bytes(const VocabIndex& x) { return x.bytes(); }
 std::shared_ptr<const VocabIndex> vocab_index_build(const VocabView& v) {
     const auto t0 = std::chrono::steady_clock::now();
     auto x = std::make_shared<VocabIndex>();
+#ifdef RAD_WITH_RUST
+    x->n_tokens = v.n_tokens() > 0 ? v.n_tokens() : 0;
+    std::vector<const uint8_t*> ptrs((size_t)x->n_tokens);
+    std::vector<size_t> lens((size_t)x->n_tokens);
+    std::vector<uint8_t> eog((size_t)x->n_tokens);
+    for (int32_t id = 0; id < x->n_tokens; ++id) {
+        eog[(size_t)id] = v.is_eog(id) ? 1u : 0u;
+        const std::string& p = v.token_piece(id);
+        ptrs[(size_t)id] = reinterpret_cast<const uint8_t*>(p.data());
+        lens[(size_t)id] = p.size();
+    }
+    RadRustGbnfVocabIndex* rvx = rad_rust_gbnf_vocab_new();
+    if (rad_rust_gbnf_vocab_build(rvx, x->n_tokens, ptrs.data(), lens.data(), eog.data()) == RAD_OK) {
+        RadRustGbnfVocabView rv{};
+        rad_rust_gbnf_vocab_view(rvx, &rv);
+        auto copy_vec = [](auto& dst, const void* src, size_t count) {
+            using T = typename std::decay_t<decltype(dst)>::value_type;
+            dst.resize(count);
+            if (count > 0 && src) std::memcpy(dst.data(), src, count * sizeof(T));
+        };
+        auto copy_trie = [&](TokenTrie& dst, const RadRustTrieView& src) {
+            static_assert(sizeof(TrieNode) == 16, "TrieNode size");
+            static_assert(sizeof(PartialUtf8) == 8, "PartialUtf8 size");
+            copy_vec(dst.node, src.node, src.node_len);
+            copy_vec(dst.tid, src.tid, src.tid_len);
+            copy_vec(dst.ttail, src.ttail, src.tid_len);
+            copy_vec(dst.lo, src.lo, src.node_len > 0 ? src.node_len - 1 : 0);
+            copy_vec(dst.hi, src.hi, src.node_len > 0 ? src.node_len - 1 : 0);
+            copy_vec(dst.lex, src.lex, src.lex_len);
+            copy_vec(dst.pos, src.pos, src.pos_len);
+            dst.depth = src.depth;
+        };
+        copy_vec(x->eog, rv.eog, rv.eog_len);
+        copy_vec(x->cps, rv.cps, rv.cps_len);
+        copy_vec(x->off, rv.off, (size_t)x->n_tokens);
+        copy_vec(x->tail, rv.tail, (size_t)x->n_tokens);
+        copy_vec(x->blank, rv.blank, rv.blank_len);
+        copy_trie(x->trie, rv.trie);
+        for (int r = 0; r < 3; ++r) {
+            copy_vec(x->resume[r].cps, rv.resume[r].cps, rv.resume[r].cps_len);
+            copy_trie(x->resume[r].trie, rv.resume[r].trie);
+            copy_vec(x->resume[r].shorts, rv.resume[r].shorts, rv.resume[r].shorts_len);
+        }
+        rad_rust_gbnf_vocab_free(rvx);
+        RAD_DEBUG("gbnf: vocabulary index over %d tokens: trie of %zu nodes, depth %u; %zu/%zu/%zu "
+                  "pieces resume a split character; %.1f MiB, built in %.0f ms", x->n_tokens,
+                  x->trie.n_nodes(), x->trie.depth, x->resume[0].trie.lex.size(),
+                  x->resume[1].trie.lex.size(), x->resume[2].trie.lex.size(),
+                  (double)x->bytes() / (1024.0 * 1024.0), ms_since(t0));
+        return x;
+    }
+    rad_rust_gbnf_vocab_free(rvx);
+#endif
     const int32_t n = v.n_tokens();
     x->n_tokens = n > 0 ? n : 0;
     x->off.assign((size_t)x->n_tokens, kNone);

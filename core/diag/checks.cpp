@@ -12,6 +12,9 @@
  */
 #include "diag/diag.h"
 #include "rad_internal.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -464,7 +467,11 @@ std::string watts_text(int64_t uw) {
 }
 
 double link_gts(const std::string& speed) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_diag_link_gts(speed.c_str());
+#else
     return speed.empty() ? 0.0 : std::strtod(speed.c_str(), nullptr);
+#endif
 }
 
 }  /* namespace diag */

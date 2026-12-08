@@ -348,6 +348,9 @@ std::string xs_json(const XsSnapshot& s) {
 }
 
 int xs_write_atomic(const std::string& path, const std::string& text) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_xs_write_atomic(path.c_str(), text.data(), text.size());
+#else
     const std::string tmp = path + ".tmp." + std::to_string((long long)getpid());
     /* Created exclusively and never through a symbolic link: the name is predictable (the pid is
      * public), and opening it for writing in the ordinary way would follow a link another local
@@ -387,6 +390,7 @@ int xs_write_atomic(const std::string& path, const std::string& text) {
         return RAD_E_IO;
     }
     return RAD_OK;
+#endif
 }
 
 /* ------------------------------------------------------------------ the engine's side */

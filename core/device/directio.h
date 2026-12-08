@@ -14,6 +14,10 @@
 #include <atomic>
 #include <cstdint>
 
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
+
 namespace rad {
 
 /* Bytes the drive has returned through this reader, monotonically. The stall
@@ -53,10 +57,10 @@ public:
     int  open_named(const char* path, int flags);
     void close();
 
-    bool    is_open() const { return fd_ >= 0; }
+    bool    is_open() const;
     /* Whether the open actually got O_DIRECT. False only under RAD_DIO_ALLOW_BUFFERED. */
-    bool    direct() const  { return direct_; }
-    int     fd() const      { return fd_; }
+    bool    direct() const;
+    int     fd() const;
     int64_t size() const;
 
     /* Exact reads and writes: a short transfer is RAD_E_IO, never a partial success, so callers
@@ -81,10 +85,14 @@ public:
 private:
     int  bounce_ready();
 
+#ifdef RAD_WITH_RUST
+    RadRustDirectFile* rust_ = nullptr;
+#else
     int      fd_      = -1;
     bool     direct_  = false;
     uint8_t* bounce_  = nullptr;
     int64_t  bounce_bytes_ = 0;
+#endif
 };
 
 }  /* namespace rad */

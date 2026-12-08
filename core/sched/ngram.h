@@ -19,6 +19,9 @@
 #pragma once
 #include <cstdint>
 #include <vector>
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 namespace rad {
 
@@ -39,10 +42,24 @@ public:
     enum { kMaxN = 15 };
     static constexpr int64_t kMaxLen = ((int64_t)1 << 27) - 1;
 
+#ifdef RAD_WITH_RUST
+    NgramIndex() = default;
+    ~NgramIndex();
+    NgramIndex(const NgramIndex&) = delete;
+    NgramIndex& operator=(const NgramIndex&) = delete;
+    NgramIndex(NgramIndex&& o) noexcept : rust_(o.rust_) { o.rust_ = nullptr; }
+    NgramIndex& operator=(NgramIndex&& o) noexcept;
+#endif
+
     /* Empties the index and releases its table. `owner` names the sequence it is built for (a
      * request id); a lookup for any other owner starts over. */
     void reset(uint64_t owner = 0);
-    uint64_t owner() const { return owner_; }
+    uint64_t owner() const
+#ifdef RAD_WITH_RUST
+    ;
+#else
+    { return owner_; }
+#endif
 
     /* Proposes up to `depth` tokens into `out` for the sequence `seq`, indexing what it added
      * since the last call. For n = nmax down to nmin: if the last n tokens occurred earlier, the
@@ -64,6 +81,14 @@ public:
      * `n` tokens, or -1. Visible for tests; propose() calls it after indexing. */
     int64_t find_suffix(const TokenSeq& seq, int n) const;
 
+#ifdef RAD_WITH_RUST
+    int64_t indexed() const;
+    int64_t entries() const;
+    size_t  bytes() const;
+
+private:
+    RadRustNgramIndex* rust_ = nullptr;
+#else
     int64_t indexed() const { return filled_; }   /* n-grams ending before this are in */
     int64_t entries() const { return entries_; }
     size_t  bytes() const { return tab_.capacity() * sizeof(uint32_t); }
@@ -81,6 +106,7 @@ private:
     void insert(const TokenSeq& s, int64_t end, int n);
     void grow(const TokenSeq& s, int64_t want_entries);
     void index_to(const TokenSeq& s, int64_t upto);
+#endif
 };
 
 }  /* namespace rad */

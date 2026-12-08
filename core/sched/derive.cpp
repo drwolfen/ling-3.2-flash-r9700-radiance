@@ -3,6 +3,9 @@
 #include "derive.h"
 
 #include "rad_core.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <cstring>
 
@@ -12,11 +15,15 @@ namespace rad {
 /* [n_seq+1] -- where each sequence's tokens begin in this step's flat token array, and the total.
  * A copy of cu_seqlens, so a plugin can name it as an operand instead of reaching into RadBatch. */
 static int d_seq_start_index(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
+#ifdef RAD_WITH_RUST
+    return (int)rad_rust_derive_seq_start_index(in.cu_seqlens, in.n_seq, out, cap, n_out);
+#else
     int64_t n = in.n_seq + 1;
     if (n > cap) return RAD_E_FULL;
     std::memcpy(out, in.cu_seqlens, (size_t)n * sizeof(int32_t));
     *n_out = n;
     return RAD_OK;
+#endif
 }
 
 /* ------------------------------------------------------------------ conv_state_index */
@@ -45,6 +52,7 @@ static int d_conv_state_index(const DeriveInput& in, int32_t* out, int64_t cap, 
  * boundaries land on absolute multiples of the chunk length, or the carried recurrent state would
  * be that of a partial tile. Prefill chunks already end on the quantum (geometry.h); the walk is
  * still needed because a mixed step's decode rows start at arbitrary positions. */
+#ifndef RAD_WITH_RUST
 template <bool WantSeq>
 static int chunk_walk(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
     const int64_t C = in.state_chunk > 0 ? in.state_chunk : 1;
@@ -70,17 +78,28 @@ static int chunk_walk(const DeriveInput& in, int32_t* out, int64_t cap, int64_t*
     *n_out = k;
     return RAD_OK;
 }
+#endif
 
 /* [n_chunks+1] token indices: chunk c covers [out[c], out[c+1]). out[0] is 0 and the last entry is
  * n_tok, like cu_seqlens. */
 static int d_state_chunk_bounds(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
+#ifdef RAD_WITH_RUST
+    return (int)rad_rust_derive_chunk_walk_bounds(in.cu_seqlens, in.positions, in.n_seq, in.n_tok,
+                                                  in.state_chunk, out, cap, n_out);
+#else
     return chunk_walk<false>(in, out, cap, n_out);
+#endif
 }
 
 /* [n_chunks] -- which sequence each chunk belongs to. Derivable from the bounds, but one shared
  * pass here saves a per-chunk search in every layer. */
 static int d_state_chunk_seq(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
+#ifdef RAD_WITH_RUST
+    return (int)rad_rust_derive_chunk_walk_seq(in.cu_seqlens, in.positions, in.n_seq, in.n_tok,
+                                               in.state_chunk, out, cap, n_out);
+#else
     return chunk_walk<true>(in, out, cap, n_out);
+#endif
 }
 
 /* ------------------------------------------------------- projection_on_rows */

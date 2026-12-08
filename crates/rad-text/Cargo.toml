@@ -1,0 +1,11 @@
+[package]
+name = "rad-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rad-core = { workspace = true }
+rad-simd = { workspace = true }
+libc = { workspace = true }
+rayon = { workspace = true }

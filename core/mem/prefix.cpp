@@ -2,6 +2,9 @@
 #include "mem/prefix.h"
 
 #include "mem/kvtier.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -11,6 +14,7 @@
 
 namespace rad {
 
+#ifndef RAD_WITH_RUST
 /* ------------------------------------------------------------------ hashing */
 /* A 128-bit chained mix, not a cryptographic hash: every entry stores its block's token ids and
  * compares them on a hit, so a collision is a miss, and the hash only needs to keep buckets short.
@@ -32,12 +36,24 @@ static inline uint64_t lane_update(uint64_t s, uint64_t w, uint64_t add, uint64_
                                    unsigned rot) {
     return rotl64((s ^ (w + add)) * mul, rot);
 }
+#endif
 
 std::string BlockHash::str() const { return fmt("%016llx%016llx", (unsigned long long)hi,
                                                 (unsigned long long)lo); }
 
 BlockHash chain_block_hash(const BlockHash& parent, const int32_t* toks, int32_t n,
                            const MMContentKey* mm, int32_t n_mm, int64_t block_begin) {
+#ifdef RAD_WITH_RUST
+    static_assert(sizeof(BlockHash) == sizeof(RadRustBlockHash), "BlockHash layout mismatch");
+    static_assert(sizeof(MMContentKey) == sizeof(RadRustMMContentKey),
+                  "MMContentKey layout mismatch");
+    BlockHash out;
+    rad_rust_chain_block_hash(
+        reinterpret_cast<const RadRustBlockHash*>(&parent), toks, n,
+        reinterpret_cast<const RadRustMMContentKey*>(mm), n_mm, block_begin,
+        reinterpret_cast<RadRustBlockHash*>(&out));
+    return out;
+#else
     constexpr uint64_t PHI = 0x9e3779b97f4a7c15ull;
     const uint64_t bb = static_cast<uint64_t>(block_begin);
     const uint64_t z = parent.lo ^ rotl64(parent.hi, 27);
@@ -101,6 +117,7 @@ BlockHash chain_block_hash(const BlockHash& parent, const int32_t* toks, int32_t
     /* Never let a block hash to zero: a zeroed BlockHash is the chain root and must be unique. */
     if (!h.valid()) h.lo = 1;
     return h;
+#endif
 }
 
 /* ------------------------------------------------------------------ retention policies */
@@ -108,6 +125,12 @@ BlockHash chain_block_hash(const BlockHash& parent, const int32_t* toks, int32_t
 void GeometricBackoff::select(const std::vector<int64_t>& pos, std::vector<int64_t>* keep) const {
     keep->clear();
     if (pos.empty()) return;
+#ifdef RAD_WITH_RUST
+    keep->resize(pos.size());
+    const size_t n = rad_rust_ckpt_policy_select(0, interval_, pos.data(), pos.size(),
+                                                 keep->data(), keep->size());
+    keep->resize(n);
+#else
     const int64_t tip = pos.back();
     std::vector<char> mark(pos.size(), 0);
     mark.back() = 1;                          /* the tip is always kept */
@@ -121,21 +144,36 @@ void GeometricBackoff::select(const std::vector<int64_t>& pos, std::vector<int64
         if (b == 0 || s > INT64_MAX / 4) break;
     }
     for (size_t i = 0; i < pos.size(); ++i) if (mark[i]) keep->push_back(pos[i]);
+#endif
 }
 
 void KeepTipOnly::select(const std::vector<int64_t>& pos, std::vector<int64_t>* keep) const {
     keep->clear();
     if (pos.empty()) return;
+#ifdef RAD_WITH_RUST
+    keep->resize(pos.size());
+    const size_t n = rad_rust_ckpt_policy_select(1, floor_, pos.data(), pos.size(),
+                                                 keep->data(), keep->size());
+    keep->resize(n);
+#else
     const int64_t tip = pos.back();
     if (floor_ > 0) {
         const auto it = std::upper_bound(pos.begin(), pos.end(), tip - floor_);
         if (it != pos.begin()) keep->push_back(*(it - 1));
     }
     keep->push_back(tip);
+#endif
 }
 
 void KeepAll::select(const std::vector<int64_t>& pos, std::vector<int64_t>* keep) const {
+#ifdef RAD_WITH_RUST
+    keep->resize(pos.size());
+    const size_t n = rad_rust_ckpt_policy_select(2, 0, pos.data(), pos.size(),
+                                                 keep->data(), keep->size());
+    keep->resize(n);
+#else
     *keep = pos;
+#endif
 }
 
 /* A session's tip is usually a prompt's tail between two interval checkpoints, so each step also

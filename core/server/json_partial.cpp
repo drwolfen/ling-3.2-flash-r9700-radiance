@@ -1,9 +1,13 @@
 #include "json_partial.h"
 #include "util/simd.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 namespace rad {
 namespace server {
 
+#ifndef RAD_WITH_RUST
 namespace {
 
 struct Scanner {
@@ -120,15 +124,23 @@ struct Scanner {
 };
 
 }  /* namespace */
+#endif
 
 bool json_complete(std::string_view s) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_json_complete(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+#else
     Scanner sc{s};
     if (!sc.value(0)) return false;
     sc.ws();
     return sc.eof();
+#endif
 }
 
 size_t utf8_trunc(std::string_view s) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_utf8_trunc(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+#else
     size_t n = s.size();
     if (n == 0) return 0;
     /* Walk back over at most three continuation bytes to find the lead byte, then decide whether
@@ -148,9 +160,13 @@ size_t utf8_trunc(std::string_view s) {
         return have >= need ? n : k - 1;
     }
     return n;
+#endif
 }
 
 size_t json_stable_prefix(std::string_view s) {
+#ifdef RAD_WITH_RUST
+    return rad_rust_json_stable_prefix(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+#else
     size_t n = utf8_trunc(s);
     if (n == 0) return 0;
 
@@ -172,6 +188,7 @@ size_t json_stable_prefix(std::string_view s) {
         break;
     }
     return n;
+#endif
 }
 
 bool json_quote_append(std::string& out, std::string_view s) {

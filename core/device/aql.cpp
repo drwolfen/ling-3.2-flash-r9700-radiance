@@ -34,6 +34,9 @@
  */
 #include "cvt.h"
 #include "device.h"
+#ifdef RAD_WITH_RUST
+#include "rad_rust_ffi.h"
+#endif
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 
@@ -797,7 +800,12 @@ uint64_t read_progress() {
      * park every queue for seconds at a time (one rank spins at the all-reduce while the other is
      * still reading its layer off the drive), and the bytes coming back are the progress that
      * makes such a wait not a stall. */
-    uint64_t n = rad::dio_progress.load(std::memory_order_relaxed);
+    uint64_t n =
+#ifdef RAD_WITH_RUST
+        rad_rust_dio_progress() + rad::dio_progress.load(std::memory_order_relaxed);
+#else
+        rad::dio_progress.load(std::memory_order_relaxed);
+#endif
     std::lock_guard<std::mutex> lk(G().streams_mu);
     for (Stream* s : G().streams) n += hsa_queue_load_read_index_scacquire(s->q);
     return n;
@@ -2027,8 +2035,11 @@ int a_stream_create(RadStream* out, int high_priority) {
     s->chain_ctr = reinterpret_cast<uint64_t*>(s->karg + (size_t)(s->mask + 1) * kKargSlot);
     *reinterpret_cast<volatile uint64_t*>(s->chain_ctr) = 0;
     {
-        const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
-        s->chain_ok = !d.host_kargs || (hc && hc[0] == '1');
+        static const bool host_chain = [] {
+            const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
+            return hc && hc[0] == '1';
+        }();
+        s->chain_ok = !d.host_kargs || host_chain;
     }
     _mm_sfence();
     void* bb = nullptr;

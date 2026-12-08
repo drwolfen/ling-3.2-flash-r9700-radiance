@@ -1,0 +1,10 @@
+[package]
+name = "rad-kld"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rad-core = { workspace = true }
+libc = { workspace = true }
+rayon = { workspace = true }
