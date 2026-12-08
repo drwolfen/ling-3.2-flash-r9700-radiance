@@ -1,23 +1,25 @@
-# qwen4-35b-a3b-r9700-radiance (v1.2.0)
+# qwen4-35b-a3b-r9700-radiance (v2.0.0)
 
-Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (`v2.6.0`) tuned for **Qwen4-35B-A3B Uncensored** ([`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`bf16/`)](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main/bf16)) on **dual AMD Radeon AI PRO R9700 (`gfx1201`, 64 GiB VRAM)** + dual Xeon Platinum 8160 AVX-512 hosts over PCIe 3.0 x16.
+Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (`v2.6.0`) tuned for **Qwen4-35B-A3B Uncensored** ([`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`bf16/`)](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main/bf16)) on **dual AMD Radeon AI PRO R9700 (`gfx1201`, 64 GiB VRAM)** + dual Xeon Platinum 8160 AVX-512 hosts over PCIe 3.0 x16, with **host CPU subsystems rewritten in Rust (`crates/`, 13 crates + `rad-ffi`)** while keeping HIP device kernels in C++/HIP (`libr4d.so`).
 
 - **Pre-built model weights (Hugging Face):** [`Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ) ([`qwen4-35b-a3b-uncensored-iq8r-df2.rad`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ/resolve/main/qwen4-35b-a3b-uncensored-iq8r-df2.rad) DFlash2 & [`qwen4-35b-a3b-uncensored-iq8r-mtp.rad`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ/resolve/main/qwen4-35b-a3b-uncensored-iq8r-mtp.rad) MTP)
-- **Pre-built Docker image (GHCR):** `ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0` (`:latest`)
+- **Pre-built Docker image (GHCR):** `ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v2.0.0` (`:latest`)
 - **Quantization recipe:** [`data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe`](data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe) (`54.22 GiB` with DFlash2 drafter; PLE n-gram `0x3ba8` pinned in NUMA-0 host RAM `19.07 GiB`; trunk + experts 100% VRAM-resident `17.98 GiB/card`; `10.73 GiB/card` `i8` KV = `1,936,388` tokens = `3.7` full `512K` sessions)
 - **Release changelog:** [`CHANGELOG.md`](CHANGELOG.md)
 - **Audits:** [`docs/AFFINITY_PORT_AUDIT.md`](docs/AFFINITY_PORT_AUDIT.md) · [`docs/PEER_ENGINES_AUDIT.md`](docs/PEER_ENGINES_AUDIT.md)
 
-### Verified Benchmarks (`v1.2.0`, Dual R9700 `gfx1201`, 235 W cap)
+### Verified Benchmarks (`v2.0.0` vs `v1.2.0`, Dual R9700 `gfx1201`, 235 W cap)
 
-| Metric | Production (`d=3`, `QSA_NT=0`) | Production (`d=3`, `QSA_NT=1`) | Pass 2 `d=7` + `short_block` |
+| Metric | `v2.0.0` (Rust Host + Pass 2) | `v1.2.0` (`d=3`, `QSA_NT=0`) | `v1.2.0` Baseline |
 |---|---|---|---|
-| **Single-stream decode (`c1`)** | **320.06 tok/s** | 302.65 tok/s (`269` cardclock) | 245.57 tok/s (`218` cardclock) |
-| **4-stream decode (`c4`)** | **670.26 tok/s** (`167.57`/s) | 662.08 tok/s (`165.52`/s) | 645.81 tok/s (`161.45`/s) |
-| **Prefill (`4K / 16K / 64K`)** | — | 11,602 / 12,326 / 12,064 tok/s | 11,857 / 12,444 / 12,165 tok/s |
-| **Prefill (`250K` cold / warm)** | **11,302.7 tok/s** / 0.248 s | 11,006.2 tok/s / 0.238 s | 11,110.3 tok/s / 0.218 s |
+| **Cold model load / 248K GBNF vocab index** | **18.012 s / 78–83 ms** | — | 18.651 s / 90–98 ms (`v120_final`) |
+| **Single-stream decode (`c1`)** | 298.24 tok/s (**279.7** `cardclock`) | **320.06 tok/s** | 302.65 tok/s (`269.4` `cardclock`) |
+| **4-stream decode (`c4`)** | **661.61 tok/s** (`165.40`/s) | **670.26 tok/s** (`167.57`/s) | 662.08 tok/s (`165.52`/s) |
+| **Prefill (`4K / 16K / 64K`)** | **11,207 / 12,273 / 12,173 tok/s** | — | 11,602 / 12,326 / 12,064 tok/s |
+| **Prefill (`250K` cold / warm)** | **11,324.3 tok/s / 0.229 s** | 11,302.7 tok/s / 0.248 s | 11,006.2 tok/s / 0.238 s |
 | **KLD vs BF16 (`1,157` pos)** | **0.018040 mean** (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) |
-| **Checks (`autodiagnose` / NIAH / vision / tools / uncensored)** | 4/4 / 100% / PASS / PASS / PASS | 4/4 / 100% / PASS / PASS / PASS | 4/4 / 100% / PASS / PASS / PASS |
+| **CPU host paths (`chain_block_hash` / `lanczos` / BPE no-norm)** | **0.38–0.39 ns/tok / 6.8–7.1 ms / 75.2–77.2 MB/s** | — | 0.86 ns/tok / 13.1 ms / 53.1 MB/s |
+| **Checks (`Cargo` / `ISA` / `CTest` / `ELF` / `autodiagnose` / 5-func)** | 176 / 0 / 253 / 0 / 4/4 / PASS | — | — / — / 253 / 0 / 4/4 / PASS |
 
 ### Model Format & Quality vs BF16
 
@@ -58,7 +60,7 @@ Per-domain breakdown (`IQ8R-HQ` + `i8` KV, exact wire):
 | `json_tool` | 162 | 0.02944 | 0.007574 | 94.44% |
 | `systems_rocm` | 126 | 0.03389 | 0.011421 | 92.86% |
 
-### Quick Start (`v1.2.0`)
+### Quick Start (`v2.0.0`)
 
 #### 1. Download the pre-quantized `.rad` container & config from Hugging Face
 
@@ -90,7 +92,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 Check your `video` and `render` group GIDs (`getent group video render | cut -d: -f3` — `44` and `992` on Ubuntu 24.04) and verify no other container holds `/dev/kfd` (`ls -A /sys/class/kfd/kfd/proc/` should be empty):
 
 ```sh
-docker pull ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0
+docker pull ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v2.0.0
 
 docker run -d --name qwen4-radiance \
   --device=/dev/kfd --device=/dev/dri \
@@ -103,7 +105,7 @@ docker run -d --name qwen4-radiance \
   -e RADIANCE_QSA_SCORE_NT=0 \
   -p 8000:8000 \
   -v /mnt/fast-storage/Qwen4-35B-A3B-Uncensored-rad:/models \
-  ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0 \
+  ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v2.0.0 \
   --config /models/radiance.yaml
 ```
 
