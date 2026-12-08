@@ -304,6 +304,15 @@ static int vmem_owner_of(const VMem* v) {
 
 int64_t rad_dev_vmem_committed(void) { return g_vmem_committed.load(std::memory_order_relaxed); }
 
+std::string rad_dev_foreign_holders(int ord) {
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    if (std::strcmp(device_backend_name(), "aql") == 0) return aql_foreign_holders(ord);
+#else
+    (void)ord;
+#endif
+    return std::string();
+}
+
 /* Both checks: a backend may have the entries on a driver with no virtual memory manager
  * (granularity 0). Checking only the pointers would reserve a range that can never be backed. */
 bool    VMem::supported()   { return dev()->vmem_reserve != nullptr && VMem::granularity() > 0; }

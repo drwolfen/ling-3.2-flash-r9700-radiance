@@ -1,0 +1,159 @@
+{
+ "when": "2026-12-08 05:16:39",
+ "conc": 1,
+ "gen": 1024,
+ "seconds": 20.0,
+ "window": 20,
+ "stalled": false,
+ "seed": null,
+ "t0": 1796703377.3771937,
+ "tok_s_windows": [
+  269.4
+ ],
+ "engine_windows": [
+  {
+   "tok_s": 267.9,
+   "dec_ms": 7.69,
+   "tok_step": 2.08,
+   "accept": 0.362,
+   "busy": 0.997,
+   "gap_ms": 0.02,
+   "steps_s": 128.8,
+   "mixed": 0
+  }
+ ],
+ "requests": [
+  {
+   "t0": 1796703377.38,
+   "t1": 1796703381.43,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 2
+  },
+  {
+   "t0": 1796703381.43,
+   "t1": 1796703384.84,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 6
+  },
+  {
+   "t0": 1796703384.84,
+   "t1": 1796703388.17,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 6
+  },
+  {
+   "t0": 1796703388.17,
+   "t1": 1796703392.27,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 1
+  },
+  {
+   "t0": 1796703392.27,
+   "t1": 1796703396.54,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 1
+  },
+  {
+   "t0": 1796703396.54,
+   "t1": 1796703399.74,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 9
+  }
+ ],
+ "settings": {
+  "0000:1a:00.0": {
+   "cap": 235,
+   "cap_max": 330,
+   "cap_default": 300,
+   "vddgfx_offset_mv": -70,
+   "fan_target": 85,
+   "dev": "/sys/class/drm/card1/device",
+   "hwmon": "/sys/class/drm/card1/device/hwmon/hwmon6"
+  },
+  "0000:3d:00.0": {
+   "cap": 235,
+   "cap_max": 330,
+   "cap_default": 300,
+   "vddgfx_offset_mv": -70,
+   "fan_target": 85,
+   "dev": "/sys/class/drm/card2/device",
+   "hwmon": "/sys/class/drm/card2/device/hwmon/hwmon7"
+  }
+ },
+ "cards": {
+  "0000:1a:00.0": {
+   "samples": 200,
+   "clk_p10": 3405,
+   "clk_p50": 3412,
+   "clk_p90": 3417,
+   "W_p50": 234,
+   "W_max": 239,
+   "hot_max": 92,
+   "mem_max": 68,
+   "vrgfx_max": 57,
+   "fan_max": 3365,
+   "mv_p50": 1086,
+   "flags": {
+    "PPT0": {
+     "share": 0.945,
+     "clk_on": 3412,
+     "clk_off": 3332,
+     "idle_share": 0.0,
+     "status": "no-effect",
+     "binding": false
+    },
+    "TEMP_HOTSPOT": {
+     "share": 1.0,
+     "clk_on": 3412,
+     "clk_off": null,
+     "idle_share": 0.86,
+     "status": "idle",
+     "binding": false
+    }
+   }
+  },
+  "0000:3d:00.0": {
+   "samples": 200,
+   "clk_p10": 3371,
+   "clk_p50": 3386,
+   "clk_p90": 3400,
+   "W_p50": 234,
+   "W_max": 241,
+   "hot_max": 100,
+   "mem_max": 76,
+   "vrgfx_max": 62,
+   "fan_max": 3784,
+   "mv_p50": 1075,
+   "flags": {
+    "PPT0": {
+     "share": 0.95,
+     "clk_on": 3387,
+     "clk_off": 3318,
+     "idle_share": 0.0,
+     "status": "no-effect",
+     "binding": false
+    },
+    "TEMP_HOTSPOT": {
+     "share": 1.0,
+     "clk_on": 3386,
+     "clk_off": null,
+     "idle_share": 0.96,
+     "status": "idle",
+     "binding": false
+    }
+   }
+  }
+ }
+}

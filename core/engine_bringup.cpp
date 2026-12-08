@@ -6237,6 +6237,22 @@ int Engine::start() {
                 cfg_.tp, cfg_.tp, devs.size(), inventory.c_str());
         return RAD_E_DEVICE;
     }
+    if (const char* pf = std::getenv("RADIANCE_KFD_PREFLIGHT"); !pf || std::strcmp(pf, "0") != 0) {
+        bool any_gfx12 = false;
+        for (int i = 0; i < std::min((int)devs.size(), (int)cfg_.tp); ++i) {
+            const int d = devs[(size_t)i];
+            const std::string h = rad_dev_foreign_holders(d);
+            if (!h.empty()) RAD_WARN("preflight: card %d has existing KFD allocations:%s", d, h.c_str());
+            RadDeviceProps p{};
+            if (rad_dev_props(d, &p) == RAD_OK && std::strncmp(p.arch, "gfx12", 5) == 0) any_gfx12 = true;
+        }
+        if (any_gfx12) {
+            const char* hq = std::getenv("GPU_MAX_HW_QUEUES");
+            if (!hq || !*hq || std::atoi(hq) > 1)
+                RAD_WARN("preflight: gfx12xx device active with GPU_MAX_HW_QUEUES=%s "
+                         "(recommended GPU_MAX_HW_QUEUES=1 on RDNA4)", hq && *hq ? hq : "unset");
+        }
+    }
     /* The machine before the model: a refusal here costs a second, after the load it costs the
      * load. */
     RAD_TRY(check_configuration(devs));

@@ -399,6 +399,13 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
     dc.n_taps   = m.n_taps;
     dc.block    = ctx->max_spec + 1;
+    {
+        const char* se = std::getenv("RADIANCE_DF2_SHORT_BLOCK");
+        if (!(se && se[0] == '0' && !se[1])) {
+            dc.short_block = 1;
+            dc.short_rows  = 4;
+        }
+    }
     dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
     dc.group    = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
     dc.sel_rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
@@ -551,6 +558,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         return RAD_E_FORMAT;
     }
     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
+    if (m.df.block_lo > 0)
+        RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
 
     rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
                 "ffn %lld, %s attention with a %lld-token window, %d tap(s) of the wide stream's "

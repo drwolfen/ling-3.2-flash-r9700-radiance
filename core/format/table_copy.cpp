@@ -6,11 +6,13 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -36,10 +38,14 @@ int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
     if (!why || !src || !buf || n <= 0) return RAD_E_INVAL;
     const int64_t huge = (int64_t)2 << 20;
 
-    /* One reader per hardware thread up to 16, each reading its own contiguous span in 64 MiB
-     * pieces: a drive serves 16 queued reads at full rate, and spans keep each reader
-     * sequential. */
-    const int nt = (int)std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    /* One reader per hardware thread up to 24 (16 when RADIANCE_PLE_NUMA_THP=0), each reading
+     * its own contiguous span in 64 MiB pieces. */
+    static const bool thp_opt = [] {
+        const char* e = std::getenv("RADIANCE_PLE_NUMA_THP");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    const unsigned max_nt = (thp_opt && n >= ((int64_t)1 << 30)) ? 24u : 16u;
+    const int nt = (int)std::max(1u, std::min(max_nt, std::thread::hardware_concurrency()));
     const int64_t piece = (int64_t)64 << 20;
     const int64_t span = ((n + nt - 1) / nt + huge - 1) & ~(huge - 1);
     std::atomic<int> err{RAD_OK};
@@ -71,11 +77,46 @@ int table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
     *out = TableCopy{};
     const size_t huge = (size_t)2 << 20;
     const size_t sz = ((size_t)n + huge - 1) & ~(huge - 1);
-    void* m = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                     -1, 0);
-    if (m == MAP_FAILED) {
-        *why = fmt("mmap of %s: %s", humanb((int64_t)sz).c_str(), std::strerror(errno));
-        return RAD_E_NOMEM;
+    static const bool thp_opt = [] {
+        const char* e = std::getenv("RADIANCE_PLE_NUMA_THP");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    void* m = nullptr;
+    if (thp_opt) {
+        void* raw = ::mmap(nullptr, sz + huge, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (raw == MAP_FAILED) {
+            *why = fmt("mmap of %s: %s", humanb((int64_t)sz).c_str(), std::strerror(errno));
+            return RAD_E_NOMEM;
+        }
+        const uintptr_t lo = (uintptr_t)raw;
+        const uintptr_t at = (lo + huge - 1) & ~(huge - 1);
+        if (at > lo) ::munmap(raw, at - lo);
+        if (lo + huge > at) ::munmap((void*)(at + sz), lo + huge - at);
+        m = (void*)at;
+        int node = 0;
+        if (const char* e = std::getenv("RADIANCE_PINNED_NUMA_NODE"); e && *e) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (*end == '\0' && v >= 0 && v < 1024) node = (int)v;
+        }
+        constexpr int kMaxNodes = 1024;
+        constexpr int kBits = 8 * (int)sizeof(unsigned long);
+        unsigned long mask[kMaxNodes / kBits] = {};
+        mask[node / kBits] |= 1ul << (node % kBits);
+        constexpr int kMpolPreferred = 1, kMpolBind = 2, kMpolStaticNodes = 1 << 15;
+        if (::syscall(SYS_mbind, m, (unsigned long)sz, kMpolBind | kMpolStaticNodes, mask,
+                      (unsigned long)kMaxNodes + 1, 0u) != 0) {
+            (void)::syscall(SYS_mbind, m, (unsigned long)sz, kMpolPreferred | kMpolStaticNodes, mask,
+                            (unsigned long)kMaxNodes + 1, 0u);
+        }
+    } else {
+        m = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                   -1, 0);
+        if (m == MAP_FAILED) {
+            *why = fmt("mmap of %s: %s", humanb((int64_t)sz).c_str(), std::strerror(errno));
+            return RAD_E_NOMEM;
+        }
     }
     (void)::madvise(m, sz, MADV_HUGEPAGE);
     if (::mlock2(m, sz, MLOCK_ONFAULT) != 0) {

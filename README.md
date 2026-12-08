@@ -1,3 +1,39 @@
+# qwen4-35b-a3b-r9700-radiance (v1.2.0)
+
+Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (`v2.6.0`) tuned for **Qwen4-35B-A3B Uncensored** (`AtomicChat/qwen4-35b-a3b-uncensored`) on **dual AMD Radeon AI PRO R9700 (`gfx1201`, 64 GiB VRAM)** + dual Xeon Platinum 8160 AVX-512 hosts over PCIe 3.0 x16.
+
+- **Pre-built Docker image:** `ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0` (`:latest`)
+- **Quantization recipe:** [`data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe`](data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe) (`54.22 GiB` with DFlash2 drafter; PLE n-gram `0x3ba8` pinned in NUMA-0 host RAM `19.07 GiB`; trunk + experts 100% VRAM-resident `17.98 GiB/card`; `10.73 GiB/card` `i8` KV = `1,936,388` tokens = `3.7` full `512K` sessions)
+- **Release changelog:** [`CHANGELOG.md`](CHANGELOG.md)
+- **Audits:** [`docs/AFFINITY_PORT_AUDIT.md`](docs/AFFINITY_PORT_AUDIT.md) · [`docs/PEER_ENGINES_AUDIT.md`](docs/PEER_ENGINES_AUDIT.md)
+
+### Verified Benchmarks (`v1.2.0`, Dual R9700 `gfx1201`, 235 W cap)
+
+| Metric | Production (`d=3`, `QSA_NT=0`) | Production (`d=3`, `QSA_NT=1`) | Pass 2 `d=7` + `short_block` |
+|---|---|---|---|
+| **Single-stream decode (`c1`)** | **320.06 tok/s** | 302.65 tok/s (`269` cardclock) | 245.57 tok/s (`218` cardclock) |
+| **4-stream decode (`c4`)** | **670.26 tok/s** (`167.57`/s) | 662.08 tok/s (`165.52`/s) | 645.81 tok/s (`161.45`/s) |
+| **Prefill (`4K / 16K / 64K`)** | — | 11,602 / 12,326 / 12,064 tok/s | 11,857 / 12,444 / 12,165 tok/s |
+| **Prefill (`250K` cold / warm)** | **11,302.7 tok/s** / 0.248 s | 11,006.2 tok/s / 0.238 s | 11,110.3 tok/s / 0.218 s |
+| **KLD vs BF16 (`1,157` pos)** | **0.018040 mean** (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) |
+| **Checks (`autodiagnose` / NIAH / vision / tools / uncensored)** | 4/4 / 100% / PASS / PASS / PASS | 4/4 / 100% / PASS / PASS / PASS | 4/4 / 100% / PASS / PASS / PASS |
+
+### Quick Start (`v1.2.0`)
+
+```sh
+docker pull ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0
+docker run -d --name qwen4-radiance \
+  --device=/dev/kfd --device=/dev/dri --group-add 44 --group-add 992 \
+  --ipc=host --ulimit memlock=-1 --security-opt seccomp=unconfined --cpuset-cpus=0-95 \
+  -e GPU_MAX_HW_QUEUES=1 -e RADIANCE_SPEC_RECOVERY_V2=1 -e RADIANCE_QSA_SCORE_NT=0 \
+  -p 8000:8000 -v /mnt/fast-storage/Qwen4-35B-A3B-Uncensored-rad:/models \
+  ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v1.2.0 --config /models/radiance.yaml
+```
+
+On this host, swap between `qwen4-radiance.service` and `deepseek-v41-affinity.service` safely (with KFD wait and Hermes config sync) via `~/.local/bin/switch-heavy-engine.sh {status|qwen4|affinity}`.
+
+---
+
 # radiance
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.

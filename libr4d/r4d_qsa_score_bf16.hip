@@ -247,7 +247,7 @@ constexpr long long kMxMinTiles    = 4;
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,                             \
     const int32_t* __restrict__ nc, float* __restrict__ out, int M, int nb, int nseq,           \
     int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec
-template <int HEADS>
+template <int HEADS, bool NT>
 __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
 
     const int lane = threadIdx.x & (kWave - 1), wave = threadIdx.x >> 5;
@@ -324,8 +324,16 @@ __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
             }
             float* op = out + (size_t)row * out_ld + b0 + 8 * half;
             if (vec && b0 + 16 <= bend) {
-                *(float4*)op       = make_float4(v[0], v[1], v[2], v[3]);
-                *(float4*)(op + 4) = make_float4(v[4], v[5], v[6], v[7]);
+                if constexpr (NT) {
+                    using qsa_f4 = float __attribute__((ext_vector_type(4)));
+                    const qsa_f4 lo = {v[0], v[1], v[2], v[3]};
+                    const qsa_f4 hi = {v[4], v[5], v[6], v[7]};
+                    __builtin_nontemporal_store(lo, (qsa_f4*)op);
+                    __builtin_nontemporal_store(hi, (qsa_f4*)(op + 4));
+                } else {
+                    *(float4*)op       = make_float4(v[0], v[1], v[2], v[3]);
+                    *(float4*)(op + 4) = make_float4(v[4], v[5], v[6], v[7]);
+                }
             } else {
 #pragma unroll
                 for (int e = 0; e < 8; ++e)
@@ -338,12 +346,12 @@ __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
 
 /* The kernel around the body, whose blocks and threads return where their work ends: CH `r4dchain`
  * is the chained form (r4d_chain.h). */
-template <int HEADS, class CH>
+template <int HEADS, class CH, bool NT>
 __global__ __launch_bounds__(kMxWaves * kWave)
 void qsa_score_mx_kernel(QSA_SCORE_MX_PARAMS) {
     if (CH::on) r4d_chain_wait();
-    qsa_score_mx_body<HEADS>(q, bk, bt, cu, nc, out, M, nb, nseq, tpw, q_ld, bk_ld, bt_ld, out_ld,
-                             vec);
+    qsa_score_mx_body<HEADS, NT>(q, bk, bt, cu, nc, out, M, nb, nseq, tpw, q_ld, bk_ld, bt_ld,
+                                 out_ld, vec);
     if (CH::on) r4d_chain_done();
 }
 #undef QSA_SCORE_MX_PARAMS
@@ -388,14 +396,27 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
         if (tpw < kMxMinTiles) tpw = kMxMinTiles;
         const unsigned gx = (unsigned)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves));
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
-#define RAD_QSA_MX_E(H, CH_)                                                                      \
-        emit_rc = R4D_EMIT(stream, (qsa_score_mx_kernel<H, CH_>), dim3(gx, (unsigned)qt),         \
+        static const bool nt_env = [] {
+            const char* e = std::getenv("RADIANCE_QSA_SCORE_NT");
+            return !e || std::strcmp(e, "0") != 0;
+        }();
+        const bool use_nt = nt_env && vec && ((int64_t)M * (int64_t)nb * 4 > (32LL << 20));
+#define RAD_QSA_MX_E(H, CH_, NT_)                                                                 \
+        emit_rc = R4D_EMIT(stream, (qsa_score_mx_kernel<H, CH_, NT_>), dim3(gx, (unsigned)qt),    \
                            dim3(kMxWaves * kWave), 0, (const unsigned short*)q,                   \
                            (const unsigned short*)bk,                                             \
                            (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,            \
                            (float*)out, M, nb, nseq, (int)tpw, q_ld, bk_ld, bt_ld, out_ld, vec)
 #define RAD_QSA_MX(H)                                                                             \
-        do { if (chain) RAD_QSA_MX_E(H, r4dchain); else RAD_QSA_MX_E(H, R4dUnchained); } while (0)
+        do {                                                                                      \
+            if (use_nt) {                                                                         \
+                if (chain) RAD_QSA_MX_E(H, r4dchain, true);                                       \
+                else       RAD_QSA_MX_E(H, R4dUnchained, true);                                   \
+            } else {                                                                              \
+                if (chain) RAD_QSA_MX_E(H, r4dchain, false);                                      \
+                else       RAD_QSA_MX_E(H, R4dUnchained, false);                                  \
+            }                                                                                     \
+        } while (0)
         switch (heads) {
             case 1: RAD_QSA_MX(1); break;
             case 2: RAD_QSA_MX(2); break;
