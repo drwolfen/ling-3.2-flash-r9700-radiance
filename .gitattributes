@@ -1,0 +1,6 @@
+# Mark generated data/UCD/embedded asset C++ headers & tables so GitHub Linguist
+# reflects authored host code accurately.
+core/server/dashboard_page.h linguist-generated=true
+core/text/unicode_norm_data.cpp linguist-generated=true
+core/text/tokenizer_ucd.cpp linguist-generated=true
+core/text/tokenizer_grapheme_ucd.cpp linguist-generated=true

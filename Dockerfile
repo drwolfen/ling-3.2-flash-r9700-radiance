@@ -314,8 +314,10 @@ ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
 ARG VERSION=dev
 ARG REVISION=unknown
 
-LABEL org.opencontainers.image.title="radiance" \
-      org.opencontainers.image.description="LLM inference engine for AMD GPUs" \
+LABEL org.opencontainers.image.title="qwen4-35b-a3b-r9700-radiance" \
+      org.opencontainers.image.description="R9700 (gfx1201) optimized Radiance engine for Qwen4-35B-A3B Uncensored" \
+      org.opencontainers.image.source="https://github.com/drwolfen/qwen4-35b-a3b-r9700-radiance" \
+      org.opencontainers.image.url="https://github.com/drwolfen/qwen4-35b-a3b-r9700-radiance" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.licenses="Apache-2.0" \

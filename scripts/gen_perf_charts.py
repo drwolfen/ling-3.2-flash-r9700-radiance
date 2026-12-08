@@ -91,6 +91,12 @@ def build_decode_chart() -> str:
     smart = load_json("v200_smart_exact_dry.json")
     if smart is not None:
         milestones.append(("v2.0.0 Smart", "exact+DRY+xhigh", "v200_smart_exact_dry.json", ("v200_smart_cc1.json", "v200_smart_cc4.json")))
+    for vtag, vsub, vfile, vpair in [
+        ("v3.0.0 P1", "gfx1201+Rust", "v300_p1_smart.json", ("v300_p1_cc1.json", "v300_p1_cc4.json")),
+        ("v3.0.0 Final", "gfx1201+Rust P2", "v300_final_smart.json", ("v300_final_cc1.json", "v300_final_cc4.json")),
+    ]:
+        if load_json(vfile) is not None:
+            milestones.append((vtag, vsub, vfile, vpair))
 
     rows = []
     for label, sub, bfile, cpair in milestones:
@@ -114,12 +120,13 @@ def build_decode_chart() -> str:
     peak_c4 = max(r[3] for r in rows)
     v200_c1 = rows[-1][2]
     v200_cc1 = next((r[4] for r in reversed(rows) if r[4] is not None), 0.0)
-    badge_top = f"Peak c4 agg decode: {peak_c4:.2f} tok/s (v1.2.0 NT=0) · v2.0.0 c4: {rows[-1][3]:.2f} tok/s"
-    badge_bot = f"Peak c1 decode: 341.94 tok/s (v1.1.0 P1) · Latest c1: {v200_c1:.2f} ({v200_cc1:.1f} cardclock)"
+    latest_tag = rows[-1][0]
+    badge_top = f"Peak c4 agg decode: {peak_c4:.2f} tok/s (v1.2.0 NT=0) · {latest_tag} c4: {rows[-1][3]:.2f} tok/s"
+    badge_bot = f"Peak c1 decode: 341.94 tok/s (v1.1.0 P1) · {latest_tag} c1: {v200_c1:.2f} ({v200_cc1:.1f} cardclock)"
     lines = svg_header(
         W,
         H,
-        "Decode Throughput Progression (c4 & c1) — v1.0.0 → v2.0.0",
+        f"Decode Throughput Progression (c4 & c1) — v1.0.0 → {latest_tag}",
         "Dual AMD R9700 (gfx1201, TP=2, 235 W cap, IQ8R-HQ + DFlash2); bench_qwen4 (256/384 tok) & cardclock (20 s @ 1024 tok · higher is better ↑)",
         badge_top,
         badge_bot,
@@ -173,6 +180,17 @@ def build_decode_chart() -> str:
         lines.append(f'  <line x1="{x:.1f}" y1="{b_top}" x2="{x:.1f}" y2="{b_bot + 12}" stroke="#1c2128" stroke-width="1" />')
         lines.append(f'  <text x="{x:.1f}" y="716" text-anchor="middle" fill="{TEXT}" font-size="10.2" font-weight="700">{escape(label)}</text>')
         lines.append(f'  <text x="{x:.1f}" y="732" text-anchor="middle" fill="{MUTED}" font-size="9.4">{escape(sub)}</text>')
+
+    # Annotate Reasoning & Anti-Loop Change transition between v2.0.0 Rust and v2.0.0 Smart
+    smart_idx = next((idx for idx, r in enumerate(rows) if r[0] == "v2.0.0 Smart"), None)
+    if smart_idx is not None and smart_idx > 0:
+        rx = 0.5 * (xs[smart_idx - 1] + xs[smart_idx])
+        lines.append(f'  <line x1="{rx:.1f}" y1="{t_top + 4}" x2="{rx:.1f}" y2="{b_bot + 12}" stroke="#f43f5e" stroke-width="1.8" stroke-dasharray="5,4" />')
+        box_w = 278
+        box_x = min(max(px0 + 10, rx - box_w / 2), px1 - box_w - 10)
+        lines.append(f'  <rect x="{box_x:.1f}" y="{t_bot - 36}" width="{box_w}" height="34" rx="6" fill="{BG_DARK}" fill-opacity="0.94" stroke="#f43f5e" stroke-width="1.2" />')
+        lines.append(f'  <text x="{box_x + box_w/2:.1f}" y="{t_bot - 22}" text-anchor="middle" fill="#fda4af" font-size="10.0" font-weight="700">▲ Reasoning &amp; Anti-Loop Change</text>')
+        lines.append(f'  <text x="{box_x + box_w/2:.1f}" y="{t_bot - 9}" text-anchor="middle" fill="{TEXT2}" font-size="8.8">tp-wire: exact · xhigh · DRY 0.5@1.75 · pp 0.35 · budget 12K</text>')
 
     # Plot c4 primary series + area
     c4_pts = [(xs[i], y_map(rows[i][3], 530, 705, t_top, t_bot)) for i in range(n)]
@@ -231,6 +249,12 @@ def build_prefill_startup_chart() -> str:
     smart = load_json("v200_smart_exact_dry.json")
     if smart is not None:
         milestones.append(("v2.0.0 Smart", "v200_smart_exact_dry.json"))
+    for vtag, vfile in [
+        ("v3.0.0 P1", "v300_p1_smart.json"),
+        ("v3.0.0 Final", "v300_final_smart.json"),
+    ]:
+        if load_json(vfile) is not None:
+            milestones.append((vtag, vfile))
 
     pp_rows = []
     for label, fname in milestones:
@@ -285,6 +309,16 @@ def build_prefill_startup_chart() -> str:
     for i, (label, _, _) in enumerate(pp_rows):
         lines.append(f'  <line x1="{xs[i]:.1f}" y1="{ptop}" x2="{xs[i]:.1f}" y2="{pbot}" stroke="#1c2128" stroke-width="1" />')
         lines.append(f'  <text x="{xs[i]:.1f}" y="574" text-anchor="middle" fill="{TEXT}" font-size="10.0" font-weight="700">{escape(label)}</text>')
+
+    smart_idx = next((idx for idx, r in enumerate(pp_rows) if r[0] == "v2.0.0 Smart"), None)
+    if smart_idx is not None and smart_idx > 0:
+        rx = 0.5 * (xs[smart_idx - 1] + xs[smart_idx])
+        lines.append(f'  <line x1="{rx:.1f}" y1="{ptop + 4}" x2="{rx:.1f}" y2="{pbot}" stroke="#f43f5e" stroke-width="1.8" stroke-dasharray="5,4" />')
+        box_w = 248
+        box_x = min(max(lx0 + 8, rx - box_w / 2), lx1 - box_w - 8)
+        lines.append(f'  <rect x="{box_x:.1f}" y="{pbot - 42}" width="{box_w}" height="34" rx="6" fill="{BG_DARK}" fill-opacity="0.94" stroke="#f43f5e" stroke-width="1.2" />')
+        lines.append(f'  <text x="{box_x + box_w/2:.1f}" y="{pbot - 28}" text-anchor="middle" fill="#fda4af" font-size="9.6" font-weight="700">▲ Reasoning &amp; Anti-Loop Change</text>')
+        lines.append(f'  <text x="{box_x + box_w/2:.1f}" y="{pbot - 15}" text-anchor="middle" fill="{TEXT2}" font-size="8.4">tp-wire: exact · xhigh · DRY 0.5@1.75 · budget 12K</text>')
 
     for tok, col, label_off, dashed in ((16384, CYAN, -9, False), (65536, TEAL, 14, False), (250000, AMBER, -10, False), (4096, VIOLET, 14, True)):
         pts = [(xs[i], y_map(r[1][tok][0], pp_min, pp_max, ptop, pbot), r[1][tok][0]) for i, r in enumerate(pp_rows) if tok in r[1]]
