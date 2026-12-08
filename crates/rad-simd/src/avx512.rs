@@ -288,47 +288,44 @@ pub unsafe fn b64_encode_run_avx512(in_ptr: *const u8, n: usize, out_ptr: *mut u
     let shuf = _mm512_broadcast_i32x4(_mm_setr_epi8(
         1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
     ));
-    while i + 52 <= n {
-        let mut x = _mm512_castsi128_si512(_mm_loadu_si128(in_ptr.add(i) as *const __m128i));
-        x = _mm512_inserti32x4::<1>(x, _mm_loadu_si128(in_ptr.add(i + 12) as *const __m128i));
-        x = _mm512_inserti32x4::<2>(x, _mm_loadu_si128(in_ptr.add(i + 24) as *const __m128i));
-        x = _mm512_inserti32x4::<3>(x, _mm_loadu_si128(in_ptr.add(i + 36) as *const __m128i));
+    let m_hi = _mm512_set1_epi32(0x0fc0_fc00);
+    let k_hi = _mm512_set1_epi32(0x0400_0040);
+    let m_lo = _mm512_set1_epi32(0x003f_03f0);
+    let k_lo = _mm512_set1_epi32(0x0100_0010);
+    let c51 = _mm512_set1_epi8(51);
+    let c26 = _mm512_set1_epi8(26);
+    let c13 = _mm512_set1_epi8(13);
+    let lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0,
+    ));
+
+    let encode_block = |src: *const u8| -> __m512i {
+        let mut x = _mm512_castsi128_si512(_mm_loadu_si128(src as *const __m128i));
+        x = _mm512_inserti32x4::<1>(x, _mm_loadu_si128(src.add(12) as *const __m128i));
+        x = _mm512_inserti32x4::<2>(x, _mm_loadu_si128(src.add(24) as *const __m128i));
+        x = _mm512_inserti32x4::<3>(x, _mm_loadu_si128(src.add(36) as *const __m128i));
         let sp = _mm512_shuffle_epi8(x, shuf);
-        let t1 = _mm512_mulhi_epu16(
-            _mm512_and_si512(sp, _mm512_set1_epi32(0x0fc0_fc00)),
-            _mm512_set1_epi32(0x0400_0040),
-        );
-        let t3 = _mm512_mullo_epi16(
-            _mm512_and_si512(sp, _mm512_set1_epi32(0x003f_03f0)),
-            _mm512_set1_epi32(0x0100_0010),
-        );
+        let t1 = _mm512_mulhi_epu16(_mm512_and_si512(sp, m_hi), k_hi);
+        let t3 = _mm512_mullo_epi16(_mm512_and_si512(sp, m_lo), k_lo);
         let f = _mm512_or_si512(t1, t3);
-        let mut off = _mm512_set1_epi8(65);
-        off = _mm512_mask_add_epi8(
-            off,
-            _mm512_cmpgt_epi8_mask(f, _mm512_set1_epi8(25)),
-            off,
-            _mm512_set1_epi8(6),
-        );
-        off = _mm512_mask_add_epi8(
-            off,
-            _mm512_cmpgt_epi8_mask(f, _mm512_set1_epi8(51)),
-            off,
-            _mm512_set1_epi8(-75),
-        );
-        off = _mm512_mask_add_epi8(
-            off,
-            _mm512_cmpgt_epi8_mask(f, _mm512_set1_epi8(61)),
-            off,
-            _mm512_set1_epi8(-15),
-        );
-        off = _mm512_mask_add_epi8(
-            off,
-            _mm512_cmpgt_epi8_mask(f, _mm512_set1_epi8(62)),
-            off,
-            _mm512_set1_epi8(3),
-        );
-        _mm512_storeu_si512(out_ptr.add(o) as *mut _, _mm512_add_epi8(f, off));
+        let res = _mm512_subs_epu8(f, c51);
+        let less = _mm512_cmpgt_epi8_mask(c26, f);
+        let idx = _mm512_mask_mov_epi8(res, less, c13);
+        let off = _mm512_shuffle_epi8(lut, idx);
+        _mm512_add_epi8(f, off)
+    };
+
+    while i + 100 <= n {
+        let e0 = encode_block(in_ptr.add(i));
+        let e1 = encode_block(in_ptr.add(i + 48));
+        _mm512_storeu_si512(out_ptr.add(o) as *mut _, e0);
+        _mm512_storeu_si512(out_ptr.add(o + 64) as *mut _, e1);
+        i += 96;
+        o += 128;
+    }
+    while i + 52 <= n {
+        let e0 = encode_block(in_ptr.add(i));
+        _mm512_storeu_si512(out_ptr.add(o) as *mut _, e0);
         i += 48;
         o += 64;
     }

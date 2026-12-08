@@ -5,14 +5,26 @@
 use std::ffi::CStr;
 use std::mem::size_of;
 use std::os::raw::c_char;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use rad_core::{RAD_E_INVAL, RAD_E_SHAPE, RAD_OK};
 use rayon::prelude::*;
 
 pub const TRIE_NONE: u32 = u32::MAX;
-const PAR_SORT_THRESHOLD: usize = 4096;
-const PAR_DECODE_CHUNK: usize = 4096;
+const PAR_SORT_THRESHOLD: usize = 65536;
+const PAR_DECODE_CHUNK: usize = 16384;
+
+fn gbnf_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4);
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()
+    })
+    .as_ref()
+}
 
 /// A UTF-8 sequence split across token boundaries.
 #[repr(C)]
@@ -98,28 +110,44 @@ pub fn decode_utf8(src: &[u8], partial_start: PartialUtf8, out: &mut Vec<u32>) -
     }
 
     let mut pos = 0usize;
-    while pos < bytes.len() && n_remain > 0 {
-        let next_byte = bytes[pos];
-        if (next_byte >> 6) != 2 {
-            out.push(0);
-            return PartialUtf8 {
-                value: 0,
-                n_remain: -1,
-            };
+    if n_remain == 0 {
+        let mut ascii_end = 0usize;
+        while ascii_end < bytes.len() && bytes[ascii_end] < 0x80 {
+            out.push(bytes[ascii_end] as u32);
+            ascii_end += 1;
         }
-        value = (value << 6) + (next_byte & 0x3F) as u32;
-        pos += 1;
-        n_remain -= 1;
-        if !utf8_step_ok(value, n_remain) {
-            out.push(0);
-            return PartialUtf8 {
-                value: 0,
-                n_remain: -1,
-            };
+        if ascii_end > 0 {
+            value = bytes[ascii_end - 1] as u32;
         }
-    }
-    if partial_start.n_remain > 0 && n_remain == 0 {
-        out.push(value);
+        if ascii_end == bytes.len() {
+            out.push(0);
+            return PartialUtf8 { value, n_remain: 0 };
+        }
+        pos = ascii_end;
+    } else {
+        while pos < bytes.len() && n_remain > 0 {
+            let next_byte = bytes[pos];
+            if (next_byte >> 6) != 2 {
+                out.push(0);
+                return PartialUtf8 {
+                    value: 0,
+                    n_remain: -1,
+                };
+            }
+            value = (value << 6) + (next_byte & 0x3F) as u32;
+            pos += 1;
+            n_remain -= 1;
+            if !utf8_step_ok(value, n_remain) {
+                out.push(0);
+                return PartialUtf8 {
+                    value: 0,
+                    n_remain: -1,
+                };
+            }
+        }
+        if n_remain == 0 {
+            out.push(value);
+        }
     }
 
     while pos < bytes.len() {
@@ -249,30 +277,6 @@ impl TokenTrie {
             e: TrieEntry,
         }
 
-        let mut keyed: Vec<Keyed> = if n >= PAR_SORT_THRESHOLD {
-            ents.par_iter()
-                .map(|&e| {
-                    let off = e.off as usize;
-                    let p0 = cps[off];
-                    let p1 = if p0 != 0 { cps[off + 1] } else { 0 };
-                    let p2 = if p0 != 0 && p1 != 0 { cps[off + 2] } else { 0 };
-                    let key = ((p0 as u64) << 42) | ((p1 as u64) << 21) | (p2 as u64);
-                    Keyed { key, e }
-                })
-                .collect()
-        } else {
-            ents.iter()
-                .map(|&e| {
-                    let off = e.off as usize;
-                    let p0 = cps[off];
-                    let p1 = if p0 != 0 { cps[off + 1] } else { 0 };
-                    let p2 = if p0 != 0 && p1 != 0 { cps[off + 2] } else { 0 };
-                    let key = ((p0 as u64) << 42) | ((p1 as u64) << 21) | (p2 as u64);
-                    Keyed { key, e }
-                })
-                .collect()
-        };
-
         let cmp_keyed = |a: &Keyed, b: &Keyed| {
             a.key.cmp(&b.key).then_with(|| {
                 let mut pa = a.e.off as usize;
@@ -285,11 +289,42 @@ impl TokenTrie {
             })
         };
 
-        if n >= PAR_SORT_THRESHOLD {
-            keyed.par_sort_unstable_by(cmp_keyed);
+        let keyed: Vec<Keyed> = if n >= PAR_SORT_THRESHOLD {
+            let build_par = || {
+                let mut v: Vec<Keyed> = ents
+                    .par_iter()
+                    .map(|&e| {
+                        let off = e.off as usize;
+                        let p0 = cps[off];
+                        let p1 = if p0 != 0 { cps[off + 1] } else { 0 };
+                        let p2 = if p0 != 0 && p1 != 0 { cps[off + 2] } else { 0 };
+                        let key = ((p0 as u64) << 42) | ((p1 as u64) << 21) | (p2 as u64);
+                        Keyed { key, e }
+                    })
+                    .collect();
+                v.par_sort_unstable_by(cmp_keyed);
+                v
+            };
+            if let Some(pool) = gbnf_pool() {
+                pool.install(build_par)
+            } else {
+                build_par()
+            }
         } else {
-            keyed.sort_unstable_by(cmp_keyed);
-        }
+            let mut v: Vec<Keyed> = ents
+                .iter()
+                .map(|&e| {
+                    let off = e.off as usize;
+                    let p0 = cps[off];
+                    let p1 = if p0 != 0 { cps[off + 1] } else { 0 };
+                    let p2 = if p0 != 0 && p1 != 0 { cps[off + 2] } else { 0 };
+                    let key = ((p0 as u64) << 42) | ((p1 as u64) << 21) | (p2 as u64);
+                    Keyed { key, e }
+                })
+                .collect();
+            v.sort_unstable_by(cmp_keyed);
+            v
+        };
 
         for (dst, src) in ents.iter_mut().zip(keyed.iter()) {
             *dst = src.e;
@@ -613,16 +648,23 @@ impl GbnfVocabIndex {
             out
         };
 
-        let chunks: Vec<ChunkOut> = if n >= PAR_DECODE_CHUNK {
+        let chunks: Vec<ChunkOut> = if n >= 65536 {
             let n_chunks = n.div_ceil(PAR_DECODE_CHUNK);
-            (0..n_chunks)
-                .into_par_iter()
-                .map(|c| {
-                    let s = c * PAR_DECODE_CHUNK;
-                    let e = (s + PAR_DECODE_CHUNK).min(n);
-                    decode_range(s, e)
-                })
-                .collect()
+            let run_chunks = || {
+                (0..n_chunks)
+                    .into_par_iter()
+                    .map(|c| {
+                        let s = c * PAR_DECODE_CHUNK;
+                        let e = (s + PAR_DECODE_CHUNK).min(n);
+                        decode_range(s, e)
+                    })
+                    .collect()
+            };
+            if let Some(pool) = gbnf_pool() {
+                pool.install(run_chunks)
+            } else {
+                run_chunks()
+            }
         } else {
             vec![decode_range(0, n)]
         };

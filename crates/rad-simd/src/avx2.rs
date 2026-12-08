@@ -293,36 +293,28 @@ pub unsafe fn b64_encode_run_avx2(in_ptr: *const u8, n: usize, out_ptr: *mut u8)
         1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
         1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
     );
+    let m_hi = _mm256_set1_epi32(0x0fc0_fc00);
+    let k_hi = _mm256_set1_epi32(0x0400_0040);
+    let m_lo = _mm256_set1_epi32(0x003f_03f0);
+    let k_lo = _mm256_set1_epi32(0x0100_0010);
+    let c51 = _mm256_set1_epi8(51);
+    let c26 = _mm256_set1_epi8(26);
+    let c13 = _mm256_set1_epi8(13);
+    let lut = _mm256_setr_epi8(
+        71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0,
+        71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0,
+    );
     while i + 28 <= n {
         let mut x = _mm256_castsi128_si256(_mm_loadu_si128(in_ptr.add(i) as *const __m128i));
         x = _mm256_inserti128_si256::<1>(x, _mm_loadu_si128(in_ptr.add(i + 12) as *const __m128i));
         let sp = _mm256_shuffle_epi8(x, shuf);
-        let t1 = _mm256_mulhi_epu16(
-            _mm256_and_si256(sp, _mm256_set1_epi32(0x0fc0_fc00)),
-            _mm256_set1_epi32(0x0400_0040),
-        );
-        let t3 = _mm256_mullo_epi16(
-            _mm256_and_si256(sp, _mm256_set1_epi32(0x003f_03f0)),
-            _mm256_set1_epi32(0x0100_0010),
-        );
+        let t1 = _mm256_mulhi_epu16(_mm256_and_si256(sp, m_hi), k_hi);
+        let t3 = _mm256_mullo_epi16(_mm256_and_si256(sp, m_lo), k_lo);
         let f = _mm256_or_si256(t1, t3);
-        let mut off = _mm256_set1_epi8(65);
-        off = _mm256_add_epi8(
-            off,
-            _mm256_and_si256(_mm256_cmpgt_epi8(f, _mm256_set1_epi8(25)), _mm256_set1_epi8(6)),
-        );
-        off = _mm256_add_epi8(
-            off,
-            _mm256_and_si256(_mm256_cmpgt_epi8(f, _mm256_set1_epi8(51)), _mm256_set1_epi8(-75)),
-        );
-        off = _mm256_add_epi8(
-            off,
-            _mm256_and_si256(_mm256_cmpgt_epi8(f, _mm256_set1_epi8(61)), _mm256_set1_epi8(-15)),
-        );
-        off = _mm256_add_epi8(
-            off,
-            _mm256_and_si256(_mm256_cmpgt_epi8(f, _mm256_set1_epi8(62)), _mm256_set1_epi8(3)),
-        );
+        let res = _mm256_subs_epu8(f, c51);
+        let less = _mm256_cmpgt_epi8(c26, f);
+        let idx = _mm256_or_si256(res, _mm256_and_si256(less, c13));
+        let off = _mm256_shuffle_epi8(lut, idx);
         _mm256_storeu_si256(out_ptr.add(o) as *mut __m256i, _mm256_add_epi8(f, off));
         i += 24;
         o += 32;

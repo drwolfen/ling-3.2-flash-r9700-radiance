@@ -85,28 +85,23 @@ pub fn chain_block_hash(
     let mut pair_idx: u64 = 0;
 
     #[inline]
-    fn pack(toks: &[i32], i: usize) -> u64 {
-        let lo = (toks[i] as u32) as u64;
-        let hi = if i + 1 < toks.len() {
-            (toks[i + 1] as u32) as u64
-        } else {
-            0
-        };
+    fn pack2(lo_tok: i32, hi_tok: i32) -> u64 {
+        let lo = (lo_tok as u32) as u64;
+        let hi = (hi_tok as u32) as u64;
         lo | (hi << 32)
     }
 
-    let mut i = 0usize;
-    while n - i >= 8 {
+    let mut chunks = toks.chunks_exact(8);
+    for c in &mut chunks {
         salt = salt.wrapping_add(PHI);
-        s0 = lane_update(s0, pack(toks, i), salt, 0xbf58_476d_1ce4_e5b9, 23);
+        s0 = lane_update(s0, pack2(c[0], c[1]), salt, 0xbf58_476d_1ce4_e5b9, 23);
         salt = salt.wrapping_add(PHI);
-        s1 = lane_update(s1, pack(toks, i + 2), salt, 0x94d0_49bb_1331_11eb, 41);
+        s1 = lane_update(s1, pack2(c[2], c[3]), salt, 0x94d0_49bb_1331_11eb, 41);
         salt = salt.wrapping_add(PHI);
-        s2 = lane_update(s2, pack(toks, i + 4), salt, 0xff51_afd7_ed55_8ccd, 31);
+        s2 = lane_update(s2, pack2(c[4], c[5]), salt, 0xff51_afd7_ed55_8ccd, 31);
         salt = salt.wrapping_add(PHI);
-        s3 = lane_update(s3, pack(toks, i + 6), salt, 0xc4ce_b9fe_1a85_ec53, 53);
+        s3 = lane_update(s3, pack2(c[6], c[7]), salt, 0xc4ce_b9fe_1a85_ec53, 53);
         pair_idx = pair_idx.wrapping_add(4);
-        i += 8;
     }
 
     let mut fold = |w: u64| {
@@ -121,9 +116,12 @@ pub fn chain_block_hash(
         }
     };
 
-    while i < n {
-        fold(pack(toks, i));
-        i += 2;
+    let mut pairs = chunks.remainder().chunks_exact(2);
+    for p in &mut pairs {
+        fold(pack2(p[0], p[1]));
+    }
+    if let Some(&last_tok) = pairs.remainder().first() {
+        fold(pack2(last_tok, 0));
     }
 
     let lo_pos = block_begin;

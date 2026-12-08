@@ -379,8 +379,9 @@ impl NfcQuick {
         }
     }
 
-    /// Normalise `text` in place. Returns `false` when already NFC and untouched.
-    pub fn apply(&self, tables: &NormTables<'_>, text: &mut Vec<u8>) -> bool {
+    /// Normalise `text` into a new `Vec<u8>` only if changes are required.
+    /// Returns `None` when `text` is already NFC and needs no allocation.
+    pub fn apply_slice(&self, tables: &NormTables<'_>, text: &[u8]) -> Option<Vec<u8>> {
         let n = text.len();
         let mut out = Vec::new();
         let mut copied = 0usize;
@@ -425,11 +426,20 @@ impl NfcQuick {
             i = end;
         }
         if copied == 0 {
-            return false;
+            return None;
         }
         out.extend_from_slice(&text[copied..]);
-        *text = out;
-        true
+        Some(out)
+    }
+
+    /// Normalise `text` in place. Returns `false` when already NFC and untouched.
+    pub fn apply(&self, tables: &NormTables<'_>, text: &mut Vec<u8>) -> bool {
+        if let Some(out) = self.apply_slice(tables, text.as_slice()) {
+            *text = out;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -632,9 +642,7 @@ pub unsafe extern "C" fn rad_rust_nfc_quick_apply(
         std::slice::from_raw_parts(input, len)
     };
     let tbl = (*q).tables.as_tables();
-    let mut buf = slice.to_vec();
-    let changed = (*q).quick.apply(&tbl, &mut buf);
-    if changed {
+    if let Some(buf) = (*q).quick.apply_slice(&tbl, slice) {
         if let Some(f) = cb {
             f(buf.as_ptr(), buf.len(), ctx);
         }
