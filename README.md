@@ -8,6 +8,24 @@ Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radia
 - **Release changelog:** [`CHANGELOG.md`](CHANGELOG.md)
 - **Audits:** [`docs/AFFINITY_PORT_AUDIT.md`](docs/AFFINITY_PORT_AUDIT.md) · [`docs/PEER_ENGINES_AUDIT.md`](docs/PEER_ENGINES_AUDIT.md)
 
+### Performance Progression Across Releases
+
+> **Reading direction across charts:** Throughput curves and speedups (**`tok/s`** and relative **`x`**) are **higher is better (`↑`)**. Latency and build times (**warm TTFT `s`** and **GBNF vocab index `ms`**) are **lower is better (`↓`)**. Chart generator: [`scripts/gen_perf_charts.py`](scripts/gen_perf_charts.py).
+
+![Decode Throughput Progression (c4 & c1) Across Releases](docs/assets/perf-decode-progression.svg)
+
+![Prefill Throughput (4K–250K) & Latency Progression](docs/assets/perf-prefill-startup.svg)
+
+![Host C++ to Rust Rewrite Speedups (v1.2.0 to v2.0.0 Pass 1 & Pass 2)](docs/assets/perf-cpu-rust-rewrite.svg)
+
+### Smartest & Anti-Repetition Configuration (`radiance.yaml`)
+
+For maximum intelligence and runaway reasoning-loop suppression on long multi-turn agentic sessions, the production `radiance.yaml` profile sets:
+
+- **Bit-exact TP wire:** `tp-wire: exact` (removes lossy `wht6` quantization on prefill / large-batch all-reduces).
+- **Highest Qwen4 reasoning tier + soft budget:** `reasoning-effort: xhigh`, `reasoning-effort-map: high=xhigh`, `thinking-token-budget: 12288` (prevents unbounded `<think>` spirals from exhausting `max_tokens` before emitting tool calls/answers).
+- **DRY + Penalty + Min-P sampling defaults:** `temp: 1.0`, `top-p: 0.95`, `top-k: 20`, `min-p: 0.01`, `presence-penalty: 0.25`, `repeat-last-n: 128`, `dry-multiplier: 0.8`, `dry-base: 1.75`, `dry-allowed-length: 3`, `dry-penalty-last-n: 2048`, `dry-sequence-breakers: [":","\""]` (excludes `\n` and `*` from breakers so multi-line reasoning mantras and markdown filler phrases receive exponential DRY penalties).
+
 ### Verified Benchmarks (`v2.0.0` vs `v1.2.0`, Dual R9700 `gfx1201`, 235 W cap)
 
 | Metric | `v2.0.0` (Rust Host + Pass 2) | `v1.2.0` (`d=3`, `QSA_NT=0`) | `v1.2.0` Baseline |

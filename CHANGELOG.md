@@ -19,6 +19,8 @@ All notable changes to `qwen4-35b-a3b-r9700-radiance` (fork of [StillDeadcode/ra
   - `crates/rad-simd/src/{avx512,avx2}.rs`: replaced 4 serial threshold comparisons with Muła's `VPSHUFB` LUT + 2x AVX-512 unroll in `b64_encode_run`.
   - `crates/rad-sample/src/gbnf_trie.rs`: added capped `<=8`-thread `OnceLock<ThreadPool>` (`gbnf_pool()`) + `decode_utf8` ASCII fast-path, trimming 248K Qwen4 vocab index startup build from `90–98 ms` (`v1.2.0`) to `78–83 ms`.
 - **Reproducible `FROM scratch` Docker Build (`Dockerfile`):** Added `rustup 1.99.0`, offline `cargo fetch --locked`, and `RUSTFLAGS="-D warnings" cargo test --offline --workspace --release` gate before `llvm-check.sh` and `ctest`.
+- **Performance Progression Charts (`docs/assets/*.svg`, `scripts/gen_perf_charts.py`):** Added Affinity-style dark-theme SVGs (`perf-decode-progression.svg`, `perf-prefill-startup.svg`, `perf-cpu-rust-rewrite.svg`) backed by archived benchmark JSONs across `v1.0.0` → `v2.0.0`.
+- **Smartest & Anti-Repetition Profile (`radiance.yaml`):** Documented `tp-wire: exact`, `reasoning-effort: xhigh`, `reasoning-effort-map: high=xhigh`, `thinking-token-budget: 12288`, `min-p: 0.01`, `presence-penalty: 0.25`, `repeat-last-n: 128`, and DRY (`dry-multiplier: 0.8`, `dry-base: 1.75`, `dry-allowed-length: 3`, `dry-penalty-last-n: 2048`, `dry-sequence-breakers: [":","\""]`).
 
 ### Verified (Paired `v1.2.0` vs `v2.0.0`)
 - **Host & Build Gates:** `176/176` Cargo workspace tests (`0` warnings), `audit_cpu_isa.py --mode portable` `0` violations across 7 targets, `253/253` Docker CTests (`0` failures), `0` nonzero `private_segment_fixed_size` ELF spills in `/opt/radiance/share/radiance/kernels/libr4d.so`, `4/4` `--autodiagnose` PASS (`op_oracle 128/128`).
