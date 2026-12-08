@@ -169,7 +169,7 @@ impl Series {
             self.t.resize(self.cap, 0.0);
         }
         let i = self.head;
-        self.t[i] = (at * 1000.0).round() / 1000.0;
+        self.t[i] = round_ms(at);
         for col in self.cols.values_mut() {
             col[i] = f32::NAN;
         }
@@ -192,39 +192,13 @@ impl Series {
 
     /// Queries samples strictly newer than `since` and within `keep_s` of the latest sample.
     pub fn query_since(&self, since: f64) -> SeriesSlice {
-        let mut times = Vec::new();
-        let mut indices = Vec::new();
-        if self.len > 0 {
-            let first = (self.head + self.cap - self.len) % self.cap;
-            let newest = self.t[(self.head + self.cap - 1) % self.cap];
-            let oldest = newest - self.keep_s as f64;
-            for k in 0..self.len {
-                let i = (first + k) % self.cap;
-                let ti = self.t[i];
-                if ti > since && ti > oldest {
-                    indices.push(i);
-                    times.push(ti);
-                }
-            }
-        }
+        let (indices, times) = select_window(&self.t, self.head, self.len, self.cap, self.keep_s, since);
         let mut cols = BTreeMap::new();
         for (name, col) in &self.cols {
-            let any = indices.iter().any(|&i| col[i].is_finite());
-            if !any {
+            let Some(vals) = extract_col(col, &indices) else {
                 continue;
-            }
-            let vals: Vec<Option<f64>> = indices
-                .iter()
-                .map(|&i| {
-                    let v = col[i] as f64;
-                    if v.is_finite() {
-                        Some(round4(v))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            cols.insert(name.clone(), vals);
+            };
+            cols.insert(name.clone(), vals.into_iter().map(|v| if v.is_finite() { Some(v) } else { None }).collect());
         }
         SeriesSlice {
             keep_s: self.keep_s,
@@ -232,6 +206,57 @@ impl Series {
             cols,
         }
     }
+}
+
+#[inline]
+fn round_ms(at: f64) -> f64 {
+    (at * 1000.0).round() / 1000.0
+}
+
+fn select_window(
+    t: &[f64],
+    head: usize,
+    len: usize,
+    cap: usize,
+    keep_s: usize,
+    since: f64,
+) -> (Vec<usize>, Vec<f64>) {
+    let mut times = Vec::new();
+    let mut indices = Vec::new();
+    if len == 0 || cap == 0 || t.len() < cap {
+        return (indices, times);
+    }
+    let first = (head + cap - len) % cap;
+    let newest = t[(head + cap - 1) % cap];
+    let oldest = newest - keep_s as f64;
+    for k in 0..len {
+        let i = (first + k) % cap;
+        let ti = t[i];
+        if ti > since && ti > oldest {
+            indices.push(i);
+            times.push(ti);
+        }
+    }
+    (indices, times)
+}
+
+fn extract_col(col: &[f32], indices: &[usize]) -> Option<Vec<f64>> {
+    let any = indices.iter().any(|&i| i < col.len() && col[i].is_finite());
+    if !any {
+        return None;
+    }
+    let vals = indices
+        .iter()
+        .map(|&i| {
+            let v = if i < col.len() { col[i] as f64 } else { f64::NAN };
+            if v.is_finite() {
+                round4(v)
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+    Some(vals)
 }
 
 /// Summary statistics over finite samples in a series.
@@ -489,6 +514,82 @@ pub unsafe extern "C" fn rad_rust_ts_ring_downsample(
     m
 }
 
+/// Rounds `v` to 4 significant digits for compact wire/JSON chart output.
+#[no_mangle]
+pub extern "C" fn rad_rust_history_round4(v: f64) -> f64 {
+    round4(v)
+}
+
+/// Rounds `at` to whole milliseconds for [`Series`] timestamp storage.
+#[no_mangle]
+pub extern "C" fn rad_rust_series_round_ms(at: f64) -> f64 {
+    round_ms(at)
+}
+
+/// Selects ring indices and timestamps in `t[..t_len]` strictly newer than `since` and within
+/// `keep_s` of the latest sample. Writes up to `out_cap` elements into `out_idx`/`out_t` and
+/// returns the total selected count.
+///
+/// # Safety
+/// `t_ptr` must be readable for `t_len` `f64`s when `t_len > 0`; `out_idx` and `out_t` must be
+/// writable for `out_cap` elements when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_series_select_window(
+    t_ptr: *const f64,
+    t_len: usize,
+    head: usize,
+    len: usize,
+    keep_s: usize,
+    since: f64,
+    out_idx: *mut usize,
+    out_t: *mut f64,
+    out_cap: usize,
+) -> usize {
+    let t = if t_ptr.is_null() || t_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(t_ptr, t_len)
+    };
+    let (indices, times) = select_window(t, head, len, t_len, keep_s, since);
+    let copy_n = indices.len().min(out_cap);
+    if !out_idx.is_null() && copy_n > 0 {
+        slice::from_raw_parts_mut(out_idx, copy_n).copy_from_slice(&indices[..copy_n]);
+    }
+    if !out_t.is_null() && copy_n > 0 {
+        slice::from_raw_parts_mut(out_t, copy_n).copy_from_slice(&times[..copy_n]);
+    }
+    indices.len()
+}
+
+/// Extracts and `round4`-quantizes `col[idx]` for each `idx` in `idx_ptr[..idx_len]`. Returns
+/// `false` if no selected element is finite (column omitted); otherwise writes `idx_len` `f64`
+/// values (`NaN` for gaps) into `out_vals`.
+///
+/// # Safety
+/// `col_ptr` must be readable for `col_len` `f32`s; `idx_ptr` must be readable for `idx_len`
+/// `usize`s; `out_vals` must be writable for `idx_len` `f64`s when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_series_extract_col(
+    col_ptr: *const f32,
+    col_len: usize,
+    idx_ptr: *const usize,
+    idx_len: usize,
+    out_vals: *mut f64,
+) -> bool {
+    if col_ptr.is_null() || col_len == 0 || idx_ptr.is_null() || idx_len == 0 {
+        return false;
+    }
+    let col = slice::from_raw_parts(col_ptr, col_len);
+    let indices = slice::from_raw_parts(idx_ptr, idx_len);
+    let Some(vals) = extract_col(col, indices) else {
+        return false;
+    };
+    if !out_vals.is_null() {
+        slice::from_raw_parts_mut(out_vals, idx_len).copy_from_slice(&vals);
+    }
+    true
+}
+
 /// Computes summary statistics over `n` values from `values`, returning finite count.
 ///
 /// # Safety
@@ -651,6 +752,39 @@ mod tests {
             assert_eq!(m2, 3);
             assert_eq!(out_t3, [0.5, 2.5, 4.5]);
             assert_eq!(out_y3, [15.0, 35.0, 55.0]);
+
+            assert_eq!(rad_rust_history_round4(68.4000015), 68.4);
+            assert_eq!(rad_rust_series_round_ms(10.0004), 10.0);
+
+            let ring_t = [10.0, 11.0, 12.0, 0.0];
+            let mut idx_out = [0usize; 4];
+            let mut t_out = [0.0f64; 4];
+            let n_sel = rad_rust_series_select_window(
+                ring_t.as_ptr(),
+                ring_t.len(),
+                3,
+                3,
+                3600,
+                10.0,
+                idx_out.as_mut_ptr(),
+                t_out.as_mut_ptr(),
+                4,
+            );
+            assert_eq!(n_sel, 2);
+            assert_eq!(&idx_out[..2], &[1, 2]);
+            assert_eq!(&t_out[..2], &[11.0, 12.0]);
+
+            let col = [1.0f32, f32::NAN, 68.4f32, 0.0f32];
+            let mut col_out = [0.0f64; 2];
+            assert!(rad_rust_series_extract_col(
+                col.as_ptr(),
+                col.len(),
+                idx_out.as_ptr(),
+                2,
+                col_out.as_mut_ptr(),
+            ));
+            assert!(col_out[0].is_nan());
+            assert_eq!(col_out[1], 68.4);
         }
     }
 }

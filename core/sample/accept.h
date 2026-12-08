@@ -23,9 +23,7 @@
  */
 #pragma once
 #include "../rad_internal.h"
-#ifdef RAD_WITH_RUST
 #include "rad_rust_ffi.h"
-#endif
 
 #include <cstdint>
 
@@ -53,26 +51,7 @@ int accept_greedy(const int32_t* draft, int n_draft, const int32_t* target,
  * (sched/advance_impl.h, ADV_ACCEPT) walks the same way. */
 inline int accept_tree(const int32_t* draft, const int32_t* parent, int n_draft,
                        const int32_t* target, int32_t* out, int32_t* path, int32_t* n_accepted) {
-#ifdef RAD_WITH_RUST
     return (int)rad_rust_accept_tree(draft, parent, n_draft, target, out, path, n_accepted);
-#else
-    if (!draft || !target || !out || !path || !n_accepted || n_draft < 0) return RAD_E_INVAL;
-    int32_t cur = 0, acc = 0;
-    for (;;) {
-        int32_t nxt = -1;
-        for (int32_t j = cur + 1; j <= n_draft; ++j) {
-            int32_t p = parent ? parent[j - 1] : j - 1;
-            if (p < 0 || p >= j) p = j - 1;     /* as the builder and ADV_TRUNK read it */
-            if (p == cur && draft[j - 1] == target[cur]) { nxt = j; break; }
-        }
-        if (nxt < 0) break;
-        path[acc++] = nxt;
-        cur = nxt;
-    }
-    for (int32_t t = 0; t <= acc; ++t) out[t] = target[t == 0 ? 0 : path[t - 1]];
-    *n_accepted = acc;
-    return RAD_OK;
-#endif
 }
 
 /* Where a verify step's emission ends: at the first end-of-generation token among `out`'s

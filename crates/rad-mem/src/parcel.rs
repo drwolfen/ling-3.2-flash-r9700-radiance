@@ -537,6 +537,277 @@ pub unsafe extern "C" fn rad_rust_parcel_intersect_intervals(
     true
 }
 
+/// FFI view of `ParcelLayout::SnapGroup`.
+#[repr(C)]
+pub struct RadRustSnapGroupRef {
+    pub kind: i32,
+    pub group_idx: i32,
+    pub n_layers: i64,
+    pub conv_width: i64,
+    pub conv_slots: i64,
+    pub elem_bytes: i64,
+    pub window_blocks: i64,
+    pub total_layer_bytes: i64,
+    pub replicated: bool,
+    pub drafter: bool,
+    pub conv_parts: *const i64,
+    pub conv_parts_len: usize,
+    pub rank_conv_parts_flat: *const i64,
+    pub rank_conv_parts_lens: *const usize,
+    pub rank_conv_parts_ranks: usize,
+    pub rank_off: *const i64,
+    pub rank_off_len: usize,
+    pub rank_layer_off: *const i64,
+    pub rank_layer_off_len: usize,
+    pub rank_layer_bytes: *const i64,
+    pub rank_layer_bytes_len: usize,
+}
+
+unsafe fn slice_i64(ptr: *const i64, len: usize) -> Vec<i64> {
+    if len == 0 || ptr.is_null() {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(ptr, len).to_vec()
+    }
+}
+
+unsafe fn ref_to_snap_group(r: &RadRustSnapGroupRef) -> SnapGroup {
+    let mut rank_conv_parts = Vec::with_capacity(r.rank_conv_parts_ranks);
+    if r.rank_conv_parts_ranks > 0 && !r.rank_conv_parts_lens.is_null() {
+        let lens = std::slice::from_raw_parts(r.rank_conv_parts_lens, r.rank_conv_parts_ranks);
+        let total: usize = lens.iter().sum();
+        let flat = if total > 0 && !r.rank_conv_parts_flat.is_null() {
+            std::slice::from_raw_parts(r.rank_conv_parts_flat, total)
+        } else {
+            &[]
+        };
+        let mut cur = 0usize;
+        for &l in lens {
+            let end = cur.saturating_add(l).min(flat.len());
+            rank_conv_parts.push(flat[cur..end].to_vec());
+            cur = end;
+        }
+    }
+    SnapGroup {
+        kind: r.kind,
+        group_idx: r.group_idx,
+        n_layers: r.n_layers,
+        conv_width: r.conv_width,
+        conv_slots: r.conv_slots,
+        elem_bytes: r.elem_bytes,
+        window_blocks: r.window_blocks,
+        total_layer_bytes: r.total_layer_bytes,
+        replicated: r.replicated,
+        drafter: r.drafter,
+        conv_parts: slice_i64(r.conv_parts, r.conv_parts_len),
+        rank_conv_parts,
+        rank_off: slice_i64(r.rank_off, r.rank_off_len),
+        rank_layer_off: slice_i64(r.rank_layer_off, r.rank_layer_off_len),
+        rank_layer_bytes: slice_i64(r.rank_layer_bytes, r.rank_layer_bytes_len),
+    }
+}
+
+/// Computes effective per-rank layer byte offsets for a non-conv `SnapGroup`.
+///
+/// # Safety
+/// `g` must be valid; `out_offs` must hold at least `tp_n` elements when `tp_n > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_parcel_snap_effective_offs(
+    g: *const RadRustSnapGroupRef,
+    tp_n: i32,
+    out_offs: *mut i64,
+    cap: usize,
+    out_len: *mut usize,
+) -> bool {
+    if g.is_null() || tp_n <= 0 {
+        if !out_len.is_null() {
+            *out_len = 0;
+        }
+        return false;
+    }
+    let sg = ref_to_snap_group(&*g);
+    let mut offs = Vec::new();
+    let ok = snap_effective_offs(&sg, tp_n, &mut offs);
+    if !out_len.is_null() {
+        *out_len = offs.len();
+    }
+    if !out_offs.is_null() && cap > 0 {
+        let n = offs.len().min(cap);
+        std::ptr::copy_nonoverlapping(offs.as_ptr(), out_offs, n);
+    }
+    ok
+}
+
+/// Resolves per-rank channel parts and global totals for a `RAD_KV_CONV` group, delivering the
+/// result via `cb(ctx, parts_flat, part_lens, n_ranks, totals, n_parts)`.
+///
+/// # Safety
+/// `g` must point to a valid `RadRustSnapGroupRef`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_parcel_conv_effective_parts(
+    g: *const RadRustSnapGroupRef,
+    tp_n: i32,
+    cb: Option<
+        extern "C" fn(
+            *mut std::ffi::c_void,
+            *const i64,
+            *const usize,
+            usize,
+            *const i64,
+            usize,
+        ),
+    >,
+    ctx: *mut std::ffi::c_void,
+) -> bool {
+    if g.is_null() {
+        return false;
+    }
+    let sg = ref_to_snap_group(&*g);
+    let mut out = Vec::new();
+    let mut totals = Vec::new();
+    if !conv_effective_parts(&sg, tp_n, &mut out, &mut totals) {
+        return false;
+    }
+    if let Some(f) = cb {
+        let lens: Vec<usize> = out.iter().map(Vec::len).collect();
+        let flat: Vec<i64> = out.iter().flat_map(|v| v.iter().copied()).collect();
+        f(
+            ctx,
+            flat.as_ptr(),
+            lens.as_ptr(),
+            lens.len(),
+            totals.as_ptr(),
+            totals.len(),
+        );
+    }
+    true
+}
+
+/// Aligns conv part decompositions between prefill and decode `SnapGroup`s, delivering `(pp, dp, tot)`
+/// via `cb`.
+///
+/// # Safety
+/// `pg` and `dg` must point to valid `RadRustSnapGroupRef` structs.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_parcel_conv_align_parts(
+    pg: *const RadRustSnapGroupRef,
+    pre_tp: i32,
+    dg: *const RadRustSnapGroupRef,
+    dec_tp: i32,
+    cb: Option<
+        extern "C" fn(
+            *mut std::ffi::c_void,
+            *const i64,
+            *const usize,
+            usize,
+            *const i64,
+            *const usize,
+            usize,
+            *const i64,
+            usize,
+        ),
+    >,
+    ctx: *mut std::ffi::c_void,
+) -> bool {
+    if pg.is_null() || dg.is_null() {
+        return false;
+    }
+    let psg = ref_to_snap_group(&*pg);
+    let dsg = ref_to_snap_group(&*dg);
+    let mut pp = Vec::new();
+    let mut dp = Vec::new();
+    let mut tot = Vec::new();
+    if !conv_align_parts(&psg, pre_tp, &dsg, dec_tp, &mut pp, &mut dp, Some(&mut tot)) {
+        return false;
+    }
+    if let Some(f) = cb {
+        let plens: Vec<usize> = pp.iter().map(Vec::len).collect();
+        let pflat: Vec<i64> = pp.iter().flat_map(|v| v.iter().copied()).collect();
+        let dlens: Vec<usize> = dp.iter().map(Vec::len).collect();
+        let dflat: Vec<i64> = dp.iter().flat_map(|v| v.iter().copied()).collect();
+        f(
+            ctx,
+            pflat.as_ptr(),
+            plens.as_ptr(),
+            plens.len(),
+            dflat.as_ptr(),
+            dlens.as_ptr(),
+            dlens.len(),
+            tot.as_ptr(),
+            tot.len(),
+        );
+    }
+    true
+}
+
+/// Computes cross-rank channel slice spans for a `RAD_KV_CONV` group.
+///
+/// # Safety
+/// `pg` and `dg` must point to valid `RadRustSnapGroupRef` structs.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_parcel_conv_slice_spans(
+    pg: *const RadRustSnapGroupRef,
+    pre_tp: i32,
+    dg: *const RadRustSnapGroupRef,
+    dec_tp: i32,
+    cb: Option<extern "C" fn(*mut std::ffi::c_void, *const ParcelSnapSpan, usize)>,
+    ctx: *mut std::ffi::c_void,
+) -> bool {
+    if pg.is_null() || dg.is_null() {
+        return false;
+    }
+    let psg = ref_to_snap_group(&*pg);
+    let dsg = ref_to_snap_group(&*dg);
+    let mut spans = Vec::new();
+    let ok = conv_slice_spans(
+        &psg,
+        pre_tp,
+        &dsg,
+        dec_tp,
+        if cb.is_some() { Some(&mut spans) } else { None },
+    );
+    if ok {
+        if let Some(f) = cb {
+            f(ctx, spans.as_ptr(), spans.len());
+        }
+    }
+    ok
+}
+
+/// Computes cross-rank byte slice spans for a `RAD_KV_LINEAR` or `RAD_KV_WINDOW` group.
+///
+/// # Safety
+/// `pg` and `dg` must point to valid `RadRustSnapGroupRef` structs.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_parcel_snap_slice_spans(
+    pg: *const RadRustSnapGroupRef,
+    pre_tp: i32,
+    dg: *const RadRustSnapGroupRef,
+    dec_tp: i32,
+    cb: Option<extern "C" fn(*mut std::ffi::c_void, *const ParcelSnapSpan, usize)>,
+    ctx: *mut std::ffi::c_void,
+) -> bool {
+    if pg.is_null() || dg.is_null() {
+        return false;
+    }
+    let psg = ref_to_snap_group(&*pg);
+    let dsg = ref_to_snap_group(&*dg);
+    let mut spans = Vec::new();
+    let ok = snap_slice_spans(
+        &psg,
+        pre_tp,
+        &dsg,
+        dec_tp,
+        if cb.is_some() { Some(&mut spans) } else { None },
+    );
+    if ok {
+        if let Some(f) = cb {
+            f(ctx, spans.as_ptr(), spans.len());
+        }
+    }
+    ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,7 @@
 //! `core/sample/gbnf.cpp`, and `core/sample/gbnf_mask.cpp`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{c_char, c_void, CStr};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,8 +16,8 @@ use rad_core::{
 };
 
 use crate::gbnf_trie::{
-    decode_utf8, decode_utf8_one, GbnfVocabIndex, PartialUtf8, TokenTrie, TrieEntry, TrieNode,
-    TRIE_NONE,
+    build_vocab_index_raw, decode_utf8, decode_utf8_one, GbnfVocabIndex, PartialUtf8,
+    RadRustGbnfVocabInfo, TokenTrie, TrieEntry, TrieNode, TRIE_NONE,
 };
 use crate::word_scan::{WordScanner, WordScannerState, WORD_SCANNER_NPOS};
 
@@ -2121,6 +2122,7 @@ pub struct MaskPlan {
     rt: Mutex<PlanRuntime>,
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlanState {
     pub gen: u64,
@@ -3404,14 +3406,19 @@ fn fill_resume(
     Ok(())
 }
 
-pub fn plan_step(
+fn plan_step_core<F, O>(
     plan: &MaskPlan,
-    stacks: &[&GbnfStack],
+    n_stacks: usize,
+    build_s0: F,
+    emit_out: O,
     at: &mut PlanState,
     cps: &[u32],
-    out: &mut GbnfStacks,
     work: &mut OpWork,
-) -> Result<bool, GbnfLimit> {
+) -> Result<bool, GbnfLimit>
+where
+    F: FnOnce(&mut SetDfa, &mut OpWork) -> Result<i32, GbnfLimit>,
+    O: FnOnce(&[GbnfStack]),
+{
     let mut rt = plan.rt.lock().unwrap();
     let cur_gen = {
         let _ = ensure_dfa(&mut rt, &plan.rules);
@@ -3420,30 +3427,10 @@ pub fn plan_step(
 
     let named = at.id >= 0 && at.gen == cur_gen;
     let s0 = if named {
-        work.add((stacks.len() + 1) as u64)?;
+        work.add((n_stacks + 1) as u64)?;
         at.id
     } else {
-        let mut ps: Vec<&GbnfStack> = Vec::with_capacity(stacks.len());
-        let mut elems = 0usize;
-        let mut sorted = true;
-        for &k in stacks {
-            if sorted && !ps.is_empty() && k < *ps.last().unwrap() {
-                sorted = false;
-            }
-            ps.push(k);
-            elems += k.len() + 1;
-        }
-        let mult = if sorted {
-            1
-        } else {
-            1 + (usize::BITS - ps.len().leading_zeros()) as u64
-        };
-        work.add(elems as u64 * mult)?;
-        if !sorted {
-            ps.sort();
-        }
-        ps.dedup();
-        rt.dfa.as_mut().unwrap().intern_ptrs(&ps, work)?
+        build_s0(rt.dfa.as_mut().unwrap(), work)?
     };
 
     let mut s = s0;
@@ -3468,7 +3455,7 @@ pub fn plan_step(
     at.gen = rt.dfa_gen;
     if s < 0 {
         at.id = -1;
-        out.clear();
+        emit_out(&[]);
         return Ok(false);
     }
     let st = rt.dfa.as_ref().unwrap().st(s);
@@ -3477,8 +3464,54 @@ pub fn plan_step(
     } else {
         s
     };
-    out.clone_from(&st.stacks);
+    emit_out(&st.stacks);
     Ok(false)
+}
+
+pub fn plan_step(
+    plan: &MaskPlan,
+    stacks: &[&GbnfStack],
+    at: &mut PlanState,
+    cps: &[u32],
+    out: &mut GbnfStacks,
+    work: &mut OpWork,
+) -> Result<bool, GbnfLimit> {
+    plan_step_core(
+        plan,
+        stacks.len(),
+        |dfa, w| {
+            let mut ps: Vec<&GbnfStack> = Vec::with_capacity(stacks.len());
+            let mut elems = 0usize;
+            let mut sorted = true;
+            for &k in stacks {
+                if sorted && !ps.is_empty() && k < *ps.last().unwrap() {
+                    sorted = false;
+                }
+                ps.push(k);
+                elems += k.len() + 1;
+            }
+            let mult = if sorted {
+                1
+            } else {
+                1 + (usize::BITS - ps.len().leading_zeros()) as u64
+            };
+            w.add(elems as u64 * mult)?;
+            if !sorted {
+                ps.sort();
+            }
+            ps.dedup();
+            dfa.intern_ptrs(&ps, w)
+        },
+        |res| {
+            out.resize_with(res.len(), Vec::new);
+            for (d, s) in out.iter_mut().zip(res.iter()) {
+                d.clone_from(s);
+            }
+        },
+        at,
+        cps,
+        work,
+    )
 }
 
 pub fn plan_fill(
@@ -4057,6 +4090,432 @@ impl GbnfGrammar {
     }
 }
 
+// ============================================================================
+// C ABI exports for `GbnfVocabIndex` (shared), `MaskPlan`, `GbnfParser`,
+// and `find_left_recursion`
+// ============================================================================
+
+/// Shared handle holding `Arc<GbnfVocabIndex>` so `VocabIndex` and `MaskPlan`
+/// share one vocabulary index without cloning.
+pub struct SharedVocabIndex(pub Arc<GbnfVocabIndex>);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RadRustGbnfPlanStats {
+    pub ms: f64,
+    pub work: u64,
+    pub classes: usize,
+    pub keys: usize,
+    pub max_depth: usize,
+    pub dense: usize,
+    pub rem_nodes: usize,
+    pub max_rem: usize,
+    pub bytes: usize,
+}
+
+pub type RadRustGbnfFetchStacksFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    out_lens: *mut *const u32,
+    out_elems: *mut *const u32,
+);
+
+pub type RadRustGbnfOutStacksFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    lens: *const u32,
+    n_stacks: usize,
+    elems: *const u32,
+);
+
+pub type RadRustGbnfTokenizeFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    text: *const u8,
+    text_len: usize,
+    out_id: *mut i32,
+) -> i32;
+
+pub type RadRustGbnfSymFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    name: *const u8,
+    name_len: usize,
+    id: u32,
+);
+
+pub type RadRustGbnfRuleFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    rule_id: u32,
+    elems: *const GbnfElement,
+    n_elems: usize,
+);
+
+unsafe fn write_err(buf: *mut u8, cap: usize, msg: &str) {
+    if buf.is_null() || cap == 0 {
+        return;
+    }
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n);
+    *buf.add(n) = 0;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gbnf_shared_vocab_build(
+    n_tokens: i32,
+    pieces: *const *const u8,
+    piece_lens: *const usize,
+    is_eog: *const u8,
+) -> *mut SharedVocabIndex {
+    match build_vocab_index_raw(n_tokens, pieces, piece_lens, is_eog) {
+        Ok(idx) => Box::into_raw(Box::new(SharedVocabIndex(Arc::new(idx)))),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gbnf_shared_vocab_free(vx: *mut SharedVocabIndex) {
+    if !vx.is_null() {
+        drop(Box::from_raw(vx));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gbnf_shared_vocab_info(
+    vx: *const SharedVocabIndex,
+    out: *mut RadRustGbnfVocabInfo,
+) -> i32 {
+    if vx.is_null() || out.is_null() {
+        return RAD_E_INVAL;
+    }
+    let idx = &(*vx).0;
+    *out = RadRustGbnfVocabInfo {
+        build_ms: idx.build_ms,
+        bytes: idx.bytes(),
+        n_tokens: idx.n_tokens,
+        trie_nodes: idx.trie.n_nodes(),
+        trie_depth: idx.trie.depth,
+        resume_counts: [
+            idx.resume[0].trie.lex.len(),
+            idx.resume[1].trie.lex.len(),
+            idx.resume[2].trie.lex.len(),
+        ],
+    };
+    RAD_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gbnf_plan_build(
+    elems: *const GbnfElement,
+    n_elems: usize,
+    rule_starts: *const u32,
+    n_rules: usize,
+    root: u32,
+    vx: *const SharedVocabIndex,
+    rule_names: *const *const u8,
+    rule_name_lens: *const usize,
+    n_rule_names: usize,
+    out_plan: *mut *mut MaskPlan,
+    out_stats: *mut RadRustGbnfPlanStats,
+    err_buf: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if vx.is_null()
+        || out_plan.is_null()
+        || (n_elems > 0 && elems.is_null())
+        || (n_rules > 0 && rule_starts.is_null())
+        || (n_rule_names > 0 && (rule_names.is_null() || rule_name_lens.is_null()))
+    {
+        return RAD_E_INVAL;
+    }
+    *out_plan = std::ptr::null_mut();
+
+    let rules = GbnfRuleSet {
+        elems: if n_elems == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(elems, n_elems).to_vec()
+        },
+        start: if n_rules == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(rule_starts, n_rules).to_vec()
+        },
+    };
+
+    let names = if n_rule_names > 0 {
+        let mut v = Vec::with_capacity(n_rule_names);
+        for i in 0..n_rule_names {
+            let p = *rule_names.add(i);
+            let len = *rule_name_lens.add(i);
+            if p.is_null() || len == 0 {
+                v.push(String::new());
+            } else {
+                let s = std::slice::from_raw_parts(p, len);
+                v.push(String::from_utf8_lossy(s).into_owned());
+            }
+        }
+        Some(v)
+    } else {
+        None
+    };
+
+    match plan_build(&rules, root, (*vx).0.clone(), names.as_deref()) {
+        Ok(plan) => {
+            if !out_stats.is_null() {
+                *out_stats = RadRustGbnfPlanStats {
+                    ms: plan.stats.ms,
+                    work: plan.stats.work,
+                    classes: plan.stats.classes,
+                    keys: plan.stats.keys,
+                    max_depth: plan.stats.max_depth,
+                    dense: plan.stats.dense,
+                    rem_nodes: plan.stats.rem_nodes,
+                    max_rem: plan.stats.max_rem,
+                    bytes: plan.stats.bytes,
+                };
+            }
+            *out_plan = Box::into_raw(Box::new(plan));
+            RAD_OK
+        }
+        Err((rc, msg)) => {
+            write_err(err_buf, err_cap, &msg);
+            rc
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gbnf_plan_free(plan: *mut MaskPlan) {
+    if !plan.is_null() {
+        drop(Box::from_raw(plan));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gbnf_plan_fill(
+    plan: *const MaskPlan,
+    stack_lens: *const u32,
+    stack_elems: *const u32,
+    n_stacks: usize,
+    partial: PartialUtf8,
+    allow_eog: bool,
+    bitmask: *mut u32,
+    n_words: i64,
+    err_buf: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if plan.is_null() || bitmask.is_null() || n_words < 0 || (n_stacks > 0 && stack_lens.is_null()) {
+        return RAD_E_INVAL;
+    }
+    let plan = &*plan;
+    if n_words < bitmask_words(plan.vx.n_tokens as i64) {
+        return RAD_E_SHAPE;
+    }
+    let mut stacks = Vec::with_capacity(n_stacks);
+    if n_stacks > 0 {
+        let lens = std::slice::from_raw_parts(stack_lens, n_stacks);
+        let total: usize = lens.iter().map(|&l| l as usize).sum();
+        if total > 0 && stack_elems.is_null() {
+            return RAD_E_INVAL;
+        }
+        let elems = if total == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(stack_elems, total)
+        };
+        let mut off = 0usize;
+        for &l in lens {
+            let lu = l as usize;
+            stacks.push(elems[off..off + lu].to_vec());
+            off += lu;
+        }
+    }
+    let bm = std::slice::from_raw_parts_mut(bitmask, n_words as usize);
+    match plan_fill(plan, &stacks, partial, allow_eog, bm) {
+        Ok(rc) => rc,
+        Err(limit) => {
+            write_err(err_buf, err_cap, &limit.msg);
+            limit.status
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gbnf_plan_step(
+    plan: *const MaskPlan,
+    n_stacks: usize,
+    fetch_cb: Option<RadRustGbnfFetchStacksFn>,
+    out_cb: Option<RadRustGbnfOutStacksFn>,
+    ctx: *mut c_void,
+    at: *mut PlanState,
+    cps: *const u32,
+    n_cps: usize,
+    work_used: *mut u64,
+    work_limit: u64,
+    out_same: *mut bool,
+    err_buf: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if plan.is_null() || at.is_null() || out_same.is_null() || (n_cps > 0 && cps.is_null()) {
+        return RAD_E_INVAL;
+    }
+    let plan = &*plan;
+    let cps_slice = if n_cps == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(cps, n_cps)
+    };
+    let mut work = OpWork {
+        used: if work_used.is_null() { 0 } else { *work_used },
+        limit: work_limit,
+    };
+
+    let build_s0 = |dfa: &mut SetDfa, w: &mut OpWork| -> Result<i32, GbnfLimit> {
+        if n_stacks == 0 {
+            return Ok(-1);
+        }
+        let Some(fetch) = fetch_cb else {
+            return Ok(-1);
+        };
+        let mut lens_ptr: *const u32 = std::ptr::null();
+        let mut elems_ptr: *const u32 = std::ptr::null();
+        fetch(ctx, &mut lens_ptr, &mut elems_ptr);
+        if lens_ptr.is_null() {
+            return Ok(-1);
+        }
+        let lens = std::slice::from_raw_parts(lens_ptr, n_stacks);
+        let total: usize = lens.iter().map(|&l| l as usize).sum();
+        let elems = if total == 0 || elems_ptr.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(elems_ptr, total)
+        };
+        let mut owned = Vec::with_capacity(n_stacks);
+        let mut off = 0usize;
+        for &l in lens {
+            let lu = l as usize;
+            owned.push(elems[off..off + lu].to_vec());
+            off += lu;
+        }
+        dfa.intern(owned, w)
+    };
+
+    let emit_out = |res: &[GbnfStack]| {
+        let Some(cb) = out_cb else {
+            return;
+        };
+        if res.is_empty() {
+            cb(ctx, std::ptr::null(), 0, std::ptr::null());
+            return;
+        }
+        let mut lens = Vec::with_capacity(res.len());
+        let total: usize = res.iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        for s in res {
+            lens.push(s.len() as u32);
+            flat.extend_from_slice(s);
+        }
+        cb(ctx, lens.as_ptr(), lens.len(), flat.as_ptr());
+    };
+
+    let res = plan_step_core(plan, n_stacks, build_s0, emit_out, &mut *at, cps_slice, &mut work);
+    if !work_used.is_null() {
+        *work_used = work.used;
+    }
+    match res {
+        Ok(same) => {
+            *out_same = same;
+            RAD_OK
+        }
+        Err(limit) => {
+            write_err(err_buf, err_cap, &limit.msg);
+            limit.status
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gbnf_find_left_recursion(
+    elems: *const GbnfElement,
+    n_elems: usize,
+    rule_starts: *const u32,
+    n_rules: usize,
+) -> i64 {
+    if n_rules == 0 {
+        return -1;
+    }
+    if elems.is_null() || rule_starts.is_null() {
+        return -1;
+    }
+    let all = std::slice::from_raw_parts(elems, n_elems);
+    let starts = std::slice::from_raw_parts(rule_starts, n_rules);
+    let mut rules = Vec::with_capacity(n_rules);
+    for i in 0..n_rules {
+        let s = starts[i] as usize;
+        let e = if i + 1 < n_rules {
+            starts[i + 1] as usize
+        } else {
+            n_elems
+        };
+        rules.push(all[s..e].to_vec());
+    }
+    find_left_recursion(&rules).map(|r| r as i64).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gbnf_parse(
+    src: *const c_char,
+    tokenize_cb: Option<RadRustGbnfTokenizeFn>,
+    sym_cb: Option<RadRustGbnfSymFn>,
+    rule_cb: Option<RadRustGbnfRuleFn>,
+    ctx: *mut c_void,
+    err_buf: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if src.is_null() {
+        return RAD_E_INVAL;
+    }
+    let Ok(src_str) = CStr::from_ptr(src).to_str() else {
+        write_err(err_buf, err_cap, "invalid UTF-8 in grammar");
+        return RAD_E_FORMAT;
+    };
+    struct CTokenizer {
+        cb: RadRustGbnfTokenizeFn,
+        ctx: *mut c_void,
+    }
+    impl VocabTokenizer for CTokenizer {
+        fn tokenize(&self, text: &str, out: &mut Vec<i32>) -> i32 {
+            let mut id = -1i32;
+            let rc = unsafe { (self.cb)(self.ctx, text.as_ptr(), text.len(), &mut id) };
+            if rc < 0 {
+                return rc;
+            }
+            out.push(id);
+            RAD_OK
+        }
+    }
+    let tok = tokenize_cb.map(|cb| CTokenizer { cb, ctx });
+    let tok_ref: Option<&dyn VocabTokenizer> = tok.as_ref().map(|t| t as &dyn VocabTokenizer);
+    let mut parser = GbnfParser::new();
+    match parser.parse(src_str, tok_ref) {
+        Ok(()) => {
+            if let Some(scb) = sym_cb {
+                for (name, &id) in parser.symbol_ids() {
+                    scb(ctx, name.as_ptr(), name.len(), id);
+                }
+            }
+            if let Some(rcb) = rule_cb {
+                for (idx, rule) in parser.rules().iter().enumerate() {
+                    rcb(ctx, idx as u32, rule.as_ptr(), rule.len());
+                }
+            }
+            RAD_OK
+        }
+        Err((rc, msg)) => {
+            write_err(err_buf, err_cap, &msg);
+            rc
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4248,5 +4707,139 @@ ws ::= [ \t\n]*
         assert_ne!(mask[id_bang as usize / 32] & (1 << (id_bang % 32)), 0);
         assert_eq!(g2.accept_token(id_bang), RAD_OK);
         assert!(g2.complete());
+    }
+
+    #[test]
+    fn c_abi_shared_vocab_plan_parse_and_left_recursion() {
+        use std::ffi::CString;
+
+        let (v, _) = test_vocab();
+        let n = v.n_tokens() as usize;
+        let ptrs: Vec<*const u8> = (0..n).map(|i| v.token_piece(i as i32).as_ptr()).collect();
+        let lens: Vec<usize> = (0..n).map(|i| v.token_piece(i as i32).len()).collect();
+        let eogs: Vec<u8> = (0..n)
+            .map(|i| if v.is_eog(i as i32) { 1 } else { 0 })
+            .collect();
+
+        unsafe {
+            let svx = rad_rust_gbnf_shared_vocab_build(
+                n as i32,
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                eogs.as_ptr(),
+            );
+            assert!(!svx.is_null());
+            let mut vinfo = RadRustGbnfVocabInfo::default();
+            assert_eq!(rad_rust_gbnf_shared_vocab_info(svx, &mut vinfo), RAD_OK);
+            assert_eq!(vinfo.n_tokens, n as i32);
+
+            let csrc = CString::new("root ::= \"true\" | \"false\"\n").unwrap();
+            struct Parsed {
+                syms: BTreeMap<String, u32>,
+                rules: GbnfRules,
+            }
+            let mut parsed = Parsed {
+                syms: BTreeMap::new(),
+                rules: Vec::new(),
+            };
+            unsafe extern "C" fn on_sym(
+                ctx: *mut c_void,
+                name: *const u8,
+                name_len: usize,
+                id: u32,
+            ) {
+                let p = &mut *(ctx as *mut Parsed);
+                let s = std::str::from_utf8(std::slice::from_raw_parts(name, name_len))
+                    .unwrap()
+                    .to_string();
+                p.syms.insert(s, id);
+            }
+            unsafe extern "C" fn on_rule(
+                ctx: *mut c_void,
+                rule_id: u32,
+                elems: *const GbnfElement,
+                n_elems: usize,
+            ) {
+                let p = &mut *(ctx as *mut Parsed);
+                let uid = rule_id as usize;
+                if p.rules.len() <= uid {
+                    p.rules.resize_with(uid + 1, Vec::new);
+                }
+                p.rules[uid] = std::slice::from_raw_parts(elems, n_elems).to_vec();
+            }
+
+            let mut err_buf = [0u8; 256];
+            assert_eq!(
+                rad_rust_gbnf_parse(
+                    csrc.as_ptr(),
+                    None,
+                    Some(on_sym),
+                    Some(on_rule),
+                    (&mut parsed as *mut Parsed).cast(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                ),
+                RAD_OK
+            );
+            let rset = GbnfRuleSet::from_rules(&parsed.rules);
+            assert_eq!(
+                rad_rust_gbnf_find_left_recursion(
+                    rset.elems.as_ptr(),
+                    rset.elems.len(),
+                    rset.start.as_ptr(),
+                    rset.start.len(),
+                ),
+                -1
+            );
+
+            let mut plan: *mut MaskPlan = std::ptr::null_mut();
+            let mut stats = RadRustGbnfPlanStats::default();
+            assert_eq!(
+                rad_rust_gbnf_plan_build(
+                    rset.elems.as_ptr(),
+                    rset.elems.len(),
+                    rset.start.as_ptr(),
+                    rset.start.len(),
+                    parsed.syms["root"],
+                    svx,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    &mut plan,
+                    &mut stats,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                ),
+                RAD_OK
+            );
+            assert!(!plan.is_null());
+
+            let words = bitmask_words(n as i64) as usize;
+            let mut bm = vec![0u32; words];
+            let slens = [1u32, 1u32];
+            let selems = [0u32, 5u32];
+            assert_eq!(
+                rad_rust_gbnf_plan_fill(
+                    plan,
+                    slens.as_ptr(),
+                    selems.as_ptr(),
+                    2,
+                    PartialUtf8::default(),
+                    false,
+                    bm.as_mut_ptr(),
+                    words as i64,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                ),
+                RAD_OK
+            );
+            let id_true = (0..n as i32)
+                .find(|&id| v.token_piece(id) == b"true")
+                .unwrap() as usize;
+            assert_ne!(bm[id_true / 32] & (1 << (id_true % 32)), 0);
+
+            rad_rust_gbnf_plan_free(plan);
+            rad_rust_gbnf_shared_vocab_free(svx);
+        }
     }
 }

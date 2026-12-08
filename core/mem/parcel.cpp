@@ -2,21 +2,60 @@
 #include "mem/parcel.h"
 
 #include "device/device.h"
+#include "mem/mem_rust_ffi.h"
 #include "rad_device.h"
 #include "rad_internal.h"
-#ifdef RAD_WITH_RUST
-#include "rad_rust_ffi.h"
-#endif
 
 #include <cstring>
 
 namespace rad {
 
+namespace {
+
+struct SnapGroupPack {
+    std::vector<size_t>  rcp_lens;
+    std::vector<int64_t> rcp_flat;
+    RadRustSnapGroupRef  ref{};
+};
+
+void pack_snap_group(const ParcelLayout::SnapGroup& g, SnapGroupPack* p) {
+    p->rcp_lens.resize(g.rank_conv_parts.size());
+    for (size_t r = 0; r < g.rank_conv_parts.size(); ++r) {
+        p->rcp_lens[r] = g.rank_conv_parts[r].size();
+        p->rcp_flat.insert(p->rcp_flat.end(), g.rank_conv_parts[r].begin(),
+                           g.rank_conv_parts[r].end());
+    }
+    p->ref = RadRustSnapGroupRef{
+        g.kind,
+        g.group_idx,
+        g.n_layers,
+        g.conv_width,
+        g.conv_slots,
+        g.elem_bytes,
+        g.window_blocks,
+        g.total_layer_bytes,
+        g.replicated,
+        g.drafter,
+        g.conv_parts.data(),
+        g.conv_parts.size(),
+        p->rcp_flat.data(),
+        p->rcp_lens.data(),
+        p->rcp_lens.size(),
+        g.rank_off.data(),
+        g.rank_off.size(),
+        g.rank_layer_off.data(),
+        g.rank_layer_off.size(),
+        g.rank_layer_bytes.data(),
+        g.rank_layer_bytes.size(),
+    };
+}
+
+}  /* namespace */
+
 bool parcel_intersect_intervals(const std::vector<int64_t>& pre_off,
                                 const std::vector<int64_t>& pre_len,
                                 int64_t d_lo, int64_t d_len,
                                 std::vector<ParcelSliceSpan>* out) {
-#ifdef RAD_WITH_RUST
     if (out) out->clear();
     if (d_len <= 0) return true;
     if (d_lo < 0 || pre_off.size() != pre_len.size() || pre_off.empty()) return false;
@@ -40,66 +79,22 @@ bool parcel_intersect_intervals(const std::vector<int64_t>& pre_off,
         out->resize((size_t)got);
     }
     return true;
-#else
-    if (out) out->clear();
-    if (d_len <= 0) return true;
-    if (d_lo < 0 || pre_off.size() != pre_len.size() || pre_off.empty()) return false;
-    const int64_t d_hi = d_lo + d_len;
-    int64_t cur = d_lo;
-    while (cur < d_hi) {
-        int32_t best_r = -1;
-        int64_t best_p_lo = 0, best_p_hi = 0;
-        for (size_t r = 0; r < pre_off.size(); ++r) {
-            if (pre_len[r] <= 0 || pre_off[r] < 0) continue;
-            const int64_t p_lo = pre_off[r], p_hi = p_lo + pre_len[r];
-            if (p_lo <= cur && cur < p_hi) {
-                best_r = (int32_t)r;
-                best_p_lo = p_lo;
-                best_p_hi = p_hi;
-                break; /* lowest covering rank wins deterministically */
-            }
-        }
-        if (best_r < 0) return false;
-        const int64_t take = std::min(d_hi, best_p_hi) - cur;
-        if (take <= 0) return false;
-        if (out) out->push_back({ best_r, cur - best_p_lo, cur - d_lo, take });
-        cur += take;
-    }
-    return true;
-#endif
 }
 
 bool ParcelLayout::snap_effective_offs(const SnapGroup& g, int32_t tp_n,
                                        std::vector<int64_t>* offs) {
+    if (!offs || tp_n <= 0) {
+        if (offs) offs->clear();
+        return false;
+    }
+    SnapGroupPack pack;
+    pack_snap_group(g, &pack);
     offs->assign((size_t)tp_n, 0);
-    if ((int32_t)g.rank_layer_bytes.size() != tp_n || g.total_layer_bytes <= 0) return false;
-    if ((int32_t)g.rank_layer_off.size() == tp_n) {
-        for (int32_t r = 0; r < tp_n; ++r) {
-            const int64_t ro = g.rank_layer_off[(size_t)r], rb = g.rank_layer_bytes[(size_t)r];
-            if (ro < 0 || rb < 0 || ro + rb > g.total_layer_bytes) return false;
-            (*offs)[(size_t)r] = ro;
-        }
-        return true;
-    }
-    int64_t sum = 0;
-    bool all_full = true, all_eq = true;
-    const int64_t r0 = g.rank_layer_bytes[0];
-    for (int32_t r = 0; r < tp_n; ++r) {
-        const int64_t rb = g.rank_layer_bytes[(size_t)r];
-        if (rb < 0 || rb > g.total_layer_bytes) return false;
-        if (rb != g.total_layer_bytes) all_full = false;
-        if (rb != r0) all_eq = false;
-        sum += rb;
-    }
-    if (g.replicated || all_full) return all_full; /* all zeros */
-    if (g.kind == RAD_KV_LINEAR && !all_eq) return false;
-    if (sum != g.total_layer_bytes) return false;
-    int64_t off = 0;
-    for (int32_t r = 0; r < tp_n; ++r) {
-        (*offs)[(size_t)r] = off;
-        off += g.rank_layer_bytes[(size_t)r];
-    }
-    return true;
+    size_t out_len = 0;
+    const bool ok = rad_rust_parcel_snap_effective_offs(&pack.ref, tp_n, offs->data(), offs->size(),
+                                                         &out_len);
+    if (ok) offs->resize(out_len);
+    return ok;
 }
 
 bool ParcelLayout::conv_effective_parts(const SnapGroup& g, int32_t tp_n,
@@ -107,72 +102,24 @@ bool ParcelLayout::conv_effective_parts(const SnapGroup& g, int32_t tp_n,
                                         std::vector<int64_t>* part_totals) {
     out->clear();
     part_totals->clear();
-    if (g.elem_bytes <= 0 || g.conv_slots <= 0 || (int32_t)g.rank_layer_bytes.size() != tp_n)
-        return false;
-    const int64_t cb = g.conv_slots * g.elem_bytes;
-    int64_t tot_ch = 0;
-    if (g.replicated) {
-        if (g.rank_layer_bytes[0] <= 0 || g.rank_layer_bytes[0] % cb != 0) return false;
-        tot_ch = g.rank_layer_bytes[0] / cb;
-        for (int32_t r = 1; r < tp_n; ++r)
-            if (g.rank_layer_bytes[(size_t)r] != g.rank_layer_bytes[0]) return false;
-    } else {
-        for (int32_t r = 0; r < tp_n; ++r) {
-            if (g.rank_layer_bytes[(size_t)r] < 0 || g.rank_layer_bytes[(size_t)r] % cb != 0)
-                return false;
-            tot_ch += g.rank_layer_bytes[(size_t)r] / cb;
+    SnapGroupPack pack;
+    pack_snap_group(g, &pack);
+    struct Dst {
+        std::vector<std::vector<int64_t>>* out;
+        std::vector<int64_t>*              tot;
+    } dst{ out, part_totals };
+    auto cb = [](void* ctx, const int64_t* flat, const size_t* lens, size_t n_ranks,
+                 const int64_t* tot, size_t n_parts) {
+        auto* d = static_cast<Dst*>(ctx);
+        d->out->resize(n_ranks);
+        size_t cur = 0;
+        for (size_t r = 0; r < n_ranks; ++r) {
+            (*d->out)[r].assign(flat + cur, flat + cur + lens[r]);
+            cur += lens[r];
         }
-    }
-    if (tot_ch <= 0) return false;
-    out->resize((size_t)tp_n);
-    if ((int32_t)g.rank_conv_parts.size() == tp_n && !g.rank_conv_parts[0].empty()) {
-        const size_t np = g.rank_conv_parts[0].size();
-        for (int32_t r = 0; r < tp_n; ++r) {
-            if (g.rank_conv_parts[(size_t)r].size() != np) return false;
-            int64_t rsum = 0;
-            for (int64_t c : g.rank_conv_parts[(size_t)r]) {
-                if (c < 0) return false;
-                rsum += c;
-            }
-            if (rsum != g.rank_layer_bytes[(size_t)r] / cb) return false;
-            (*out)[(size_t)r] = g.rank_conv_parts[(size_t)r];
-        }
-        part_totals->assign(np, 0);
-        for (size_t p = 0; p < np; ++p) {
-            if (g.replicated) {
-                (*part_totals)[p] = (*out)[0][p];
-                for (int32_t r = 1; r < tp_n; ++r)
-                    if ((*out)[(size_t)r][p] != (*part_totals)[p]) return false;
-            } else {
-                for (int32_t r = 0; r < tp_n; ++r) (*part_totals)[p] += (*out)[(size_t)r][p];
-            }
-        }
-    } else if (g.replicated || tp_n == 1) {
-        std::vector<int64_t> parts = !g.conv_parts.empty() ? g.conv_parts : std::vector<int64_t>{ tot_ch };
-        int64_t psum = 0;
-        for (int64_t c : parts) { if (c < 0) return false; psum += c; }
-        if (psum != tot_ch) return false;
-        for (int32_t r = 0; r < tp_n; ++r) {
-            if (g.rank_layer_bytes[(size_t)r] != tot_ch * cb) return false;
-            (*out)[(size_t)r] = parts;
-        }
-        *part_totals = parts;
-    } else {
-        if (g.conv_parts.empty()) return false;
-        const size_t np = g.conv_parts.size();
-        int64_t rsum = 0;
-        for (int64_t c : g.conv_parts) { if (c <= 0) return false; rsum += c; }
-        if (rsum * tp_n != tot_ch) return false;
-        part_totals->assign(np, 0);
-        for (size_t p = 0; p < np; ++p) (*part_totals)[p] = g.conv_parts[p] * tp_n;
-        for (int32_t r = 0; r < tp_n; ++r) {
-            if (g.rank_layer_bytes[(size_t)r] != rsum * cb) return false;
-            (*out)[(size_t)r] = g.conv_parts;
-        }
-    }
-    int64_t check_tot = 0;
-    for (int64_t t : *part_totals) check_tot += t;
-    return check_tot == tot_ch;
+        d->tot->assign(tot, tot + n_parts);
+    };
+    return rad_rust_parcel_conv_effective_parts(&pack.ref, tp_n, cb, &dst);
 }
 
 bool ParcelLayout::conv_align_parts(const SnapGroup& pg, int32_t pre_tp,
@@ -180,88 +127,68 @@ bool ParcelLayout::conv_align_parts(const SnapGroup& pg, int32_t pre_tp,
                                     std::vector<std::vector<int64_t>>* pp,
                                     std::vector<std::vector<int64_t>>* dp,
                                     std::vector<int64_t>* tot) {
-    std::vector<int64_t> ptot, dtot;
-    if (!conv_effective_parts(pg, pre_tp, pp, &ptot) ||
-        !conv_effective_parts(dg, dec_tp, dp, &dtot))
-        return false;
-    auto sum_v = [](const std::vector<int64_t>& v) {
-        int64_t s = 0;
-        for (int64_t x : v) s += x;
-        return s;
+    SnapGroupPack ppack, dpack;
+    pack_snap_group(pg, &ppack);
+    pack_snap_group(dg, &dpack);
+    struct Dst {
+        std::vector<std::vector<int64_t>>* pp;
+        std::vector<std::vector<int64_t>>* dp;
+        std::vector<int64_t>*              tot;
+    } dst{ pp, dp, tot };
+    auto cb = [](void* ctx, const int64_t* pflat, const size_t* plens, size_t np,
+                 const int64_t* dflat, const size_t* dlens, size_t nd,
+                 const int64_t* t, size_t nt) {
+        auto* d = static_cast<Dst*>(ctx);
+        auto unpack = [](const int64_t* flat, const size_t* lens, size_t n,
+                         std::vector<std::vector<int64_t>>* dst_v) {
+            dst_v->resize(n);
+            size_t cur = 0;
+            for (size_t r = 0; r < n; ++r) {
+                (*dst_v)[r].assign(flat + cur, flat + cur + lens[r]);
+                cur += lens[r];
+            }
+        };
+        if (d->pp) unpack(pflat, plens, np, d->pp);
+        if (d->dp) unpack(dflat, dlens, nd, d->dp);
+        if (d->tot) d->tot->assign(t, t + nt);
     };
-    if ((*pp)[0].size() == 1 && (*dp)[0].size() > 1 && (pre_tp == 1 || pg.replicated)) {
-        if (sum_v(dtot) != ptot[0]) return false;
-        for (auto& v : *pp) v = dtot;
-        ptot = dtot;
-    } else if ((*dp)[0].size() == 1 && (*pp)[0].size() > 1 && (dec_tp == 1 || dg.replicated)) {
-        if (sum_v(ptot) != dtot[0]) return false;
-        for (auto& v : *dp) v = ptot;
-        dtot = ptot;
-    }
-    if (ptot != dtot) return false;
-    if (tot) *tot = std::move(ptot);
-    return true;
+    return rad_rust_parcel_conv_align_parts(&ppack.ref, pre_tp, &dpack.ref, dec_tp, cb, &dst);
 }
 
 bool ParcelLayout::conv_slice_spans(const SnapGroup& pg, int32_t pre_tp,
                                     const SnapGroup& dg, int32_t dec_tp,
                                     std::vector<ParcelSnapSpan>* out) {
     if (out) out->clear();
-    std::vector<std::vector<int64_t>> pp, dp;
-    std::vector<int64_t> ptot;
-    if (!conv_align_parts(pg, pre_tp, dg, dec_tp, &pp, &dp, &ptot)) return false;
-    std::vector<int64_t> pre_ch_cur((size_t)pre_tp, 0), dec_ch_cur((size_t)dec_tp, 0);
-    std::vector<ParcelSliceSpan> spans;
-    for (size_t part = 0; part < ptot.size(); ++part) {
-        std::vector<int64_t> p_off((size_t)pre_tp, 0), p_len((size_t)pre_tp, 0);
-        int64_t po = 0;
-        for (int32_t pr = 0; pr < pre_tp; ++pr) {
-            p_off[(size_t)pr] = pg.replicated ? 0 : po;
-            p_len[(size_t)pr] = pp[(size_t)pr][part];
-            if (!pg.replicated) po += p_len[(size_t)pr];
-        }
-        int64_t doff = 0;
-        for (int32_t dr = 0; dr < dec_tp; ++dr) {
-            const int64_t d_lo = dg.replicated ? 0 : doff;
-            const int64_t d_len = dp[(size_t)dr][part];
-            if (!dg.replicated) doff += d_len;
-            if (d_len <= 0) continue;
-            if (!parcel_intersect_intervals(p_off, p_len, d_lo, d_len, out ? &spans : nullptr))
-                return false;
-            if (out) {
-                for (const ParcelSliceSpan& sp : spans) {
-                    out->push_back({ sp.pre_rank, dr,
-                                     pre_ch_cur[(size_t)sp.pre_rank] + sp.pre_off,
-                                     dec_ch_cur[(size_t)dr] + sp.dec_off, sp.len });
-                }
-            }
-        }
-        for (int32_t pr = 0; pr < pre_tp; ++pr) pre_ch_cur[(size_t)pr] += pp[(size_t)pr][part];
-        for (int32_t dr = 0; dr < dec_tp; ++dr) dec_ch_cur[(size_t)dr] += dp[(size_t)dr][part];
-    }
-    return true;
+    SnapGroupPack ppack, dpack;
+    pack_snap_group(pg, &ppack);
+    pack_snap_group(dg, &dpack);
+    static_assert(sizeof(ParcelSnapSpan) == sizeof(RadRustParcelSnapSpan),
+                  "ParcelSnapSpan layout mismatch");
+    auto cb = [](void* ctx, const RadRustParcelSnapSpan* ptr, size_t n) {
+        auto* v = static_cast<std::vector<ParcelSnapSpan>*>(ctx);
+        v->resize(n);
+        if (n > 0) std::memcpy(static_cast<void*>(v->data()), ptr, n * sizeof(ParcelSnapSpan));
+    };
+    return rad_rust_parcel_conv_slice_spans(&ppack.ref, pre_tp, &dpack.ref, dec_tp,
+                                            out ? +cb : nullptr, out);
 }
 
 bool ParcelLayout::snap_slice_spans(const SnapGroup& pg, int32_t pre_tp,
                                     const SnapGroup& dg, int32_t dec_tp,
                                     std::vector<ParcelSnapSpan>* out) {
     if (out) out->clear();
-    std::vector<int64_t> p_offs, d_offs;
-    if (!snap_effective_offs(pg, pre_tp, &p_offs) || !snap_effective_offs(dg, dec_tp, &d_offs))
-        return false;
-    std::vector<ParcelSliceSpan> spans;
-    for (int32_t dr = 0; dr < dec_tp; ++dr) {
-        const int64_t db = dg.rank_layer_bytes[(size_t)dr];
-        if (db <= 0) continue;
-        if (!parcel_intersect_intervals(p_offs, pg.rank_layer_bytes, d_offs[(size_t)dr], db,
-                                        out ? &spans : nullptr))
-            return false;
-        if (out) {
-            for (const ParcelSliceSpan& sp : spans)
-                out->push_back({ sp.pre_rank, dr, sp.pre_off, sp.dec_off, sp.len });
-        }
-    }
-    return true;
+    SnapGroupPack ppack, dpack;
+    pack_snap_group(pg, &ppack);
+    pack_snap_group(dg, &dpack);
+    static_assert(sizeof(ParcelSnapSpan) == sizeof(RadRustParcelSnapSpan),
+                  "ParcelSnapSpan layout mismatch");
+    auto cb = [](void* ctx, const RadRustParcelSnapSpan* ptr, size_t n) {
+        auto* v = static_cast<std::vector<ParcelSnapSpan>*>(ctx);
+        v->resize(n);
+        if (n > 0) std::memcpy(static_cast<void*>(v->data()), ptr, n * sizeof(ParcelSnapSpan));
+    };
+    return rad_rust_parcel_snap_slice_spans(&ppack.ref, pre_tp, &dpack.ref, dec_tp,
+                                            out ? +cb : nullptr, out);
 }
 
 bool ParcelLayout::paged_exact_match(const ParcelLayout& dec) const {

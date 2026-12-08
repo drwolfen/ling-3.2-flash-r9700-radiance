@@ -618,6 +618,10 @@ extern "C" int rad_issue(RadCtx* c, rad_op op, const RadOperand* opd, int n_opd,
     c->issues.push_back(r);
     return RAD_OK;
 }
+extern "C" int rad_op_domain(RadCtx* c, rad_op op) {
+    (void)c; (void)op;
+    return RAD_DOMAIN_HOST;
+}
 /* The second lane, recorded: each issue's lane, and each join's position among the issues. */
 extern "C" int rad_lane(RadCtx* c, int lane) {
     if (lane != 0 && lane != 1) return RAD_E_INVAL;

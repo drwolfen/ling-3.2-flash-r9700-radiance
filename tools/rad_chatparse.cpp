@@ -1,42 +1,8 @@
 /* rad-chatparse -- the reply parser's acceptance run, against a checkpoint's real tokenizer and
- * chat template.
- *
- *   rad-chatparse <fixtures root>                      the three served models by their folders
- *   rad-chatparse --model qwen3.8=<dir> [--model ...]  one folder per model, named explicitly
- *       [--fuzz N]           random replies per model and request (default 300)
- *       [--long a,b,c]       reply sizes the legacy path is timed at (default 4096,16384,65536)
- *       [--new-long a,b]     sizes only the streaming parser is timed at (default 262144,1048576)
- *       [--reps N]           runs of the per-token breakdown (default 5)
- *
- * A folder holds the checkpoint's tokenizer.json and chat_template.jinja. The model names are
- * the ones tests/legacy/chatdiff.h knows -- qwen3.8, qwen3.6, minicpm5 -- which fix the BOS/EOS
- * spellings and the turn terminators; under a fixtures root they are found as
- * Qwen3.8-Flash-Next (or Qwen3.8-27B-FP8), Qwen3.6-35B-A3B-FP8 and MiniCPM5-2B.
- *
- * Unlike tests/chatparse_test, which cuts replies at synthetic boundaries (the tokenizers are too
- * big to commit), every reply here is tokenised by the model's own tokenizer and decoded token by
- * token through the server's Detokenizer with the same preserved control tokens, so the parser
- * sees production pieces. Per reply it checks:
- *
- *   * the differential verdict against the legacy path (tests/legacy/, "old" in the report;
- *     chatdiff::judge);
- *   * the streaming contract at token boundaries (chatdiff::check_stream);
- *   * the legacy path's own stream (the reply re-parsed at every token, diffed against what it
- *     sent) against its buffered answer.
- *
- * It also times a long reply streamed through the SSE layer, legacy ("old") against streaming
- * ("new"), and the streaming parser alone at sizes the legacy path cannot reach; and the host cost
- * of one streamed token by component (decoder, server text bookkeeping, parser, reader bridge,
- * chunk JSON, and the tool-call grammar's accept_token / fill_mask), with every SSE event checked
- * against Json::dump's serialisation.
- *
- * Exit status is non-zero when any reply breaks the contract or a verdict is not allowed.
- *
- * With --request or --render-raw it instead renders one request and reads its replies the way the
- * server does, against a container's vocabulary and its plugin's reply format
- * (chatparse_serve.cpp). */
+ * chat template. */
 #include "chatdiff.h"
 #include "iface.h"
+#include "tools_rust_ffi.h"
 #include "sample/grammar.h"
 #include "sample/vocab_view.h"
 #include "server/adapters.h"
@@ -52,11 +18,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <random>
 #include <string>
-#include <sys/stat.h>
 #include <vector>
 
 using namespace rad;
@@ -65,31 +29,40 @@ using clk = std::chrono::steady_clock;
 
 namespace {
 
-bool is_dir(const std::string& p) {
-    struct stat st;
-    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
 double since(clk::time_point t0) {
     return std::chrono::duration<double>(clk::now() - t0).count();
 }
 
-/* "a,b,c" as byte counts, each a whole number >= 1; exits 2 naming `flag` on anything else. */
-std::vector<size_t> sizes(const char* flag, const char* s) {
-    std::vector<size_t> v;
-    const std::string all = s;
-    size_t at = 0;
-    while (at <= all.size()) {
-        size_t c = all.find(',', at);
-        if (c == std::string::npos) c = all.size();
-        v.push_back((size_t)rad_flag_int("rad-chatparse", flag, all.substr(at, c - at).c_str(), 1,
-                                         INT64_MAX));
-        at = c + 1;
-    }
-    return v;
+void collect_str(void* ctx, const uint8_t* ptr, size_t len) {
+    static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(ptr), len);
 }
 
-/* A model's real tokenizer, and the pieces the server's decoder hands a reply to the parser in. */
+struct ParsedArgs {
+    std::vector<std::pair<std::string, std::string>> want;
+    std::vector<size_t> old_sizes, new_sizes;
+};
+
+void on_model_cb(void* ctx, const uint8_t* name, size_t name_len, const uint8_t* dir,
+                 size_t dir_len) {
+    static_cast<ParsedArgs*>(ctx)->want.emplace_back(
+        std::string(reinterpret_cast<const char*>(name), name_len),
+        std::string(reinterpret_cast<const char*>(dir), dir_len));
+}
+
+void on_old_sizes_cb(void* ctx, const size_t* p, size_t n) {
+    static_cast<ParsedArgs*>(ctx)->old_sizes.assign(p, p + n);
+}
+
+void on_new_sizes_cb(void* ctx, const size_t* p, size_t n) {
+    static_cast<ParsedArgs*>(ctx)->new_sizes.assign(p, p + n);
+}
+
+bool is_canon_json_cb(void*, const uint8_t* ptr, size_t len) {
+    const std::string payload(reinterpret_cast<const char*>(ptr), len);
+    const ojson j = ojson::parse(payload, nullptr, false);
+    return !j.is_discarded() && j.dump() == payload;
+}
+
 struct Tok {
     std::shared_ptr<Vocab> vocab;
     Tokenizer tok;
@@ -108,8 +81,6 @@ struct Tok {
         return tok.init(vocab);
     }
 
-    /* Tokenise as the model would have written the reply (control tokens as themselves) and
-     * decode it one token at a time as the server does. */
     std::vector<std::string> pieces(const std::string& text,
                                     const std::vector<std::string>& preserved) const {
         std::vector<int32_t> ids;
@@ -128,15 +99,13 @@ struct Tok {
 
 struct Tally {
     int replies = 0, same = 0, recovered = 0, bare_lift = 0, violations = 0;
-    int decoder_changed = 0;    /* decoded text is not the text: a control token not preserved */
+    int decoder_changed = 0;
     int old_stream_disagrees = 0;
     int shown = 0, markers_lost = 0;
     size_t tokens = 0, bytes = 0;
     double t_new = 0, t_old = 0;
 };
 
-/* The legacy path's stream: the accumulated reply re-parsed at every token and the growth
- * sent. Returns whether what it sent adds up to its own buffered answer. */
 bool old_stream_agrees(const Bench& b, const std::vector<std::string>& pieces, double* secs) {
     legacy::LegacyDeltaStream s(b.old_parser(), b.request().tools, b.model().terminators);
     std::string acc;
@@ -171,32 +140,28 @@ void check_reply(const Bench& b, const Tok& t, const std::string& written, const
     ty->bytes += text.size();
     if (text != written) {
         ++ty->decoder_changed;
-        /* The decoder suppresses control tokens by design. A lost format marker, though, turns a
-         * call into prose, so such replies are shown. Turn terminators are never rendered, and a
-         * marker overlapping one (`>` inside `<|im_end|>`) does not count. */
-        std::vector<std::pair<size_t, size_t>> terms;
-        for (const std::string& t : b.model().terminators)
-            for (size_t at = written.find(t); at != std::string::npos; at = written.find(t, at + 1))
-                terms.push_back({ at, at + t.size() });
-        auto count = [&terms](const std::string& s, const std::string& m, bool skip_terms) {
-            size_t n = 0;
-            for (size_t at = s.find(m); at != std::string::npos; at = s.find(m, at + 1)) {
-                bool inside = false;
-                for (const auto& [a, e] : terms)
-                    inside = inside || (skip_terms && at < e && a < at + m.size());
-                if (!inside) ++n;
-            }
-            return n;
-        };
-        for (const std::string& m : b.prompt().preserved_tokens) {
-            if (count(text, m, false) >= count(written, m, true)) continue;
+        std::vector<const uint8_t*> tp, pp;
+        std::vector<size_t> tl, pl;
+        for (const std::string& s : b.model().terminators) {
+            tp.push_back(reinterpret_cast<const uint8_t*>(s.data()));
+            tl.push_back(s.size());
+        }
+        for (const std::string& s : b.prompt().preserved_tokens) {
+            pp.push_back(reinterpret_cast<const uint8_t*>(s.data()));
+            pl.push_back(s.size());
+        }
+        std::string lost;
+        if (rad_rust_chatparse_check_lost_marker(
+                reinterpret_cast<const uint8_t*>(written.data()), written.size(),
+                reinterpret_cast<const uint8_t*>(text.data()), text.size(),
+                tp.data(), tl.data(), tp.size(), pp.data(), pl.data(), pp.size(),
+                collect_str, &lost)) {
             ++ty->markers_lost;
             if (ty->shown++ < 5)
                 std::fprintf(stderr, "  the decoder lost the marker %s:\n    written: %s\n",
-                             Json(m).dump().c_str(),
+                             Json(lost).dump().c_str(),
                              Json(written).dump(-1, ' ', false,
                                                           Json::error_handler_t::replace).c_str());
-            break;
         }
     }
 
@@ -225,8 +190,6 @@ void check_reply(const Bench& b, const Tok& t, const std::string& written, const
     }
     if (!old_stream_agrees(b, pieces, &ty->t_old)) ++ty->old_stream_disagrees;
 }
-
-/* ------------------------------------------------------------------ the long-reply timing */
 
 struct Timing { double sse = 0, parser = 0; };
 
@@ -285,50 +248,24 @@ Timing time_old(const Bench& b, const std::vector<std::string>& pieces) {
     return t;
 }
 
-/* ------------------------------------------------------------------ the per-token breakdown */
-
-
-double median(std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    return v.empty() ? 0.0 : v[v.size() / 2];
+double median(const std::vector<double>& v) {
+    return rad_rust_chatparse_median(v.data(), v.size());
 }
 
-/* Median and spread over the repetitions, in nanoseconds per unit. */
 std::string per(const std::vector<double>& secs, size_t units) {
-    char b[96];
-    const double lo = *std::min_element(secs.begin(), secs.end());
-    const double hi = *std::max_element(secs.begin(), secs.end());
-    std::snprintf(b, sizeof b, "%8.1f ns (%.1f..%.1f)", median(secs) / (double)units * 1e9,
-                  lo / (double)units * 1e9, hi / (double)units * 1e9);
-    return b;
+    std::string out;
+    rad_rust_chatparse_per(secs.data(), secs.size(), units, collect_str, &out);
+    return out;
 }
 
-/* Every SSE event in `out` must round-trip byte for byte through Json parse and dump, which
- * holds the non-DOM chunk writer to the DOM's output. Returns the events that do not. */
 size_t sse_not_canonical(const std::string& out, size_t* events) {
-    size_t bad = 0;
-    for (size_t at = 0; at < out.size();) {
-        const size_t end = out.find("\n\n", at);
-        if (end == std::string::npos || out.compare(at, 6, "data: ") != 0) return bad + 1;
-        ++*events;
-        const std::string payload = out.substr(at + 6, end - at - 6);
-        const ojson j = ojson::parse(payload, nullptr, false);
-        if (j.is_discarded() || j.dump() != payload) {
-            if (bad++ < 3) std::fprintf(stderr, "  NOT CANONICAL: %s\n", payload.c_str());
-        }
-        at = end + 2;
-    }
-    return bad;
+    return rad_rust_chatparse_sse_not_canonical(
+        reinterpret_cast<const uint8_t*>(out.data()), out.size(), events, is_canon_json_cb,
+        nullptr);
 }
 
-/* Host cost of one streamed token by component, on the real tokenizer: decoder, server text
- * bookkeeping, reply reader, chunk JSON, and the tool-call grammar (accept_token, and fill_mask
- * once triggered). Each runs over the whole reply `reps` times; medians and spread are
- * reported. Returns the contract violations: non-canonical chunk JSON, or a grammar that refused
- * the reply. */
 int breakdown(const Bench& b, const Tok& tk, const TokenView& view, int reps) {
     const Model& m = b.model();
-    /* A long write with string values, and calls with integer and boolean values. */
     std::string text = long_reply(m, 262144);
     const std::string vfirst = "    x = compute(a, b)";
     const size_t v0 = text.find(vfirst);
@@ -344,7 +281,6 @@ int breakdown(const Bench& b, const Tok& tk, const TokenView& view, int reps) {
 
     std::vector<int32_t> ids;
     tk.tok.encode(text, ids, false, true);
-    /* Pieces as the decoder hands them over, and where each token starts in the reply. */
     std::vector<std::string> pieces;
     std::vector<size_t> start;
     {
@@ -375,8 +311,6 @@ int breakdown(const Bench& b, const Tok& tk, const TokenView& view, int reps) {
         }
         t_detok.push_back(since(c0));
 
-        /* Server side of a token: the choice text grows, and its stable prefix (UTF-8 boundary,
-         * no half escape) is streamed. */
         c0 = clk::now();
         {
             std::string acc;
@@ -446,8 +380,6 @@ int breakdown(const Bench& b, const Tok& tk, const TokenView& view, int reps) {
     std::printf("     %zu SSE events, %zu not canonical\n", events, bad);
     int violations = (int)bad;
 
-    /* The grammar as the server builds it and the sampler drives it: once it constrains, a mask
-     * per position, then the token. */
     ChatGrammarRequest gq;
     gq.tools = &agent_tools();
     gq.generation_prompt = b.prompt().generation_prompt;
@@ -475,7 +407,7 @@ int breakdown(const Bench& b, const Tok& tk, const TokenView& view, int reps) {
                                    "typed calls" };
     std::vector<double> acc_s[NReg], mask_s[NReg];
     size_t cnt[NReg] = {}, masks[NReg] = {};
-    for (int r = 0; r <= reps; ++r) {          /* run 0 compiles the program and warms its cache */
+    for (int r = 0; r <= reps; ++r) {
         std::unique_ptr<GrammarBackend> g;
         if (grammar_create(spec, view, &g, &why) < 0) {
             std::printf("     grammar: refused (%s)\n", why.c_str());
@@ -532,49 +464,16 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
         if (!std::strcmp(argv[i], "--request") || !std::strcmp(argv[i], "--render-raw"))
             return serve_main(argc, argv);
-    std::vector<std::pair<std::string, std::string>> want;   /* model name, folder */
-    int fuzz = 300;
-    int reps = 5;
-    std::vector<size_t> old_sizes = { 4096, 16384, 65536 };
-    std::vector<size_t> new_sizes = { 262144, 1048576 };
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--model" && i + 1 < argc) {
-            const std::string v = argv[++i];
-            const size_t eq = v.find('=');
-            if (eq == std::string::npos) { std::fprintf(stderr, "--model name=dir\n"); return 2; }
-            want.push_back({ v.substr(0, eq), v.substr(eq + 1) });
-        } else if (a == "--fuzz" && i + 1 < argc) {
-            fuzz = (int)rad_flag_int("rad-chatparse", "--fuzz", argv[++i], 0, INT32_MAX);
-        } else if (a == "--long" && i + 1 < argc) {
-            old_sizes = sizes("--long", argv[++i]);
-        } else if (a == "--reps" && i + 1 < argc) {
-            reps = (int)rad_flag_int("rad-chatparse", "--reps", argv[++i], 1, INT32_MAX);
-        } else if (a == "--new-long" && i + 1 < argc) {
-            new_sizes = sizes("--new-long", argv[++i]);
-        } else if (a[0] != '-') {
-            const std::pair<const char*, std::vector<const char*>> layout[] = {
-                { "qwen3.8", { "Qwen3.8-Flash-Next", "Qwen3.8-27B-FP8" } },
-                { "qwen3.6", { "Qwen3.6-35B-A3B-FP8" } },
-                { "minicpm5", { "MiniCPM5-2B" } },
-            };
-            for (const auto& [name, dirs] : layout)
-                for (const char* d : dirs)
-                    if (is_dir(a + "/" + d)) { want.push_back({ name, a + "/" + d }); break; }
-        } else {
-            std::fprintf(stderr, "usage: rad-chatparse <fixtures root> | --model name=dir ... "
-                                 "[--fuzz N] [--long a,b] [--new-long a,b] [--reps N]\n");
-            return 2;
-        }
-    }
-    if (want.empty()) {
-        std::fprintf(stderr, "rad-chatparse: no model folders found\n");
-        return 2;
-    }
+
+    ParsedArgs parsed;
+    int fuzz = 300, reps = 5;
+    const int rc = rad_rust_chatparse_parse_args(argc, argv, &fuzz, &reps, on_model_cb,
+                                                 on_old_sizes_cb, on_new_sizes_cb, &parsed);
+    if (rc != 0) return rc;
     log_set_level(Log::Warn);
 
     int violations = 0;
-    for (const auto& [name, dir] : want) {
+    for (const auto& [name, dir] : parsed.want) {
         const Model* m = nullptr;
         for (const Model& k : models()) if (k.name == name) m = &k;
         if (!m) { std::fprintf(stderr, "unknown model '%s'\n", name.c_str()); return 2; }
@@ -640,12 +539,11 @@ int main(int argc, char** argv) {
         std::printf("   corpus fed token by token: new %.1f ms, old %.1f ms\n", ty.t_new * 1e3,
                     ty.t_old * 1e3);
 
-        /* The cost of a long reply, token by token. */
         Bench b;
         if (b.load(*m, jinja, &why) < 0 || b.bind(ChatRequest{}, agent_tools(), &why) < 0) return 1;
         std::printf("   %9s %8s | %12s %12s %9s | %12s %12s\n", "bytes", "tokens", "old SSE ms",
                     "new SSE ms", "speedup", "old parse ms", "new parse ms");
-        for (size_t n : old_sizes) {
+        for (size_t n : parsed.old_sizes) {
             const std::string text = long_reply(*m, n);
             const std::vector<std::string> p = tk.pieces(text, b.prompt().preserved_tokens);
             const Timing o = time_old(b, p);
@@ -654,7 +552,7 @@ int main(int argc, char** argv) {
                         p.size(), o.sse * 1e3, nw.sse * 1e3, o.sse / nw.sse, o.parser * 1e3,
                         nw.parser * 1e3);
         }
-        for (size_t n : new_sizes) {
+        for (size_t n : parsed.new_sizes) {
             const std::string text = long_reply(*m, n);
             const std::vector<std::string> p = tk.pieces(text, b.prompt().preserved_tokens);
             const Timing nw = time_new(b, p, 3);

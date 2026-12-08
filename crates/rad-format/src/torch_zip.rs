@@ -1,12 +1,14 @@
 //! PyTorch `.pth` ZIP / ZIP64 reader and weights-only pickle VM (`core/format/torch_zip.{h,cpp}`).
 
 use std::collections::HashMap;
+use std::ffi::{c_void, CStr};
 use std::fs::File;
+use std::os::raw::c_char;
 use std::path::Path;
 use std::sync::Arc;
 
 use memmap2::Mmap;
-use rad_core::{RAD_E_FORMAT, RAD_E_IO};
+use rad_core::{RAD_E_FORMAT, RAD_E_INVAL, RAD_E_IO, RAD_OK};
 
 use crate::dtype::{
     rad_dtype_bits, RAD_BF16, RAD_BOOL, RAD_DT_INVALID, RAD_F16, RAD_F32, RAD_I16, RAD_I32,
@@ -131,7 +133,7 @@ fn zip_entries(b: &[u8]) -> Result<HashMap<String, ZipSpan>, (i32, String)> {
     let mut at = cd_off as usize;
     let end = (cd_off + cd_size) as usize;
     for _ in 0..count {
-        if end - at < 46 || at > end || u32_le(b, at) != 0x0201_4b50 {
+        if at > end || end - at < 46 || u32_le(b, at) != 0x0201_4b50 {
             return Err(err("a malformed central directory entry".to_string()));
         }
         let flags = u16_le(b, at + 8);
@@ -831,6 +833,145 @@ pub struct TorchZipFile {
     tensors: Vec<TorchTensor>,
 }
 
+struct ParsedTorchTensor {
+    name: String,
+    dtype: u32,
+    storage: String,
+    shape: Vec<i64>,
+    bytes: u64,
+    abs_offset: usize,
+}
+
+fn parse_torch_zip_slice(raw: &[u8]) -> Result<Vec<ParsedTorchTensor>, (i32, String)> {
+    let ent = zip_entries(raw)?;
+
+    let mut dir = String::new();
+    let mut n_pkl = 0usize;
+    for name in ent.keys() {
+        if let Some(sl) = name.find('/') {
+            if &name[sl..] == "/data.pkl" {
+                dir = name[..=sl].to_string();
+                n_pkl += 1;
+            }
+        }
+    }
+    if n_pkl != 1 {
+        return Err((
+            RAD_E_FORMAT,
+            if n_pkl > 0 {
+                "more than one data.pkl".to_string()
+            } else {
+                "no <archive>/data.pkl: not a torch.save checkpoint".to_string()
+            },
+        ));
+    }
+
+    if let Some(bo) = ent.get(&format!("{dir}byteorder")) {
+        let bo_slice = &raw[bo.offset..bo.offset + bo.bytes];
+        if bo_slice != b"little" {
+            return Err((RAD_E_FORMAT, "a big-endian checkpoint".to_string()));
+        }
+    }
+
+    let pk = ent[&format!("{dir}data.pkl")];
+    let pkl_slice = &raw[pk.offset..pk.offset + pk.bytes];
+    let mut m = Machine::new(pkl_slice);
+    let root = m.run()?;
+    if !matches!(m.pool[root], V::Dict(_)) {
+        return Err((
+            RAD_E_FORMAT,
+            "the pickle's result is not a state dict".to_string(),
+        ));
+    }
+
+    let mut found = Vec::new();
+    let mut seen = vec![false; m.pool.len()];
+    walk(&m, root, "", 0, &mut seen, &mut found)?;
+
+    let mut tensors = Vec::with_capacity(found.len());
+    for (name, ti) in found {
+        let V::Tensor {
+            storage,
+            offset,
+            ref shape,
+            ref stride,
+        } = m.pool[ti]
+        else {
+            continue;
+        };
+        let V::Storage {
+            ref cls,
+            dtype,
+            ref key,
+            numel: storage_numel,
+        } = m.pool[storage]
+        else {
+            continue;
+        };
+        let storage_path = format!("{dir}data/{key}");
+        let Some(st_span) = ent.get(&storage_path) else {
+            return Err((
+                RAD_E_FORMAT,
+                format!("'{name}' reads storage '{key}', which the archive does not hold"),
+            ));
+        };
+
+        let esz = (rad_dtype_bits(dtype) / 8) as i64;
+        let mut numel = 1i64;
+        let mut contig = true;
+        for d in (0..shape.len()).rev() {
+            if shape[d] != 1 && stride[d] != numel {
+                contig = false;
+            }
+            numel = numel
+                .checked_mul(shape[d])
+                .ok_or((RAD_E_FORMAT, format!("'{name}' has a size past 64 bits")))?;
+        }
+
+        if offset < 0 {
+            return Err((
+                RAD_E_FORMAT,
+                format!("'{name}' does not fit its storage '{key}'"),
+            ));
+        }
+        let end_elems = offset
+            .checked_add(numel)
+            .ok_or((RAD_E_FORMAT, format!("'{name}' has a size or offset past 64 bits")))?;
+        let end_bytes = end_elems
+            .checked_mul(esz)
+            .ok_or((RAD_E_FORMAT, format!("'{name}' has a size or offset past 64 bits")))?;
+
+        if !contig {
+            return Err((
+                RAD_E_FORMAT,
+                format!("'{name}' is not contiguous in its storage"),
+            ));
+        }
+        if offset > storage_numel
+            || numel > storage_numel - offset
+            || (end_bytes as u64) > st_span.bytes as u64
+        {
+            return Err((
+                RAD_E_FORMAT,
+                format!("'{name}' does not fit its storage '{key}'"),
+            ));
+        }
+        if numel == 0 {
+            continue;
+        }
+        let abs_offset = st_span.offset + (offset * esz) as usize;
+        tensors.push(ParsedTorchTensor {
+            name,
+            dtype,
+            storage: cls.clone(),
+            shape: shape.clone(),
+            bytes: (numel * esz) as u64,
+            abs_offset,
+        });
+    }
+    Ok(tensors)
+}
+
 impl TorchZipFile {
     pub fn open(path: &Path) -> Result<Self, (i32, String)> {
         let file = File::open(path).map_err(|e| (RAD_E_IO, format!("{}: {e}", path.display())))?;
@@ -851,132 +992,19 @@ impl TorchZipFile {
     }
 
     fn from_backing(path: String, backing: Arc<Backing>) -> Result<Self, (i32, String)> {
-        let raw = backing.as_slice();
-        let ent = zip_entries(raw)?;
-
-        let mut dir = String::new();
-        let mut n_pkl = 0usize;
-        for name in ent.keys() {
-            if let Some(sl) = name.find('/') {
-                if &name[sl..] == "/data.pkl" {
-                    dir = name[..=sl].to_string();
-                    n_pkl += 1;
-                }
-            }
-        }
-        if n_pkl != 1 {
-            return Err((
-                RAD_E_FORMAT,
-                if n_pkl > 0 {
-                    "more than one data.pkl".to_string()
-                } else {
-                    "no <archive>/data.pkl: not a torch.save checkpoint".to_string()
-                },
-            ));
-        }
-
-        if let Some(bo) = ent.get(&format!("{dir}byteorder")) {
-            let bo_slice = &raw[bo.offset..bo.offset + bo.bytes];
-            if bo_slice != b"little" {
-                return Err((RAD_E_FORMAT, "a big-endian checkpoint".to_string()));
-            }
-        }
-
-        let pk = ent[&format!("{dir}data.pkl")];
-        let pkl_slice = &raw[pk.offset..pk.offset + pk.bytes];
-        let mut m = Machine::new(pkl_slice);
-        let root = m.run()?;
-        if !matches!(m.pool[root], V::Dict(_)) {
-            return Err((
-                RAD_E_FORMAT,
-                "the pickle's result is not a state dict".to_string(),
-            ));
-        }
-
-        let mut found = Vec::new();
-        let mut seen = vec![false; m.pool.len()];
-        walk(&m, root, "", 0, &mut seen, &mut found)?;
-
-        let mut tensors = Vec::with_capacity(found.len());
-        for (name, ti) in found {
-            let V::Tensor {
-                storage,
-                offset,
-                ref shape,
-                ref stride,
-            } = m.pool[ti]
-            else {
-                continue;
-            };
-            let V::Storage {
-                ref cls,
-                dtype,
-                ref key,
-                numel: storage_numel,
-            } = m.pool[storage]
-            else {
-                continue;
-            };
-            let storage_path = format!("{dir}data/{key}");
-            let Some(st_span) = ent.get(&storage_path) else {
-                return Err((
-                    RAD_E_FORMAT,
-                    format!("'{name}' reads storage '{key}', which the archive does not hold"),
-                ));
-            };
-
-            let esz = (rad_dtype_bits(dtype) / 8) as i64;
-            let mut numel = 1i64;
-            let mut contig = true;
-            for d in (0..shape.len()).rev() {
-                if shape[d] != 1 && stride[d] != numel {
-                    contig = false;
-                }
-                numel = numel
-                    .checked_mul(shape[d])
-                    .ok_or((RAD_E_FORMAT, format!("'{name}' has a size past 64 bits")))?;
-            }
-
-            if offset < 0 {
-                return Err((
-                    RAD_E_FORMAT,
-                    format!("'{name}' does not fit its storage '{key}'"),
-                ));
-            }
-            let end_elems = offset
-                .checked_add(numel)
-                .ok_or((RAD_E_FORMAT, format!("'{name}' has a size or offset past 64 bits")))?;
-            let end_bytes = end_elems
-                .checked_mul(esz)
-                .ok_or((RAD_E_FORMAT, format!("'{name}' has a size or offset past 64 bits")))?;
-
-            if !contig {
-                return Err((
-                    RAD_E_FORMAT,
-                    format!("'{name}' is not contiguous in its storage"),
-                ));
-            }
-            if numel > storage_numel - offset || (end_bytes as u64) > st_span.bytes as u64 {
-                return Err((
-                    RAD_E_FORMAT,
-                    format!("'{name}' does not fit its storage '{key}'"),
-                ));
-            }
-            if numel == 0 {
-                continue;
-            }
-            let abs_offset = st_span.offset + (offset * esz) as usize;
-            tensors.push(TorchTensor {
-                name,
-                dtype,
-                storage: cls.clone(),
-                shape: shape.clone(),
-                bytes: (numel * esz) as u64,
+        let parsed = parse_torch_zip_slice(backing.as_slice())?;
+        let tensors = parsed
+            .into_iter()
+            .map(|p| TorchTensor {
+                name: p.name,
+                dtype: p.dtype,
+                storage: p.storage,
+                shape: p.shape,
+                bytes: p.bytes,
                 backing: Arc::clone(&backing),
-                abs_offset,
-            });
-        }
-
+                abs_offset: p.abs_offset,
+            })
+            .collect();
         Ok(Self { path, tensors })
     }
 
@@ -986,6 +1014,171 @@ impl TorchZipFile {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+}
+
+/// C ABI borrowed view of one [`TorchTensor`].
+#[repr(C)]
+pub struct RadRustTorchTensor {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub dtype: u32,
+    pub _pad: u32,
+    pub storage: *const u8,
+    pub storage_len: usize,
+    pub shape: *const i64,
+    pub shape_len: usize,
+    pub data: *const u8,
+    pub bytes: u64,
+}
+
+pub type RadRustTorchParsedCb = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    name: *const u8,
+    name_len: usize,
+    dtype: u32,
+    storage: *const u8,
+    storage_len: usize,
+    shape: *const i64,
+    shape_len: usize,
+    data_off: usize,
+    bytes: u64,
+);
+
+unsafe fn write_err_buf(err: *mut u8, cap: usize, msg: &str) {
+    if err.is_null() || cap == 0 {
+        return;
+    }
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), err, n);
+    *err.add(n) = 0;
+}
+
+/// C ABI wrapper for [`TorchZipFile::open`].
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_torch_zip_open(
+    path: *const c_char,
+    out: *mut *mut TorchZipFile,
+    why: *mut u8,
+    why_cap: usize,
+) -> i32 {
+    if path.is_null() || out.is_null() {
+        return RAD_E_INVAL;
+    }
+    *out = std::ptr::null_mut();
+    let Ok(s) = CStr::from_ptr(path).to_str() else {
+        write_err_buf(why, why_cap, "invalid UTF-8 path");
+        return RAD_E_INVAL;
+    };
+    match TorchZipFile::open(Path::new(s)) {
+        Ok(tz) => {
+            *out = Box::into_raw(Box::new(tz));
+            RAD_OK
+        }
+        Err((code, msg)) => {
+            write_err_buf(why, why_cap, &msg);
+            code
+        }
+    }
+}
+
+/// C ABI wrapper to close and free a [`TorchZipFile`].
+///
+/// # Safety
+/// `tz` must be null or a pointer returned by [`rad_rust_torch_zip_open`] not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_torch_zip_close(tz: *mut TorchZipFile) {
+    if !tz.is_null() {
+        drop(Box::from_raw(tz));
+    }
+}
+
+/// # Safety
+/// `tz` must be null or a valid [`TorchZipFile`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_torch_zip_tensor_count(tz: *const TorchZipFile) -> usize {
+    if tz.is_null() { 0 } else { (*tz).tensors().len() }
+}
+
+/// # Safety
+/// `tz` must be a valid [`TorchZipFile`] handle; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_torch_zip_tensor_get(
+    tz: *const TorchZipFile,
+    idx: usize,
+    out: *mut RadRustTorchTensor,
+) -> bool {
+    if tz.is_null() || out.is_null() {
+        return false;
+    }
+    let Some(t) = (*tz).tensors().get(idx) else {
+        return false;
+    };
+    *out = RadRustTorchTensor {
+        name: t.name.as_ptr(),
+        name_len: t.name.len(),
+        dtype: t.dtype,
+        _pad: 0,
+        storage: t.storage.as_ptr(),
+        storage_len: t.storage.len(),
+        shape: t.shape.as_ptr(),
+        shape_len: t.shape.len(),
+        data: t.data_ptr(),
+        bytes: t.bytes,
+    };
+    true
+}
+
+/// Zero-copy parser over caller-owned bytes (`TorchZipFile::open_bytes`).
+///
+/// # Safety
+/// `data` must point to `bytes` readable bytes when `bytes > 0`; `on_tensor` must be callable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_torch_zip_parse_bytes(
+    data: *const u8,
+    bytes: u64,
+    on_tensor: Option<RadRustTorchParsedCb>,
+    ctx: *mut c_void,
+    why: *mut u8,
+    why_cap: usize,
+) -> i32 {
+    let Some(cb) = on_tensor else {
+        return RAD_E_INVAL;
+    };
+    let slice = if bytes == 0 {
+        &[][..]
+    } else if data.is_null() || bytes > usize::MAX as u64 {
+        write_err_buf(why, why_cap, "invalid buffer");
+        return RAD_E_INVAL;
+    } else {
+        std::slice::from_raw_parts(data, bytes as usize)
+    };
+    match parse_torch_zip_slice(slice) {
+        Ok(tensors) => {
+            for t in tensors {
+                cb(
+                    ctx,
+                    t.name.as_ptr(),
+                    t.name.len(),
+                    t.dtype,
+                    t.storage.as_ptr(),
+                    t.storage.len(),
+                    t.shape.as_ptr(),
+                    t.shape.len(),
+                    t.abs_offset,
+                    t.bytes,
+                );
+            }
+            RAD_OK
+        }
+        Err((code, msg)) => {
+            write_err_buf(why, why_cap, &msg);
+            code
+        }
     }
 }
 

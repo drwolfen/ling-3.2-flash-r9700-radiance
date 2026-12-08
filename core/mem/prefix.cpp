@@ -2,9 +2,7 @@
 #include "mem/prefix.h"
 
 #include "mem/kvtier.h"
-#ifdef RAD_WITH_RUST
-#include "rad_rust_ffi.h"
-#endif
+#include "mem/mem_rust_ffi.h"
 
 #include <algorithm>
 #include <cstring>
@@ -14,36 +12,12 @@
 
 namespace rad {
 
-#ifndef RAD_WITH_RUST
-/* ------------------------------------------------------------------ hashing */
-/* A 128-bit chained mix, not a cryptographic hash: every entry stores its block's token ids and
- * compares them on a hit, so a collision is a miss, and the hash only needs to keep buckets short.
- *
- * Four independent lanes fold token pairs in position order. Each lane update is a bijection for
- * a fixed pair, so no lane loses earlier bits before the final compression; splitmix64 then gives
- * the two outputs their avalanche. This keeps the serial dependency to one multiply-rotate step
- * per eight tokens instead of two full splitmix steps per token. */
-static inline uint64_t mix64(uint64_t x) {
-    x += 0x9e3779b97f4a7c15ull;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-    return x ^ (x >> 31);
-}
-
-static inline uint64_t rotl64(uint64_t x, unsigned r) { return (x << r) | (x >> (64 - r)); }
-
-static inline uint64_t lane_update(uint64_t s, uint64_t w, uint64_t add, uint64_t mul,
-                                   unsigned rot) {
-    return rotl64((s ^ (w + add)) * mul, rot);
-}
-#endif
 
 std::string BlockHash::str() const { return fmt("%016llx%016llx", (unsigned long long)hi,
                                                 (unsigned long long)lo); }
 
 BlockHash chain_block_hash(const BlockHash& parent, const int32_t* toks, int32_t n,
                            const MMContentKey* mm, int32_t n_mm, int64_t block_begin) {
-#ifdef RAD_WITH_RUST
     static_assert(sizeof(BlockHash) == sizeof(RadRustBlockHash), "BlockHash layout mismatch");
     static_assert(sizeof(MMContentKey) == sizeof(RadRustMMContentKey),
                   "MMContentKey layout mismatch");
@@ -53,71 +27,6 @@ BlockHash chain_block_hash(const BlockHash& parent, const int32_t* toks, int32_t
         reinterpret_cast<const RadRustMMContentKey*>(mm), n_mm, block_begin,
         reinterpret_cast<RadRustBlockHash*>(&out));
     return out;
-#else
-    constexpr uint64_t PHI = 0x9e3779b97f4a7c15ull;
-    const uint64_t bb = static_cast<uint64_t>(block_begin);
-    const uint64_t z = parent.lo ^ rotl64(parent.hi, 27);
-    uint64_t s0 = z + 0x243f6a8885a308d3ull + bb;
-    uint64_t s1 = parent.hi + 0x13198a2e03707344ull + (bb << 1);
-    uint64_t s2 = rotl64(z, 19) ^
-                  (static_cast<uint64_t>(static_cast<uint32_t>(n)) * PHI) ^
-                  0xa4093822299f31d0ull;
-    uint64_t s3 = rotl64(parent.hi ^ 0x082efa98ec4e6c89ull, 43) +
-                  bb * 0xc2b2ae3d27d4eb4full;
-
-    uint64_t salt = 0x452821e638d01377ull;
-    uint64_t pair_idx = 0;
-    auto fold = [&](uint64_t w) {
-        salt += PHI;
-        switch (pair_idx++ & 3u) {
-            case 0: s0 = lane_update(s0, w, salt, 0xbf58476d1ce4e5b9ull, 23); break;
-            case 1: s1 = lane_update(s1, w, salt, 0x94d049bb133111ebull, 41); break;
-            case 2: s2 = lane_update(s2, w, salt, 0xff51afd7ed558ccdull, 31); break;
-            default: s3 = lane_update(s3, w, salt, 0xc4ceb9fe1a85ec53ull, 53); break;
-        }
-    };
-    auto pack = [&](int32_t i) -> uint64_t {
-        const uint64_t lo = static_cast<uint32_t>(toks[i]);
-        const uint64_t hi = i + 1 < n ? static_cast<uint32_t>(toks[i + 1]) : 0;
-        return lo | (hi << 32);
-    };
-
-    int32_t i = 0;
-    for (; n - i >= 8; i += 8) {
-        salt += PHI;
-        s0 = lane_update(s0, pack(i), salt, 0xbf58476d1ce4e5b9ull, 23);
-        salt += PHI;
-        s1 = lane_update(s1, pack(i + 2), salt, 0x94d049bb133111ebull, 41);
-        salt += PHI;
-        s2 = lane_update(s2, pack(i + 4), salt, 0xff51afd7ed558ccdull, 31);
-        salt += PHI;
-        s3 = lane_update(s3, pack(i + 6), salt, 0xc4ceb9fe1a85ec53ull, 53);
-        pair_idx += 4;
-    }
-    for (; i < n; i += 2) fold(pack(i));
-
-    /* Fold in overlapping multimodal spans by content hash plus offsets, so different images
-     * behind identical placeholder ids never alias (spec §11). */
-    const int64_t lo_pos = block_begin, hi_pos = block_begin + n;
-    for (int32_t j = 0; j < n_mm; ++j) {
-        const MMContentKey& m = mm[j];
-        if (m.tok_end <= lo_pos || m.tok_begin >= hi_pos) continue;
-        uint64_t w = m.hash + 0x4d4d000000000000ull;
-        w ^= static_cast<uint64_t>(m.tok_begin - lo_pos) * 0xbf58476d1ce4e5b9ull;
-        w = rotl64(w, 29);
-        w ^= static_cast<uint64_t>(m.tok_end - lo_pos) * 0x94d049bb133111ebull;
-        fold(w);
-    }
-
-    BlockHash h;
-    const uint64_t a = (s0 ^ rotl64(s1, 17)) + (s2 ^ rotl64(s3, 41));
-    const uint64_t b = (s3 ^ rotl64(s2, 29)) + (s1 ^ rotl64(s0, 53));
-    h.lo = mix64(a ^ bb);
-    h.hi = mix64(b ^ (static_cast<uint64_t>(static_cast<uint32_t>(n)) << 32) ^ pair_idx);
-    /* Never let a block hash to zero: a zeroed BlockHash is the chain root and must be unique. */
-    if (!h.valid()) h.lo = 1;
-    return h;
-#endif
 }
 
 /* ------------------------------------------------------------------ retention policies */
@@ -125,81 +34,47 @@ BlockHash chain_block_hash(const BlockHash& parent, const int32_t* toks, int32_t
 void GeometricBackoff::select(const std::vector<int64_t>& pos, std::vector<int64_t>* keep) const {
     keep->clear();
     if (pos.empty()) return;
-#ifdef RAD_WITH_RUST
     keep->resize(pos.size());
     const size_t n = rad_rust_ckpt_policy_select(0, interval_, pos.data(), pos.size(),
                                                  keep->data(), keep->size());
     keep->resize(n);
-#else
-    const int64_t tip = pos.back();
-    std::vector<char> mark(pos.size(), 0);
-    mark.back() = 1;                          /* the tip is always kept */
-    for (int64_t s = interval_;; s *= 2) {
-        const int64_t b = tip / s;
-        for (int64_t j = b > 0 ? b - 1 : 0; j <= b; ++j) {
-            const auto it = std::lower_bound(pos.begin(), pos.end(), j * s);
-            if (it != pos.end() && *it < (j + 1) * s) mark[(size_t)(it - pos.begin())] = 1;
-        }
-        /* At this scale every position is in bucket 0, and so at every larger one. */
-        if (b == 0 || s > INT64_MAX / 4) break;
-    }
-    for (size_t i = 0; i < pos.size(); ++i) if (mark[i]) keep->push_back(pos[i]);
-#endif
 }
 
 void KeepTipOnly::select(const std::vector<int64_t>& pos, std::vector<int64_t>* keep) const {
     keep->clear();
     if (pos.empty()) return;
-#ifdef RAD_WITH_RUST
     keep->resize(pos.size());
     const size_t n = rad_rust_ckpt_policy_select(1, floor_, pos.data(), pos.size(),
                                                  keep->data(), keep->size());
     keep->resize(n);
-#else
-    const int64_t tip = pos.back();
-    if (floor_ > 0) {
-        const auto it = std::upper_bound(pos.begin(), pos.end(), tip - floor_);
-        if (it != pos.begin()) keep->push_back(*(it - 1));
-    }
-    keep->push_back(tip);
-#endif
 }
 
 void KeepAll::select(const std::vector<int64_t>& pos, std::vector<int64_t>* keep) const {
-#ifdef RAD_WITH_RUST
     keep->resize(pos.size());
     const size_t n = rad_rust_ckpt_policy_select(2, 0, pos.data(), pos.size(),
                                                  keep->data(), keep->size());
     keep->resize(n);
-#else
-    *keep = pos;
-#endif
 }
 
 /* A session's tip is usually a prompt's tail between two interval checkpoints, so each step also
  * counts the ladder with a tail half an interval on as its tip. */
 int64_t CheckpointPolicy::held(int64_t ctx, int64_t interval) const {
-    if (interval <= 0 || ctx < interval) return 1;
-    std::vector<int64_t> kept, keep;
-    size_t most = 0;
-    for (int64_t p = interval; p <= ctx; p += interval) {
-        kept.push_back(p);
-        select(kept, &keep);
-        std::sort(keep.begin(), keep.end());
-        kept.swap(keep);
-        most = std::max(most, kept.size());
-        if (p + interval / 2 <= ctx) {
-            std::vector<int64_t> tipped = kept;
-            tipped.push_back(p + interval / 2);
-            select(tipped, &keep);
-            most = std::max(most, keep.size());
-        }
-    }
-    return (int64_t)most;
+    auto select_cb = [](void* user_ctx, const int64_t* pos, size_t n_pos, int64_t* keep_out,
+                        size_t keep_cap) -> size_t {
+        const auto* self = static_cast<const CheckpointPolicy*>(user_ctx);
+        std::vector<int64_t> pv(pos, pos + n_pos);
+        std::vector<int64_t> kv;
+        self->select(pv, &kv);
+        const size_t copy_n = std::min(kv.size(), keep_cap);
+        if (copy_n > 0) std::memcpy(keep_out, kv.data(), copy_n * sizeof(int64_t));
+        return kv.size();
+    };
+    return rad_rust_ckpt_policy_held_sim_cb(ctx, interval, select_cb,
+                                            const_cast<CheckpointPolicy*>(this));
 }
 
 int64_t KeepAll::held(int64_t ctx, int64_t interval) const {
-    return interval > 0 && ctx >= interval ? ctx / interval : 1;
+    return rad_rust_ckpt_policy_held(2, 0, ctx, interval);
 }
 
 std::unique_ptr<CheckpointPolicy> make_checkpoint_policy(const std::string& name,

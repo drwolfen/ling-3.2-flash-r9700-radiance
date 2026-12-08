@@ -333,6 +333,19 @@ impl PrecompiledMap {
 // ================================================================== C ABI
 
 #[no_mangle]
+pub unsafe extern "C" fn rad_rust_grapheme_end(
+    cps: *const u32,
+    n: usize,
+    i: usize,
+) -> usize {
+    if cps.is_null() || i >= n {
+        return n;
+    }
+    let slice = std::slice::from_raw_parts(cps, n);
+    grapheme_end(slice, i)
+}
+
+#[no_mangle]
 pub extern "C" fn rad_rust_precompiled_new() -> *mut PrecompiledMap {
     Box::into_raw(Box::new(PrecompiledMap::new()))
 }
@@ -455,6 +468,11 @@ mod tests {
             split_clusters("\u{1F1EF}\u{1F1F5}\u{1F1FA}"),
             vec!["\u{1F1EF}\u{1F1F5}", "\u{1F1FA}"]
         );
+        unsafe {
+            let cps = ['\r' as u32, '\n' as u32, 'a' as u32];
+            assert_eq!(rad_rust_grapheme_end(cps.as_ptr(), cps.len(), 0), 2);
+            assert_eq!(rad_rust_grapheme_end(cps.as_ptr(), cps.len(), 2), 3);
+        }
     }
 
     #[test]

@@ -3,9 +3,7 @@
 
 #include "rad_internal.h"
 #include "rad_plugin.h"
-#ifdef RAD_WITH_RUST
 #include "rad_rust_ffi.h"
-#endif
 #include "text/tokenizer.h"
 
 #include "util/json.h"
@@ -26,6 +24,27 @@
 
 namespace rad {
 
+extern "C" {
+struct RadRustKldJob {
+    int64_t row;
+    int64_t at;
+    int32_t next_tok;
+    int32_t _pad;
+};
+struct RadRustKldShard {
+    const float* rows;
+    int64_t      vocab0;
+    int64_t      width;
+};
+float   rad_rust_kld_exp_le0(float x);
+int32_t rad_rust_kld_score_rows(const RadRustKldJob* jobs, size_t n_jobs,
+                                const RadRustKldShard* shards, size_t n_shards,
+                                int32_t fd_logp, int32_t fd_top, int32_t fd_rows,
+                                int64_t n_vocab, int32_t top_k, bool sparse,
+                                size_t n_rows, float* kl_out, float* nll_q_out,
+                                float* nll_p_out, uint8_t* top1_out);
+}
+
 using json = Json;
 
 namespace {
@@ -34,13 +53,7 @@ constexpr const char* kFormat    = "radiance-kld-1";
 constexpr const char* kFormatTop = "radiance-kld-top-1";
 
 uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-#ifdef RAD_WITH_RUST
     return rad_rust_kld_fnv1a(p, n, h);
-#else
-    const auto* b = static_cast<const uint8_t*>(p);
-    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
-    return h;
-#endif
 }
 
 bool pwrite_all(int fd, const void* p, size_t n, int64_t off) {
@@ -102,16 +115,6 @@ int worker_count() {
     return (int)std::clamp<unsigned>(h > 2 ? h - 2 : 1, 1, 32);
 }
 
-#ifndef RAD_WITH_RUST
-/* The q-quantile by linear interpolation between order statistics, numpy's default. */
-double quantile(const std::vector<float>& sorted, double q) {
-    if (sorted.empty()) return 0.0;
-    const double x = q * (double)(sorted.size() - 1);
-    const size_t i = (size_t)x;
-    if (i + 1 >= sorted.size()) return sorted.back();
-    return sorted[i] + (x - (double)i) * (sorted[i + 1] - sorted[i]);
-}
-#endif
 
 struct Summary {
     int64_t n = 0;
@@ -120,32 +123,9 @@ struct Summary {
 };
 
 Summary summarise(std::vector<float> kl, int64_t top1, double nll_q, double nll_p) {
-#ifdef RAD_WITH_RUST
-    static_assert(sizeof(Summary) == sizeof(RadRustKldSummary), "Kld Summary layout mismatch");
     const RadRustKldSummary r = rad_rust_kld_summarise(kl.data(), (int64_t)kl.size(), top1, nll_q, nll_p);
-    Summary s;
-    std::memcpy(&s, &r, sizeof s);
-    return s;
-#else
-    Summary s;
-    s.n = (int64_t)kl.size();
-    if (!s.n) return s;
-    std::sort(kl.begin(), kl.end());
-    double sum = 0;
-    for (float v : kl) sum += v;
-    s.mean   = sum / (double)s.n;
-    s.median = quantile(kl, 0.5);
-    s.p90    = quantile(kl, 0.90);
-    s.p95    = quantile(kl, 0.95);
-    s.p99    = quantile(kl, 0.99);
-    s.p999   = quantile(kl, 0.999);
-    s.p9999  = quantile(kl, 0.9999);
-    s.max    = kl.back();
-    s.top1   = (double)top1 / (double)s.n;
-    s.ppl_q  = std::exp(nll_q / (double)s.n);
-    s.ppl_p  = std::exp(nll_p / (double)s.n);
-    return s;
-#endif
+    return Summary{r.n, r.mean, r.median, r.p90, r.p95, r.p99, r.p999, r.p9999, r.max,
+                   r.top1, r.ppl_q, r.ppl_p};
 }
 
 json summary_json(const Summary& s) {
@@ -174,30 +154,7 @@ inline bool worse(const TopEntry& a, const TopEntry& b) {
     return a.lp > b.lp || (a.lp == b.lp && a.id < b.id);
 }
 
-/* e^x for x <= 0 in f32, within 2 ulp: x = n ln 2 + r with |r| <= ln 2 / 2, Cephes's degree-6
- * polynomial in r, and 2^n through the exponent bits. Plain arithmetic, so the row loops below
- * vectorise; below -87.3 (where expf leaves the normal range) it returns 0. */
-#define RAD_KLD_EXP_BODY                                                                        \
-    const float xc = std::max(x, -87.3f);                                                       \
-    const float n  = std::floor(xc * 1.44269504088896341f + 0.5f);                              \
-    const float r  = xc - n * 0.693359375f + n * 2.12194440e-4f;                                \
-    float y = 1.9875691500e-4f;                                                                 \
-    y = y * r + 1.3981999507e-3f;                                                               \
-    y = y * r + 8.3334519073e-3f;                                                               \
-    y = y * r + 4.1665795894e-2f;                                                               \
-    y = y * r + 1.6666665459e-1f;                                                               \
-    y = y * r + 5.0000001201e-1f;                                                               \
-    y = y * r * r + r + 1.0f;                                                                   \
-    const int32_t bits = ((int32_t)n + 127) << 23;                                              \
-    float scale;                                                                                \
-    std::memcpy(&scale, &bits, 4);                                                              \
-    return x < -87.3f ? 0.0f : y * scale;
-
-inline float exp_le0(float x) { RAD_KLD_EXP_BODY }
-#ifndef RAD_WITH_RUST
-__attribute__((target("avx2,fma"), always_inline)) inline float exp_le0_avx2(float x) { RAD_KLD_EXP_BODY }
-#endif
-#undef RAD_KLD_EXP_BODY
+inline float exp_le0(float x) { return rad_rust_kld_exp_le0(x); }
 
 /* Sums over one shard's row of n logits, against the row's max m:
  *   s    = sum e^(l - m)
@@ -207,56 +164,10 @@ __attribute__((target("avx2,fma"), always_inline)) inline float exp_le0_avx2(flo
  * in sixteen independent lanes, so the loop vectorises without reassociating a sum. */
 struct RowSums { double s = 0, t = 0, rest = 0; int64_t eq = 0; };
 
-#ifndef RAD_WITH_RUST
-#define RAD_KLD_ROW_BODY(EXP)                                                                   \
-    constexpr int L = 16;                                                                       \
-    double s[L] = {}, t[L] = {}, rest[L] = {};                                                  \
-    int32_t eq[L] = {};                                                                         \
-    int64_t i = 0;                                                                              \
-    for (; i + L <= n; i += L)                                                                  \
-        for (int k = 0; k < L; ++k) {                                                           \
-            const float x = l[i + k] - m, e = EXP(x);                                           \
-            const bool out = mark ? !mark[i + k] : l[i + k] < thr;                              \
-            s[k] += e;                                                                          \
-            t[k] += (double)(e * x);                                                            \
-            rest[k] += out ? (double)e : 0.0;                                                   \
-            eq[k] += l[i + k] == thr;                                                           \
-        }                                                                                       \
-    RowSums o;                                                                                  \
-    for (; i < n; ++i) {                                                                        \
-        const float x = l[i] - m, e = EXP(x);                                                   \
-        o.s += e;                                                                               \
-        o.t += (double)(e * x);                                                                 \
-        if (mark ? !mark[i] : l[i] < thr) o.rest += e;                                          \
-        o.eq += l[i] == thr;                                                                    \
-    }                                                                                           \
-    for (int k = 0; k < L; ++k) { o.s += s[k]; o.t += t[k]; o.rest += rest[k]; o.eq += eq[k]; } \
-    return o;
-
-RowSums row_sums_base(const float* l, int64_t n, float m, float thr, const uint8_t* mark) {
-    RAD_KLD_ROW_BODY(exp_le0)
-}
-__attribute__((target("avx2,fma")))
-RowSums row_sums_avx2(const float* l, int64_t n, float m, float thr, const uint8_t* mark) {
-    RAD_KLD_ROW_BODY(exp_le0_avx2)
-}
-#undef RAD_KLD_ROW_BODY
-#endif
 
 RowSums row_sums(const float* l, int64_t n, float m, float thr, const uint8_t* mark) {
-#ifdef RAD_WITH_RUST
-    static_assert(sizeof(RowSums) == sizeof(RadRustKldRowSums), "Kld RowSums layout mismatch");
     const RadRustKldRowSums r = rad_rust_kld_row_sums(l, n, m, thr, mark);
-    RowSums o;
-    std::memcpy(&o, &r, sizeof o);
-    return o;
-#else
-    static const bool avx2 = [] {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-    }();
-    return avx2 ? row_sums_avx2(l, n, m, thr, mark) : row_sums_base(l, n, m, thr, mark);
-#endif
+    return RowSums{r.s, r.t, r.rest, r.eq};
 }
 
 }  /* namespace */
@@ -264,12 +175,9 @@ RowSums row_sums(const float* l, int64_t n, float m, float thr, const uint8_t* m
 struct Kld::Scratch {
     std::vector<uint16_t> f16;
     std::vector<TopEntry> top;
-    std::vector<uint8_t>  mark;
 };
 
-Kld::Kld() {
-    for (uint32_t h = 0; h < 65536; ++h) f16_lut_[h] = rad_f16_to_f32((uint16_t)h);
-}
+Kld::Kld() = default;
 
 Kld::~Kld() {
     for (int fd : { fd_logp_, fd_top_, fd_rows_ }) if (fd >= 0) ::close(fd);
@@ -488,17 +396,38 @@ int Kld::score(const std::vector<KldSpan>& spans, const std::vector<KldShard>& s
     }
     if (jobs.empty()) return RAD_OK;
 
+    if (!record_) {
+        std::vector<RadRustKldJob> r_jobs;
+        r_jobs.reserve(jobs.size());
+        for (const Job& j : jobs) r_jobs.push_back({ j.row, j.at, j.next, 0 });
+        std::vector<RadRustKldShard> r_shards;
+        r_shards.reserve(shards.size());
+        for (const KldShard& s : shards) r_shards.push_back({ s.rows, s.vocab0, s.width });
+        const int32_t rc = rad_rust_kld_score_rows(
+            r_jobs.data(), r_jobs.size(), r_shards.data(), r_shards.size(),
+            fd_logp_, fd_top_, fd_rows_, n_vocab_, top_, sparse_, (size_t)n_rows_,
+            kl_.data(), nll_q_.data(), nll_p_.data(), top1_.data());
+        if (rc != RAD_OK) {
+            RAD_ERR("kld: reading or writing the reference in %s failed", dir_.c_str());
+            return (int)rc;
+        }
+        for (const Job& j : jobs) {
+            if (!seen_[(size_t)j.row]) {
+                seen_[(size_t)j.row] = 1;
+                done_n_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return RAD_OK;
+    }
+
     std::atomic<size_t> next{0};
     auto work = [&] {
         Scratch w;
-        if (sparse_) w.mark.assign((size_t)n_vocab_, 0);
-        else         w.f16.resize((size_t)n_vocab_);
+        if (!sparse_) w.f16.resize((size_t)n_vocab_);
         w.top.resize((size_t)top_);
         for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < jobs.size();) {
             const Job& j = jobs[i];
-            if (record_)      record_row(j, shards, w);
-            else if (sparse_) score_row_top(j, shards, w);
-            else              score_row(j, shards, w);
+            record_row(j, shards, w);
             if (!seen_[(size_t)j.row]) {
                 seen_[(size_t)j.row] = 1;
                 done_n_.fetch_add(1, std::memory_order_relaxed);
@@ -596,134 +525,6 @@ void Kld::record_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) 
         !pwrite_all(fd_top_, top, top_b, r * (int64_t)top_b) ||
         !pwrite_all(fd_rows_, rows, rows_b, r * (int64_t)rows_b))
         io_err_.store(1);
-}
-
-/* The candidate row against the reference's:
- *
- *   KL(P || Q) = sum_i p_i (log p_i - log q_i)
- *
- * with log q from this model's f32 logits and log p from the reference (f16 for the row, exact for
- * the kKldTop most likely tokens). p is renormalised over the stored row (f16 rounding leaves
- * sum p a few 1e-5 off one): with S = sum e^{lp} and A = sum e^{lp} (lp - lq), KL = A / S -
- * log S. */
-void Kld::score_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) {
-    std::vector<uint16_t>& f16 = w.f16;
-    float m = -std::numeric_limits<float>::infinity();
-    int64_t arg = 0;
-    for (const KldShard& s : sh) {
-        const float* l = s.rows + j.at * s.width;
-        for (int64_t i = 0; i < s.width; ++i)
-            if (l[i] > m) { m = l[i]; arg = s.vocab0 + i; }
-    }
-    double sum = 0;
-    for (const KldShard& s : sh) {
-        const float* l = s.rows + j.at * s.width;
-        for (int64_t i = 0; i < s.width; ++i) sum += std::exp(l[i] - m);
-    }
-    const double lse = (double)m + std::log(sum);
-
-    TopEntry top[kKldTop];
-    float rows[2];
-    const int64_t r = j.row;
-    if (!pread_all(fd_logp_, f16.data(), (size_t)n_vocab_ * 2, r * n_vocab_ * 2) ||
-        !pread_all(fd_top_, top, sizeof top, r * (int64_t)sizeof top) ||
-        !pread_all(fd_rows_, rows, sizeof rows, r * (int64_t)sizeof rows)) {
-        io_err_.store(1);
-        return;
-    }
-
-    double S = 0, A = 0;
-    for (const KldShard& s : sh) {
-        const float* l = s.rows + j.at * s.width;
-        const uint16_t* h = f16.data() + s.vocab0;
-        for (int64_t i = 0; i < s.width; ++i) {
-            const float lp = f16_lut_[h[i]];
-            const double p = std::exp((double)lp);
-            if (!(p > 0)) continue;
-            S += p;
-            A += p * ((double)lp - ((double)l[i] - lse));
-        }
-    }
-    for (const TopEntry& t : top) {
-        const double lq  = (double)logit_at(sh, j.at, t.id) - lse;
-        const float lp16 = f16_lut_[f16[(size_t)t.id]];
-        const double p16 = std::exp((double)lp16), px = std::exp((double)t.lp);
-        if (p16 > 0) { S -= p16; A -= p16 * ((double)lp16 - lq); }
-        if (px > 0)  { S += px;  A += px * ((double)t.lp - lq); }
-    }
-    kl_[(size_t)r]    = (float)(A / S - std::log(S));
-    top1_[(size_t)r]  = arg == (int64_t)top[0].id;
-    nll_q_[(size_t)r] = (float)(lse - (double)logit_at(sh, j.at, j.next));
-    nll_p_[(size_t)r] = rows[0];
-}
-
-/* The candidate row against a sparse reference: both distributions coarsened to the reference's
- * head H and one bucket T for every other token,
- *
- *   KL(P' || Q') = sum_{i in H} p_i (log p_i - log q_i) + p_T (log p_T - log q_T)
- *
- * with p_T the reference's recorded tail mass and q_T this model's mass outside H, summed over its
- * own row (one minus its head would cancel to noise). p is renormalised over H and T as score_row
- * renormalises: with S = sum p and A the sum above, KL = A / S - log S. */
-void Kld::score_row_top(const Job& j, const std::vector<KldShard>& sh, Scratch& w) {
-    float m = -std::numeric_limits<float>::infinity();
-    int64_t arg = 0;
-    for (const KldShard& s : sh) {
-        const float* l = s.rows + j.at * s.width;
-        for (int64_t i = 0; i < s.width; ++i)
-            if (l[i] > m) { m = l[i]; arg = s.vocab0 + i; }
-    }
-
-    TopEntry* top = w.top.data();
-    float rows[3];
-    const int64_t r = j.row;
-    const size_t top_b = (size_t)top_ * sizeof(TopEntry);
-    if (!pread_all(fd_top_, top, top_b, r * (int64_t)top_b) ||
-        !pread_all(fd_rows_, rows, sizeof rows, r * (int64_t)sizeof rows)) {
-        io_err_.store(1);
-        return;
-    }
-
-    /* The row's sum and its part outside the head in one vectorised pass (row_sums). */
-    for (int t = 0; t < top_; ++t) w.mark[(size_t)top[t].id] = 1;
-    double sum = 0, rest = 0;
-    for (const KldShard& s : sh) {
-        const RowSums o = row_sums(s.rows + j.at * s.width, s.width, m, 0.0f, w.mark.data() + s.vocab0);
-        sum += o.s; rest += o.rest;
-    }
-    const double lse = (double)m + std::log(sum);
-    double q_tail = rest / sum;
-    /* row_sums flushes a token below e^-87 of the max to zero. A candidate whose whole tail is
-     * that small is summed again in double, so q_T stays its true size rather than none. */
-    if (q_tail < 1e-30) {
-        q_tail = 0;
-        for (const KldShard& s : sh) {
-            const float* l = s.rows + j.at * s.width;
-            for (int64_t i = 0; i < s.width; ++i)
-                if (!w.mark[(size_t)(s.vocab0 + i)]) q_tail += std::exp((double)l[i] - lse);
-        }
-    }
-    for (int t = 0; t < top_; ++t) w.mark[(size_t)top[t].id] = 0;
-
-    double S = 0, A = 0;
-    for (int t = 0; t < top_; ++t) {
-        const double lp = (double)top[t].lp, lq = (double)logit_at(sh, j.at, top[t].id) - lse;
-        const double p = std::exp(lp);
-        if (!(p > 0)) continue;
-        S += p;
-        A += p * (lp - lq);
-    }
-    const double p_tail = (double)rows[2];
-    if (p_tail > 0) {
-        S += p_tail;
-        /* A head that holds every token the candidate gives mass to leaves q_T zero: the smallest
-         * normal double stands in, so the bucket costs what an impossible event costs, finitely. */
-        A += p_tail * (std::log(p_tail) - std::log(std::max(q_tail, std::numeric_limits<double>::min())));
-    }
-    kl_[(size_t)r]    = (float)(A / S - std::log(S));
-    top1_[(size_t)r]  = arg == (int64_t)top[0].id;
-    nll_q_[(size_t)r] = (float)(lse - (double)logit_at(sh, j.at, j.next));
-    nll_p_[(size_t)r] = rows[0];
 }
 
 /* ------------------------------------------------------------------ the end */

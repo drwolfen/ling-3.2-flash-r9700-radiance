@@ -793,28 +793,30 @@ __device__ __forceinline__ void hcf_mix_epilogue(
     *(uint2*)(x + (long)m * xrow + gc) =
         make_uint2((uint32_t)xb[0] | ((uint32_t)xb[1] << 16),
                    (uint32_t)xb[2] | ((uint32_t)xb[3] << 16));
-    if (!q) return;
-    float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+    if (!q && !rq) return;
+    if (q) {
+        float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
 #pragma unroll
-    for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask));
-    uint32_t qw = 0u;
-    if (i8) {
-        const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-        if (lane == 0) qs[(long)m * srow + g] = s8;
-        const float inv = 1.0f / s8;
+        for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask));
+        uint32_t qw = 0u;
+        if (i8) {
+            const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+            if (lane == 0) qs[(long)m * srow + g] = s8;
+            const float inv = 1.0f / s8;
 #pragma unroll
-        for (int e = 0; e < 4; ++e)
-            qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
-                  << (8 * e);
-    } else {
-        const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
-        if (lane == 0) qs[(long)m * srow + g] = s8;
-        const float inv = 1.0f / s8;
+            for (int e = 0; e < 4; ++e)
+                qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
+                      << (8 * e);
+        } else {
+            const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+            if (lane == 0) qs[(long)m * srow + g] = s8;
+            const float inv = 1.0f / s8;
 #pragma unroll
-        for (int e = 0; e < 4; ++e)
-            qw |= halo_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+            for (int e = 0; e < 4; ++e)
+                qw |= halo_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+        }
+        *(uint32_t*)(q + (long)m * qrow + gc) = qw;
     }
-    *(uint32_t*)(q + (long)m * qrow + gc) = qw;
     if (!rq) return;
     float r[4] = { xf[0], xf[1], xf[2], xf[3] };
     {
@@ -1723,8 +1725,8 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
         if (irow < 0 || ir < rows) return 1;
     }
     long long qrow = 0, srow = 0, rqrow = 0, rsrow = 0;
+    if ((q || rq) && halo_geti_or(a, "group", 128) != 128) return 1;
     if (q) {
-        if (halo_geti_or(a, "group", 128) != 128) return 1;
         long long r1 = 0, r2 = 0;
         qrow = halo_rows_pitch(q, n, &r1);
         srow = halo_rows_pitch(qs, n / 128, &r2);
@@ -1763,7 +1765,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     float* qsp = q ? (float*)halo_p(qs) : nullptr;
     uint8_t* rqp = rq ? (uint8_t*)halo_p(rq) : nullptr;
     float* rsp = rq ? (float*)halo_p(rs) : nullptr;
-    const int i8 = (q && q->dtype == RAD_I8) ? 1 : 0;
+    const int i8 = ((q && q->dtype == RAD_I8) || (rq && rq->dtype == RAD_I8)) ? 1 : 0;
     uint16_t* Dd = (uint16_t*)(P + (long)(dec ? S : hc) * pslice);
 
     if (!dec) {
@@ -1963,9 +1965,9 @@ extern "C" int halo_rad_hc_read(const RadArgs* a, RadStream s) {
     if ((q != nullptr) != (qs != nullptr)) return HALO_NO(RAD_E_INVAL);
     if (q && q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8) return HALO_NO(RAD_E_DTYPE);
     if (q && qs->dtype != RAD_F32) return HALO_NO(RAD_E_DTYPE);
-    if ((rq != nullptr) != (rs != nullptr) || (rq && !q)) return HALO_NO(RAD_E_INVAL);
-    /* The rotated twin is in the plain twin's code (libr4d's hc_read). */
-    if (rq && (rq->dtype != q->dtype || rs->dtype != RAD_F32)) return HALO_NO(RAD_E_DTYPE);
+    if ((rq != nullptr) != (rs != nullptr)) return HALO_NO(RAD_E_INVAL);
+    if (rq && ((rq->dtype != RAD_F8E4M3 && rq->dtype != RAD_I8) || (q && rq->dtype != q->dtype) ||
+               rs->dtype != RAD_F32)) return HALO_NO(RAD_E_DTYPE);
 
     HcPlan p;
     int rc = hc_plan(a, down, &p);
@@ -2048,6 +2050,6 @@ extern "C" int halo_rad_hc_read(const RadArgs* a, RadStream s) {
         Nbuf, ubuf, (uint16_t*)halo_p(x),
         q ? (uint8_t*)halo_p(q) : nullptr, q ? (float*)halo_p(qs) : nullptr,
         rq ? (uint8_t*)halo_p(rq) : nullptr, rs ? (float*)halo_p(rs) : nullptr,
-        n, HN, (int)hc, xrow, qrow, srow, (q && q->dtype == RAD_I8) ? 1 : 0);
+        n, HN, (int)hc, xrow, qrow, srow, ((q && q->dtype == RAD_I8) || (rq && rq->dtype == RAD_I8)) ? 1 : 0);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

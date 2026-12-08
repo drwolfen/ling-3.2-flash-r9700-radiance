@@ -272,8 +272,8 @@ def build_prefill_startup_chart() -> str:
 
     p250_max = max((r[1][250000][0] for r in pp_rows if 250000 in r[1]), default=0.0)
     p250_warm_min = min((r[1][250000][1] for r in pp_rows if 250000 in r[1]), default=0.0)
-    badge_top = f"250K Cold Prefill Peak: {p250_max:,.1f} tok/s (v2.0.0 Rust: +2.9% vs v1.2.0)"
-    badge_bot = f"250K Warm Cache TTFT: {p250_warm_min:.3f} s · GBNF 248K Vocab: 94 ms → 80 ms"
+    badge_top = f"250K Cold Prefill Peak: {p250_max:,.1f} tok/s (v2.0.0 Rust: +2.9% · v3.0.0 Final: +5.1% Smart)"
+    badge_bot = f"250K Warm Cache TTFT: {p250_warm_min:.3f} s · GBNF 248K Vocab: 94 ms → 80 ms → 64 ms"
     lines = svg_header(
         W,
         H,
@@ -337,21 +337,26 @@ def build_prefill_startup_chart() -> str:
         ("250K Warm TTFT (v2.0.0 Rust)", 229, GREEN, "0.229 s"),
         ("248K GBNF Index (v1.2.0 C++)", 94, AMBER, "94 ms (avg 90/98)"),
         ("248K GBNF Index (v2.0.0 Rust)", 80, ORANGE, "80 ms (-15%)"),
+        ("248K GBNF Index (v3.0.0 Rust)", 64, "#34d399", "64 ms (-32%)"),
     ]
     if smart and 250000 in {x["target_tok"]: x for x in smart.get("prefill", [])}:
         sw = {x["target_tok"]: x["warm_wall_s"] for x in smart["prefill"]}[250000]
         lat_items.insert(3, ("250K Warm TTFT (v2.0.0 Smart)", round(sw * 1000), VIOLET, f"{sw:.3f} s"))
+    v3smart = load_json("v300_final_smart.json")
+    if v3smart and 250000 in {x["target_tok"]: x for x in v3smart.get("prefill", [])}:
+        sw3 = {x["target_tok"]: x["warm_wall_s"] for x in v3smart["prefill"]}[250000]
+        lat_items.insert(4, ("250K Warm TTFT (v3.0.0 Final)", round(sw3 * 1000), "#38bdf8", f"{sw3:.3f} s"))
 
-    bar_y0 = 148
-    bar_gap = 64
+    bar_y0 = 128
+    bar_gap = 51
     max_ms = max(item[1] for item in lat_items) * 1.18
     for idx, (name, ms_val, col, txt) in enumerate(lat_items):
         yy = bar_y0 + idx * bar_gap
         bw = (rx1 - rx0 - 52) * (ms_val / max_ms)
-        lines.append(f'  <text x="{rx0 + 20}" y="{yy - 8}" fill="{TEXT2}" font-size="11.0" font-weight="600">{escape(name)}</text>')
-        lines.append(f'  <rect x="{rx0 + 20}" y="{yy}" width="{rx1 - rx0 - 40}" height="24" rx="5" fill="{BG_DARK}" stroke="{BORDER}" stroke-width="0.8" />')
-        lines.append(f'  <rect x="{rx0 + 20}" y="{yy}" width="{bw:.1f}" height="24" rx="5" fill="{col}" fill-opacity="0.85" />')
-        lines.append(f'  <text x="{rx0 + 28 + bw:.1f}" y="{yy + 16}" fill="{TEXT}" font-size="10.8" font-weight="700">{escape(txt)}</text>')
+        lines.append(f'  <text x="{rx0 + 20}" y="{yy - 7}" fill="{TEXT2}" font-size="10.6" font-weight="600">{escape(name)}</text>')
+        lines.append(f'  <rect x="{rx0 + 20}" y="{yy}" width="{rx1 - rx0 - 40}" height="21" rx="5" fill="{BG_DARK}" stroke="{BORDER}" stroke-width="0.8" />')
+        lines.append(f'  <rect x="{rx0 + 20}" y="{yy}" width="{bw:.1f}" height="21" rx="5" fill="{col}" fill-opacity="0.85" />')
+        lines.append(f'  <text x="{rx0 + 28 + bw:.1f}" y="{yy + 14.5}" fill="{TEXT}" font-size="10.4" font-weight="700">{escape(txt)}</text>')
 
     lines.append(f'  <text x="{(rx0 + rx1)//2}" y="574" text-anchor="middle" fill="{MUTED}" font-size="10.4">Lower is better ↓ (measured on dual Xeon 8160 + dual R9700)</text>')
     lines.append("</svg>")

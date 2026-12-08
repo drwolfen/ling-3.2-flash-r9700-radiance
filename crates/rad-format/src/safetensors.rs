@@ -2,11 +2,11 @@
 //! (`core/format/safetensors.{h,cpp}`).
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
-use std::fs::File;
+use std::ffi::{c_void, CStr};
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::raw::c_char;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -91,6 +91,7 @@ impl Backing {
 #[derive(Debug, Clone)]
 pub struct StTensor {
     pub name: String,
+    raw_name: Vec<u8>,
     pub dtype: u32,
     pub dtype_str: String,
     pub shape: Vec<i64>,
@@ -405,8 +406,11 @@ impl SafeTensorsFile {
         max_bytes: u64,
         expected: Option<FileRevision>,
     ) -> Result<Self, (i32, String)> {
-        let mut file =
-            File::open(path).map_err(|e| (RAD_E_IO, format!("{}: {e}", path.display())))?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| (RAD_E_IO, format!("{}: {e}", path.display())))?;
         let before = file
             .metadata()
             .map_err(|e| (RAD_E_IO, format!("{}: {e}", path.display())))?;
@@ -499,7 +503,7 @@ impl SafeTensorsFile {
         let mut index = HashMap::new();
 
         while !sc.peek(b'}') {
-            let Some(name) = sc.str() else {
+            let Some(name_bytes) = sc.str_bytes() else {
                 let msg = if sc.err.is_empty() {
                     "malformed header".to_string()
                 } else {
@@ -507,10 +511,14 @@ impl SafeTensorsFile {
                 };
                 return Err((RAD_E_FORMAT, format!("{path}: {msg}")));
             };
+            let name = match String::from_utf8(name_bytes.clone()) {
+                Ok(s) => s,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            };
             if !sc.eat(b':') {
                 return Err((RAD_E_FORMAT, format!("{path}: expected ':' after '{name}'")));
             }
-            if name == "__metadata__" {
+            if name_bytes == b"__metadata__" {
                 let s = sc.pos;
                 if !sc.skip() {
                     return Err((RAD_E_FORMAT, format!("{path}: {}", sc.err)));
@@ -671,6 +679,7 @@ impl SafeTensorsFile {
             index.insert(name.clone(), tensors.len());
             tensors.push(StTensor {
                 name,
+                raw_name: name_bytes,
                 dtype,
                 dtype_str,
                 shape,
@@ -892,6 +901,271 @@ pub unsafe extern "C" fn rad_rust_st_find(
         *out_data = t.data_ptr();
     }
     RAD_OK
+}
+
+/// C ABI representation of [`FileRevision`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RadRustFileRevision {
+    pub device: u64,
+    pub inode: u64,
+    pub bytes: u64,
+    pub modified_seconds: i64,
+    pub changed_seconds: i64,
+    pub modified_nanoseconds: i32,
+    pub changed_nanoseconds: i32,
+}
+
+impl From<FileRevision> for RadRustFileRevision {
+    fn from(r: FileRevision) -> Self {
+        Self {
+            device: r.device,
+            inode: r.inode,
+            bytes: r.bytes,
+            modified_seconds: r.modified_seconds,
+            changed_seconds: r.changed_seconds,
+            modified_nanoseconds: r.modified_nanoseconds,
+            changed_nanoseconds: r.changed_nanoseconds,
+        }
+    }
+}
+
+impl From<RadRustFileRevision> for FileRevision {
+    fn from(r: RadRustFileRevision) -> Self {
+        Self {
+            device: r.device,
+            inode: r.inode,
+            bytes: r.bytes,
+            modified_seconds: r.modified_seconds,
+            changed_seconds: r.changed_seconds,
+            modified_nanoseconds: r.modified_nanoseconds,
+            changed_nanoseconds: r.changed_nanoseconds,
+        }
+    }
+}
+
+/// C ABI borrowed view of one [`StTensor`].
+#[repr(C)]
+pub struct RadRustStTensor {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub dtype: u32,
+    pub _pad: u32,
+    pub dtype_str: *const u8,
+    pub dtype_str_len: usize,
+    pub shape: *const i64,
+    pub shape_len: usize,
+    pub offset: u64,
+    pub bytes: u64,
+    pub data: *const u8,
+}
+
+pub type RadRustStIndexCb = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    key: *const u8,
+    key_len: usize,
+    val: *const u8,
+    val_len: usize,
+);
+
+unsafe fn write_err_buf(err: *mut u8, cap: usize, msg: &str) {
+    if err.is_null() || cap == 0 {
+        return;
+    }
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), err, n);
+    *err.add(n) = 0;
+}
+
+/// C ABI wrapper for [`read_file_revision`].
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_read_file_revision(
+    path: *const c_char,
+    out: *mut RadRustFileRevision,
+) -> i32 {
+    if path.is_null() || out.is_null() {
+        return RAD_E_INVAL;
+    }
+    let Ok(s) = CStr::from_ptr(path).to_str() else {
+        return RAD_E_INVAL;
+    };
+    match read_file_revision(Path::new(s)) {
+        Ok(rev) => {
+            *out = rev.into();
+            RAD_OK
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// C ABI wrapper for [`SafeTensorsFile::open`] returning error status and message.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_st_open_detail(
+    path: *const c_char,
+    out: *mut *mut SafeTensorsFile,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if path.is_null() || out.is_null() {
+        return RAD_E_INVAL;
+    }
+    *out = std::ptr::null_mut();
+    let Ok(s) = CStr::from_ptr(path).to_str() else {
+        write_err_buf(err, err_cap, "invalid UTF-8 path");
+        return RAD_E_INVAL;
+    };
+    match SafeTensorsFile::open(Path::new(s)) {
+        Ok(st) => {
+            *out = Box::into_raw(Box::new(st));
+            RAD_OK
+        }
+        Err((code, msg)) => {
+            write_err_buf(err, err_cap, &msg);
+            code
+        }
+    }
+}
+
+/// C ABI wrapper for [`SafeTensorsFile::open_snapshot`].
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_st_open_snapshot(
+    path: *const c_char,
+    max_bytes: u64,
+    expected: *const RadRustFileRevision,
+    out: *mut *mut SafeTensorsFile,
+    out_rev: *mut RadRustFileRevision,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if path.is_null() || out.is_null() {
+        return RAD_E_INVAL;
+    }
+    *out = std::ptr::null_mut();
+    let Ok(s) = CStr::from_ptr(path).to_str() else {
+        write_err_buf(err, err_cap, "invalid UTF-8 path");
+        return RAD_E_INVAL;
+    };
+    let exp = if expected.is_null() {
+        None
+    } else {
+        Some(FileRevision::from(*expected))
+    };
+    match SafeTensorsFile::open_snapshot(Path::new(s), max_bytes, exp) {
+        Ok(st) => {
+            if !out_rev.is_null() {
+                *out_rev = st.snapshot_revision().into();
+            }
+            *out = Box::into_raw(Box::new(st));
+            RAD_OK
+        }
+        Err((code, msg)) => {
+            write_err_buf(err, err_cap, &msg);
+            code
+        }
+    }
+}
+
+/// # Safety
+/// `st` must be null or a valid [`SafeTensorsFile`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_st_size_bytes(st: *const SafeTensorsFile) -> u64 {
+    if st.is_null() { 0 } else { (*st).size_bytes() }
+}
+
+/// # Safety
+/// `st` must be null or a valid [`SafeTensorsFile`] handle; `out_len` must be writable if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_st_metadata(
+    st: *const SafeTensorsFile,
+    out_len: *mut usize,
+) -> *const u8 {
+    if st.is_null() {
+        if !out_len.is_null() {
+            *out_len = 0;
+        }
+        return std::ptr::null();
+    }
+    let m = (*st).metadata();
+    if !out_len.is_null() {
+        *out_len = m.len();
+    }
+    m.as_ptr()
+}
+
+/// # Safety
+/// `st` must be a valid [`SafeTensorsFile`] handle; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_st_tensor_get(
+    st: *const SafeTensorsFile,
+    idx: usize,
+    out: *mut RadRustStTensor,
+) -> bool {
+    if st.is_null() || out.is_null() {
+        return false;
+    }
+    let Some(t) = (*st).tensors().get(idx) else {
+        return false;
+    };
+    *out = RadRustStTensor {
+        name: t.raw_name.as_ptr(),
+        name_len: t.raw_name.len(),
+        dtype: t.dtype,
+        _pad: 0,
+        dtype_str: t.dtype_str.as_ptr(),
+        dtype_str_len: t.dtype_str.len(),
+        shape: t.shape.as_ptr(),
+        shape_len: t.shape.len(),
+        offset: t.offset,
+        bytes: t.bytes,
+        data: t.data_ptr(),
+    };
+    true
+}
+
+/// C ABI wrapper for [`st_load_index`].
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string; `on_entry` must be callable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_st_load_index(
+    path: *const c_char,
+    on_entry: Option<RadRustStIndexCb>,
+    ctx: *mut c_void,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    let Some(cb) = on_entry else {
+        return RAD_E_INVAL;
+    };
+    if path.is_null() {
+        return RAD_E_INVAL;
+    }
+    let Ok(s) = CStr::from_ptr(path).to_str() else {
+        write_err_buf(err, err_cap, "invalid UTF-8 path");
+        return RAD_E_INVAL;
+    };
+    match st_load_index(Path::new(s)) {
+        Ok(map) => {
+            for (k, v) in map {
+                cb(ctx, k.as_ptr(), k.len(), v.as_ptr(), v.len());
+            }
+            RAD_OK
+        }
+        Err((code, msg)) => {
+            write_err_buf(err, err_cap, &msg);
+            code
+        }
+    }
 }
 
 #[cfg(test)]

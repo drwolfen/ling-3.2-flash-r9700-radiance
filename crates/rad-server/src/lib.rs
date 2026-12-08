@@ -3,11 +3,15 @@
 //! - [`text_split`]: incremental sentence/clause splitter (EN, CJK, Devanagari, Arabic)
 //! - [`metrics`]: lock-free atomic `Histogram`, `Counter`, `Gauge`, vLLM buckets, Prometheus text
 //! - [`history`]: rolling time-series ring buffers, stats, and downsampling
+//! - [`oai`]: OpenAI/Anthropic/Responses JSON parsing, key vetting, SSE, and response serialization
+//! - [`fleet`]: fleet scheduling, card routing, health/sysfs telemetry, status, and metrics
 #![allow(non_camel_case_types)]
 
+pub mod fleet;
 pub mod history;
 pub mod json_partial;
 pub mod metrics;
+pub mod oai;
 pub mod text_split;
 
 pub use history::{

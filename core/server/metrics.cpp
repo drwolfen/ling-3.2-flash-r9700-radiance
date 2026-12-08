@@ -1,72 +1,49 @@
 #include "metrics.h"
 #include "iface.h"
+#include "server/server_rust_ffi.h"
 
 #include <algorithm>
-#include <cmath>
-#include <cstdio>
 
 namespace rad {
 namespace server {
 
+namespace {
+
+std::vector<double> fetch_buckets(size_t (*fn)(double*, size_t)) {
+    double stack[64];
+    const size_t n = fn(stack, 64);
+    if (n <= 64) return std::vector<double>(stack, stack + n);
+    std::vector<double> out(n);
+    fn(out.data(), n);
+    return out;
+}
+
+}  /* namespace */
+
 /* ------------------------------------------------------------------ primitives */
 
 Histogram::Histogram(std::vector<double> bounds) : bounds_(std::move(bounds)) {
-#ifdef RAD_WITH_RUST
     h_ = rad_rust_hist_new(bounds_.data(), bounds_.size());
-#else
-    cnt_.reset(new std::atomic<uint64_t>[bounds_.size()]);
-    for (size_t i = 0; i < bounds_.size(); ++i) cnt_[i].store(0);
-#endif
 }
 
 void Histogram::observe(double v) {
-#ifdef RAD_WITH_RUST
     if (h_) rad_rust_hist_observe(h_, v);
-#else
-    if (!std::isfinite(v)) return;    /* a NaN latency is a bug upstream, not a data point */
-    /* Cumulative: every bucket whose bound is >= v counts this observation. A linear scan, since
-     * the lists are twenty-odd entries.
-     *
-     * The count first, then the buckets widest first, each with release. A scrape reads the
-     * buckets narrowest first and the count last, with acquire, so an observation it sees in one
-     * bucket it also sees in every wider one and in the count: the buckets it renders never
-     * decrease and never exceed the count. */
-    n_.fetch_add(1, std::memory_order_release);
-    for (size_t i = bounds_.size(); i-- > 0 && v <= bounds_[i];)
-        cnt_[i].fetch_add(1, std::memory_order_release);
-    double cur = sum_.load(std::memory_order_relaxed);
-    while (!sum_.compare_exchange_weak(cur, cur + v, std::memory_order_relaxed)) {}
-#endif
 }
 
-std::vector<double> buckets_ttft() {
-    return {0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75,
-            1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0, 160.0, 640.0, 2560.0};
-}
+std::vector<double> buckets_ttft() { return fetch_buckets(rad_rust_buckets_ttft); }
 
-std::vector<double> buckets_tpot() {
-    return {0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5,
-            0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0};
-}
+std::vector<double> buckets_tpot() { return fetch_buckets(rad_rust_buckets_tpot); }
 
-std::vector<double> buckets_latency() {
-    return {0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0,
-            30.0, 40.0, 50.0, 60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 7680.0};
-}
+std::vector<double> buckets_latency() { return fetch_buckets(rad_rust_buckets_latency); }
 
 /* vLLM's build_1_2_5_buckets: mantissas 1, 2, 5 at every decade, up to max_value (a 32K-context
  * model gets 1..20000). */
 std::vector<double> buckets_1_2_5(int64_t max_value) {
-    std::vector<double> out;
-    if (max_value < 1) max_value = 1;
-    const int mant[3] = {1, 2, 5};
-    for (int exp = 0; exp < 12; ++exp) {
-        for (int m = 0; m < 3; ++m) {
-            double v = (double)mant[m] * std::pow(10.0, exp);
-            if (v > (double)max_value) return out;
-            out.push_back(v);
-        }
-    }
+    double stack[64];
+    const size_t n = rad_rust_buckets_1_2_5(max_value, stack, 64);
+    if (n <= 64) return std::vector<double>(stack, stack + n);
+    std::vector<double> out(n);
+    rad_rust_buckets_1_2_5(max_value, out.data(), n);
     return out;
 }
 
@@ -74,11 +51,10 @@ std::vector<double> buckets_1_2_5(int64_t max_value) {
 
 std::string esc_label(const std::string& s) {
     std::string o;
-    for (char c : s) {
-        if (c == '\\' || c == '"') { o.push_back('\\'); o.push_back(c); }
-        else if (c == '\n') o += "\\n";
-        else o.push_back(c);
-    }
+    auto cb = [](void* ctx, const uint8_t* p, size_t n) {
+        static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(p), n);
+    };
+    rad_rust_esc_label(reinterpret_cast<const uint8_t*>(s.data()), s.size(), cb, &o);
     return o;
 }
 
@@ -267,15 +243,12 @@ namespace {
 /* Prometheus wants a bare decimal; %g would emit "1e+06" for a bucket bound, which parses, and
  * "inf" for +Inf, which does not. 17 significant digits round-trips a double exactly. */
 std::string num(double v) {
-    if (std::isinf(v)) return v > 0 ? "+Inf" : "-Inf";
-    if (v == (double)(long long)v && std::fabs(v) < 1e15) {
-        char b[32];
-        snprintf(b, sizeof b, "%lld", (long long)v);
-        return b;
-    }
     char b[64];
-    snprintf(b, sizeof b, "%.17g", v);
-    return b;
+    const size_t n = rad_rust_fmt_prom_num(v, b, sizeof b);
+    if (n < sizeof b) return std::string(b, n);
+    std::string s(n, '\0');
+    rad_rust_fmt_prom_num(v, s.data(), s.size() + 1);
+    return s;
 }
 
 struct Writer {

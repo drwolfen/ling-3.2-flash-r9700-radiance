@@ -398,9 +398,9 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
         static const bool nt_env = [] {
             const char* e = std::getenv("RADIANCE_QSA_SCORE_NT");
-            return !e || std::strcmp(e, "0") != 0;
+            return e && std::strcmp(e, "1") == 0;
         }();
-        const bool use_nt = nt_env && vec && ((int64_t)M * (int64_t)nb * 4 > (32LL << 20));
+        const bool use_nt = nt_env && vec && ((int64_t)M * (int64_t)nb * 4 > (48LL << 20));
 #define RAD_QSA_MX_E(H, CH_, NT_)                                                                 \
         emit_rc = R4D_EMIT(stream, (qsa_score_mx_kernel<H, CH_, NT_>), dim3(gx, (unsigned)qt),    \
                            dim3(kMxWaves * kWave), 0, (const unsigned short*)q,                   \

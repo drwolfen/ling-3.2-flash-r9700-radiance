@@ -28,6 +28,7 @@
  * answer's (HeatParams::credit_cap), not the decay constant or the guards.
  */
 #pragma once
+#include "place_rust_ffi.h"
 #include "planner.h"
 
 #include <string>
@@ -196,11 +197,32 @@ struct TierMirror {
 
 class HeatEngine {
 public:
+    HeatEngine() = default;
+    ~HeatEngine() { if (rust_) rad_rust_heat_free(rust_); }
+    HeatEngine(const HeatEngine& o) : rust_(o.rust_ ? rad_rust_heat_clone(o.rust_) : nullptr) {}
+    HeatEngine& operator=(const HeatEngine& o) {
+        if (this != &o) {
+            void* next = o.rust_ ? rad_rust_heat_clone(o.rust_) : nullptr;
+            if (rust_) rad_rust_heat_free(rust_);
+            rust_ = next;
+        }
+        return *this;
+    }
+    HeatEngine(HeatEngine&& o) noexcept : rust_(o.rust_) { o.rust_ = nullptr; }
+    HeatEngine& operator=(HeatEngine&& o) noexcept {
+        if (this != &o) {
+            if (rust_) rad_rust_heat_free(rust_);
+            rust_ = o.rust_;
+            o.rust_ = nullptr;
+        }
+        return *this;
+    }
+
     /* Binds to the plan. A static plan is a mode, not a failure: init returns RAD_OK and
      * enabled() is false. Under Config::deterministic the plan is static and step() proposes
      * nothing for the whole run (spec §17). */
     int init(const Plan& plan, const HeatParams& params);
-    bool enabled() const { return enabled_; }
+    bool enabled() const { return rust_ && rad_rust_heat_enabled(rust_); }
 
     /* ---- input: last step's routing histogram ------------------------------------------------
      *
@@ -227,14 +249,14 @@ public:
      * match dispatch's view. `set_busy` is what keeps an in-flight unit from being picked again. */
     void set_tier(int32_t unit, Tier t);
     void set_busy(int32_t unit, bool busy);
-    Tier tier(int32_t unit) const { return tier_[(size_t)unit]; }
+    Tier tier(int32_t unit) const { return (Tier)rad_rust_heat_tier(rust_, unit); }
     /* The tier as the HTTP thread may safely read it: set_tier mirrors every change into a
      * relaxed atomic, and /stats and LiveView read the mirror. tier_ itself belongs to the
      * dispatch thread; reading it from another thread mid-step is a data race. */
     Tier tier_published(int32_t unit) const {
-        return (Tier)tier_pub_.get((size_t)unit);
+        return (Tier)rad_rust_heat_tier_published(rust_, unit);
     }
-    bool busy(int32_t unit) const { return busy_[(size_t)unit] != 0; }
+    bool busy(int32_t unit) const { return rad_rust_heat_busy(rust_, unit); }
 
     /* ---- the hot VRAM cache ----------------------------------------------
      *
@@ -250,13 +272,8 @@ public:
      * but its pool slot makes it a PCIe-speed promotion candidate all the same. The deposit
      * flips movability here, keeping the plan's word for everything else. */
     void set_movable(int32_t unit, bool movable);
-    bool evictable(int32_t unit) const { return evictable_[(size_t)unit] != 0; }
-    bool admit_hot(int32_t unit) const {
-        return enabled_ && unit >= 0 && (size_t)unit < tier_.size() &&
-               tier_[(size_t)unit] == Tier::SSD && !busy_[(size_t)unit] &&
-               pos_[(size_t)unit] >= 0 &&
-               heat_[(size_t)pos_[(size_t)unit]] >= params_.admit_heat;
-    }
+    bool evictable(int32_t unit) const { return rad_rust_heat_evictable(rust_, unit); }
+    bool admit_hot(int32_t unit) const { return rad_rust_heat_admit_hot(rust_, unit); }
 
     /* The best swap available, or false when the guards refuse. */
     bool pick(Swap* out) const;
@@ -269,126 +286,27 @@ public:
     int step(std::vector<Swap>* out);
     void abandon(const Swap& s);
 
-    float heat(int32_t unit) const { return heat_[(size_t)pos_[(size_t)unit]]; }
+    float heat(int32_t unit) const { return rad_rust_heat_heat(rust_, unit); }
     /* Resident units in this unit's layer: the tie-break every residency decision needs (see
      * `res_count_`). `pick` uses it on an exact heat tie, and so must anything else that chooses. */
-    int32_t layer_residents(int32_t unit) const {
-        const int32_t l = (size_t)unit < layer_of_.size() ? layer_of_[(size_t)unit] : -1;
-        return l >= 0 && (size_t)l < res_count_.size() ? res_count_[(size_t)l] : 0;
-    }
+    int32_t layer_residents(int32_t unit) const { return rad_rust_heat_layer_residents(rust_, unit); }
     /* A snapshot by value: the counters are atomics read while the dispatch thread writes them.
      * Engine-internal decisions must use the individual counters (`warm`), not a snapshot. */
-    HeatStats stats() const { return stats_.snapshot(); }
+    HeatStats stats() const {
+        HeatStats s{};
+        if (rust_) {
+            static_assert(sizeof(HeatStats) == sizeof(RadRustHeatStats), "HeatStats layout mismatch");
+            (void)rad_rust_heat_stats(rust_, reinterpret_cast<RadRustHeatStats*>(&s));
+        }
+        return s;
+    }
 
     /* Exit banner, ending with the per-layer resident counts, which show whether every layer kept
      * its share of slots. */
     std::string report() const;
 
 private:
-    HeatParams params_;
-    bool       enabled_ = false;
-    int32_t    n_layer_ = 0;
-    HeatCounters stats_;
-
-    /* Heat by position, not by unit. Each layer owns a run of positions whose front is indexed by
-     * expert: expert e of layer l is at slot_lo_[l] + e, whether or not the plan has a unit for it
-     * or that unit may move. Then come the layer's other movable units, then padding to a multiple
-     * of kLanes. After the layers: the movable units with no layer, padded to a screening block,
-     * then everything else.
-     *
-     * This lines a histogram up with the positions it credits, so observe() walks counts[e] and
-     * the heat side by side in fixed-width vector blocks, with no unit lookup or per-expert branch.
-     * A position with no unit is a hole: never a candidate, never priced. `pos_` and `unit_at_`
-     * translate (-1 for a hole); everything outside the position arrays is indexed by MoveUnit
-     * index, as in the plan. */
-    std::vector<float>   heat_;               /* by position */
-    std::vector<int32_t> pos_;                /* unit -> position */
-    std::vector<int32_t> unit_at_;            /* position -> unit, -1 for a hole */
-    /* Per position, what step() ranks it as: 0 not a candidate (fixed, in flight, or a hole), 1 a
-     * candidate off the device, 2 a candidate on it. Kept by set_tier and set_busy. */
-    std::vector<uint8_t> rank_as_;
-    /* Per position, what a routed read of it costs: `routed_as_` is 0 for a hole, 1 off the device
-     * and 2 in VRAM, and `miss_bytes_` is the unit's bytes when it is off the device and 0 when it
-     * is not. Kept by set_tier, so pricing a histogram is arithmetic on the pass that credits it. */
-    std::vector<uint8_t> routed_as_;
-    std::vector<int64_t> miss_bytes_;
-    /* Slot s's positions are [slot_lo_[s], slot_lo_[s + 1]): layer s, and slot n_layer_ the
-     * movable units with no layer. Every movable unit is below slot_lo_[n_layer_ + 1], which is a
-     * whole number of screening blocks. The first n_ex_[l] positions of layer l are its experts. */
-    std::vector<int32_t> slot_lo_;
-    std::vector<int32_t> n_ex_;
-    void set_place(int32_t unit);
-    /* Unit bytes from the plan, so a miss is priced where it is detected. */
-    std::vector<int64_t> bytes_;
-    std::vector<Tier>    tier_;
-    /* Per unit, the tier as a relaxed atomic mirror, for the HTTP thread's reads (tier_published
-     * reads, set_tier and init write). Sized with tier_; element type uint8_t to keep the read
-     * lock-free and the mirror one byte per unit. */
-    TierMirror tier_pub_;
-    std::vector<uint8_t> busy_;
-    /* Per unit, whether heat may rank it as a demotion victim though the plan called it
-     * unmovable: the mover admitted it into the hot VRAM cache. Never a
-     * promotion candidate: with no pool slot, only the stager can bring the unit back. */
-    std::vector<uint8_t> evictable_;
-    std::vector<uint8_t> movable_;
-    /* --expert-pin-top: a decode-hot resident the planner pinned is never a demotion candidate,
-     * even where a later pass made its unit movable again. */
-    std::vector<uint8_t> pinned_;
-    std::vector<int32_t> layer_of_;
-    /* Bit 0: promoted before. Bit 1: demoted before. Feeds the readmit counters. */
-    std::vector<uint8_t> ever_;
-
-    /* Resident units per layer. A layer starved of slots misses on nearly every token however
-     * good the ranking inside it is. Most resident units are cold, so exact `heat == 0.0f` ties
-     * are common at both ends and the tie-break is effectively the policy; breaking it by index
-     * would strip low-numbered layers first. Ties take the victim from the layer holding the most
-     * and promote into the layer holding the fewest. */
-    std::vector<int32_t> res_count_;
-    /* Per (class, layer) movable residents and class totals for `layer_floor_frac`. */
-    std::vector<int32_t> cls_layer_res_;
-    std::vector<int32_t> cls_total_res_;
-    std::vector<int32_t> cls_active_layers_;
-    bool layer_can_demote(int32_t c, int32_t l) const {
-        if (c < 0 || l < 0 || l >= n_layer_ || params_.layer_floor_frac <= 0.0f) return true;
-        const int32_t active = cls_active_layers_[(size_t)c];
-        if (active < 2) return true;
-        const int32_t floor = (int32_t)((float)cls_total_res_[(size_t)c] *
-                                        params_.layer_floor_frac / (float)active);
-        return cls_layer_res_[(size_t)c * (size_t)n_layer_ + (size_t)l] > floor;
-    }
-    /* A swap stays inside one slab class: each half uses a slot of its own class, so a pair across
-     * classes would drain one class's spare slots into the other's until promotions starve. A rank
-     * has one expert class when every expert is the same size, two when it holds an uneven slice
-     * of each expert's width (three 128-column blocks of one parity, two of the other). `cls_` is
-     * the dense class index, -1 for a unit that cannot move. */
-    std::vector<int32_t> cls_;
-    int32_t              n_cls_ = 1;
-    /* step()'s two ends of the ranking, `moves_per_step` entries a class, kept between calls so a
-     * step allocates nothing. */
-    std::vector<HeatRanked> rank_hot_, rank_cold_;
-    std::vector<int32_t>    n_hot_, n_cold_, m_of_;
-    /* Per slot, its lowest movable unit index: the bound step()'s layer screen needs on a tie. */
-    std::vector<int32_t> min_unit_;
-
-    /* Each slot's two ends, over movable units not in flight: the hottest off the device and the
-     * coldest on it, and how many of each. A dispatch that proposes nothing (nearly all of them
-     * once residency settles) is then decided from one entry a layer, not a scan of every unit.
-     * Slot n_layer_ is the movable units with no layer.
-     *
-     * observe() updates a layer's ends on the pass that credits it. A tier or busy change
-     * invalidates the unit's slot, which step() rebuilds from its positions on its next read. */
-    std::vector<float>   end_hot_, end_cold_;
-    std::vector<int32_t> end_n_off_, end_n_on_;
-    std::vector<int32_t> end_n_cold_;   /* units on the device at exactly the cold end's heat */
-    std::vector<uint8_t> end_ok_;
-    void end_rebuild(size_t slot);
-    void end_invalidate(int32_t unit) {
-        if (end_ok_.empty()) return;
-        const int32_t l = (size_t)unit < layer_of_.size() ? layer_of_[(size_t)unit] : -1;
-        end_ok_[l >= 0 ? (size_t)l : (size_t)n_layer_] = 0;
-    }
-
-    bool warm() const { return (int64_t)stats_.dispatches >= params_.warmup_dispatches; }
+    void* rust_ = nullptr;
 };
 
 }  /* namespace rad */

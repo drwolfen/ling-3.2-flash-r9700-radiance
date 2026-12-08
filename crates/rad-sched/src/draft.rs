@@ -833,6 +833,401 @@ impl DraftController {
     }
 }
 
+// ------------------------------------------------------------------ C ABI
+
+#[no_mangle]
+pub extern "C" fn rad_rust_draft_new() -> *mut DraftController {
+    Box::into_raw(Box::new(DraftController::new()))
+}
+
+/// # Safety
+/// `dc` must be null or returned by `rad_rust_draft_new` / `rad_rust_draft_clone`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_free(dc: *mut DraftController) {
+    if !dc.is_null() {
+        drop(Box::from_raw(dc));
+    }
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_clone(dc: *const DraftController) -> *mut DraftController {
+    if dc.is_null() {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new((*dc).clone()))
+}
+
+/// # Safety
+/// `dc` and `p` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_configure(
+    dc: *mut DraftController,
+    p: *const DraftParams,
+) -> i32 {
+    match (dc.as_mut(), p.as_ref()) {
+        (Some(c), Some(params)) => c.configure(*params),
+        _ => RAD_E_INVAL,
+    }
+}
+
+/// # Safety
+/// `dc` and `out` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_params(
+    dc: *const DraftController,
+    out: *mut DraftParams,
+) {
+    if let (Some(c), Some(dst)) = (dc.as_ref(), out.as_mut()) {
+        *dst = *c.params();
+    }
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_next_depth(dc: *const DraftController) -> i32 {
+    dc.as_ref().map_or(0, DraftController::next_depth)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_adaptive(dc: *const DraftController) -> bool {
+    dc.as_ref().is_some_and(DraftController::adaptive)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_depth0(dc: *const DraftController) -> bool {
+    dc.as_ref().is_some_and(DraftController::depth0)
+}
+
+/// # Safety
+/// `dc` must be a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_set_depth0(dc: *mut DraftController, on: bool) {
+    if let Some(c) = dc.as_mut() {
+        c.set_depth0(on);
+    }
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_probe_every(dc: *const DraftController) -> i32 {
+    dc.as_ref()
+        .map_or(DraftController::K_PROBE_EVERY, DraftController::probe_every)
+}
+
+/// # Safety
+/// `dc` must be a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_set_probe_every(dc: *mut DraftController, n: i32) {
+    if let Some(c) = dc.as_mut() {
+        c.set_probe_every(n);
+    }
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_backoff(dc: *const DraftController) -> i32 {
+    dc.as_ref().map_or(0, DraftController::backoff)
+}
+
+/// # Safety
+/// `dc` must be a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_set_backoff(dc: *mut DraftController, n: i32) {
+    if let Some(c) = dc.as_mut() {
+        c.set_backoff(n);
+    }
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_backoff_k(dc: *const DraftController) -> i32 {
+    dc.as_ref().map_or(0, DraftController::backoff_k)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_probe_interval(dc: *const DraftController) -> i32 {
+    dc.as_ref()
+        .map_or(DraftController::K_PROBE_EVERY, DraftController::probe_interval)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_head_runs(dc: *const DraftController) -> bool {
+    dc.as_ref().is_some_and(DraftController::head_runs)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_zero_cycles(dc: *const DraftController) -> i64 {
+    dc.as_ref().map_or(0, DraftController::zero_cycles)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_probe_cycles(dc: *const DraftController) -> i64 {
+    dc.as_ref().map_or(0, DraftController::probe_cycles)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_zero_moves(dc: *const DraftController) -> i64 {
+    dc.as_ref().map_or(0, DraftController::zero_moves)
+}
+
+/// # Safety
+/// `dc` and `s` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_window_for(
+    dc: *const DraftController,
+    s: *mut DraftAdapt,
+) -> i32 {
+    match (dc.as_ref(), s.as_mut()) {
+        (Some(c), Some(ad)) => c.window_for(ad),
+        _ => 0,
+    }
+}
+
+/// # Safety
+/// `dc` and `s` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_window_of(
+    dc: *const DraftController,
+    s: *const DraftAdapt,
+) -> i32 {
+    match (dc.as_ref(), s.as_ref()) {
+        (Some(c), Some(ad)) => c.window_of(ad),
+        _ => 0,
+    }
+}
+
+/// # Safety
+/// `dc` and `s` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_adapt_observe(
+    dc: *const DraftController,
+    s: *mut DraftAdapt,
+    drafted: i32,
+    accepted: i32,
+) -> i32 {
+    match (dc.as_ref(), s.as_mut()) {
+        (Some(c), Some(ad)) => c.adapt_observe(ad, drafted, accepted),
+        _ => 0,
+    }
+}
+
+/// # Safety
+/// `dc` and `s` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_adapt_retire(
+    dc: *mut DraftController,
+    s: *const DraftAdapt,
+) {
+    if let (Some(c), Some(ad)) = (dc.as_mut(), s.as_ref()) {
+        c.adapt_retire(ad);
+    }
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_prior_at(dc: *const DraftController, j: i32) -> f64 {
+    dc.as_ref().map_or(0.0, |c| c.prior_at(j))
+}
+
+/// # Safety
+/// `dc` must be valid; `seq` must point to `n_seq` distinct non-null `DraftAdapt` pointers when
+/// `n_seq > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_plan_step(
+    dc: *mut DraftController,
+    seq: *const *mut DraftAdapt,
+    n_seq: i32,
+    n_rows: i32,
+) -> i32 {
+    let Some(c) = dc.as_mut() else {
+        return 0;
+    };
+    if n_seq <= 0 || seq.is_null() {
+        return c.plan_step(&mut [], n_rows);
+    }
+    let ptrs = std::slice::from_raw_parts(seq, n_seq as usize);
+    let mut refs = Vec::with_capacity(ptrs.len());
+    for &p in ptrs {
+        if p.is_null() {
+            return c.step_depth();
+        }
+        refs.push(&mut *p);
+    }
+    c.plan_step(&mut refs, n_rows)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_step_depth(dc: *const DraftController) -> i32 {
+    dc.as_ref().map_or(0, DraftController::step_depth)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_step_window(dc: *const DraftController) -> i32 {
+    dc.as_ref().map_or(0, DraftController::step_window)
+}
+
+/// # Safety
+/// `dc` must be a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_step_time(
+    dc: *mut DraftController,
+    q_rows: i32,
+    ms: f64,
+    n_rows: i32,
+    tokens: f64,
+) {
+    if let Some(c) = dc.as_mut() {
+        c.step_time(q_rows, ms, n_rows, tokens);
+    }
+}
+
+/// # Safety
+/// `dc` must be a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_plain_time(
+    dc: *mut DraftController,
+    n_rows: i32,
+    ms: f64,
+) {
+    if let Some(c) = dc.as_mut() {
+        c.plain_time(n_rows, ms);
+    }
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_plain_samples(
+    dc: *const DraftController,
+    n_rows: i32,
+) -> i64 {
+    dc.as_ref().map_or(0, |c| c.plain_samples(n_rows))
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_step_cost(
+    dc: *const DraftController,
+    q_rows: i32,
+) -> f64 {
+    dc.as_ref().map_or(0.0, |c| c.step_cost(q_rows))
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_cost_samples(
+    dc: *const DraftController,
+    q_rows: i32,
+) -> i64 {
+    dc.as_ref().map_or(0, |c| c.cost_samples(q_rows))
+}
+
+/// # Safety
+/// `dc` and `s` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_yield(
+    dc: *const DraftController,
+    s: *const DraftAdapt,
+    d: i32,
+) -> f64 {
+    match (dc.as_ref(), s.as_ref()) {
+        (Some(c), Some(ad)) => c.yield_of(ad, d),
+        _ => 0.0,
+    }
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_verified_at(
+    dc: *const DraftController,
+    d: i32,
+) -> i64 {
+    dc.as_ref().map_or(0, |c| c.verified_at(d))
+}
+
+/// # Safety
+/// `dc` must be a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_observe(
+    dc: *mut DraftController,
+    drafted: i32,
+    accepted: i32,
+) {
+    if let Some(c) = dc.as_mut() {
+        c.observe(drafted, accepted);
+    }
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_drafted(dc: *const DraftController) -> i64 {
+    dc.as_ref().map_or(0, DraftController::drafted)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_accepted(dc: *const DraftController) -> i64 {
+    dc.as_ref().map_or(0, DraftController::accepted)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_acceptance(dc: *const DraftController) -> f32 {
+    dc.as_ref().map_or(0.0, DraftController::acceptance)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_reached(dc: *const DraftController, j: i32) -> i64 {
+    dc.as_ref().map_or(0, |c| c.reached(j))
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_hits(dc: *const DraftController, j: i32) -> i64 {
+    dc.as_ref().map_or(0, |c| c.hits(j))
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_depth_seen(dc: *const DraftController) -> i32 {
+    dc.as_ref().map_or(0, DraftController::depth_seen)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

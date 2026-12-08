@@ -1559,6 +1559,10 @@ int rad_issue(RadCtx* c, rad_op op, const RadOperand* opd, int n_opd, int64_t n)
     return static_cast<rad::Ctx*>(c)->issue(op, opd, n_opd, n);
 }
 
+int rad_op_domain(RadCtx* c, rad_op op) {
+    return c ? static_cast<rad::Ctx*>(c)->op_domain(op) : RAD_E_INVAL;
+}
+
 int rad_step_fail(RadCtx* c, const char* what) {
     if (!c) rad::fatal("rad_step_fail: null RadCtx");
     return static_cast<rad::Ctx*>(c)->step_fail(what);

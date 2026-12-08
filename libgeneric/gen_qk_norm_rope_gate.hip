@@ -73,7 +73,7 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
   if (t < HD) ss = vt * vt;
   ss = gen_wave_sum32(ss);
   if ((t & 31) == 0) lds[t >> 5] = ss;
-  __syncthreads();
+  gen_lds_barrier();
   float sum = 0.0f;
 #pragma unroll
   for (int wv = 0; wv < THR / 32; ++wv) sum += lds[wv];
@@ -87,7 +87,7 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
       res = first ? (res * c - xp * s) : (xp * s + res * c);
     }
   }
-  __syncthreads();
+  gen_lds_barrier();
   if (t < HD) {
     out[t] = __float2bfloat16(res);
     if (!isk && GO) GO[((size_t)tok * nq + lh) * HD + t] = in[HD + t];
@@ -102,13 +102,32 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
           in_h ? __bfloat162float(kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t]) : 0.0f;
       float km = gen_wave_max32(fabsf(kf)), vm = gen_wave_max32(fabsf(vf));
       if ((t & 31) == 0) { s_m[0][t >> 5] = km; s_m[1][t >> 5] = vm; }
-      __syncthreads();
+      gen_lds_barrier();
       km = 0.0f; vm = 0.0f;
 #pragma unroll
       for (int wv = 0; wv < THR / 32; ++wv) {
         km = fmaxf(km, s_m[0][wv]);
         vm = fmaxf(vm, s_m[1][wv]);
       }
+      const __fp16 k16 = (__fp16)fminf(km / 127.0f, 515.0f);
+      const __fp16 v16 = (__fp16)fminf(vm / 127.0f, 515.0f);
+      const float ksc = (float)k16, vsc = (float)v16;
+      const float inv_k = ksc > 0.0f ? 1.0f / ksc : 0.0f;
+      const float inv_v = vsc > 0.0f ? 1.0f / vsc : 0.0f;
+      const float kr = rintf(kf * inv_k);
+      const float vr = rintf(vf * inv_v);
+      const unsigned char kc = (unsigned char)(signed char)(int)fminf(fmaxf(kr, -127.0f), 127.0f);
+      const unsigned char vc = (unsigned char)(signed char)(int)fminf(fmaxf(vr, -127.0f), 127.0f);
+      const uint32_t k0 = (uint32_t)kc;
+      const uint32_t k1 = __shfl_down(k0, 1, 32);
+      const uint32_t k2 = __shfl_down(k0, 2, 32);
+      const uint32_t k3 = __shfl_down(k0, 3, 32);
+      const uint32_t kw = k0 | (k1 << 8) | (k2 << 16) | (k3 << 24);
+      const uint32_t v0 = (uint32_t)vc;
+      const uint32_t v1 = __shfl_down(v0, 1, 32);
+      const uint32_t v2 = __shfl_down(v0, 2, 32);
+      const uint32_t v3 = __shfl_down(v0, 3, 32);
+      const uint32_t vw = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
       const int32_t sl = kvs.slot[tok];
       constexpr bool STREAMED = KV == QK_KV_STREAMED_I8;
       const uint32_t id_space = (uint32_t)(STREAMED ? kvs.blocks : kvs.n_blocks);
@@ -116,16 +135,21 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
         const uint32_t blk = (uint32_t)sl / (uint32_t)kvs.block_size;
         const uint32_t off = (uint32_t)sl % (uint32_t)kvs.block_size;
         const size_t rowb = (size_t)(2 * HD + 4);
-        const __fp16 k16 = (__fp16)fminf(km / 127.0f, 515.0f);
-        const __fp16 v16 = (__fp16)fminf(vm / 127.0f, 515.0f);
-        const float ksc = (float)k16, vsc = (float)v16;
-        const float kr = ksc > 0.0f ? rintf(kf / ksc) : 0.0f;
-        const float vr = vsc > 0.0f ? rintf(vf / vsc) : 0.0f;
-        const unsigned char kc = (unsigned char)(signed char)(int)fminf(fmaxf(kr, -127.0f), 127.0f);
-        const unsigned char vc = (unsigned char)(signed char)(int)fminf(fmaxf(vr, -127.0f), 127.0f);
         auto put = [&](unsigned char* c_dst) {
-          c_dst[t]      = kc;
-          c_dst[HD + t] = vc;
+          if constexpr ((HD & 3) == 0) {
+            if (((uintptr_t)c_dst & 3u) == 0u) {
+              if ((t & 3) == 0) {
+                *(uint32_t*)(c_dst + t)      = kw;
+                *(uint32_t*)(c_dst + HD + t) = vw;
+              }
+            } else {
+              c_dst[t]      = kc;
+              c_dst[HD + t] = vc;
+            }
+          } else {
+            c_dst[t]      = kc;
+            c_dst[HD + t] = vc;
+          }
           if (t == 0) {
             *(uint16_t*)(c_dst + 2 * HD)     = __builtin_bit_cast(uint16_t, k16);
             *(uint16_t*)(c_dst + 2 * HD + 2) = __builtin_bit_cast(uint16_t, v16);

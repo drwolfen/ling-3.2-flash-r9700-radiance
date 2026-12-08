@@ -3,11 +3,13 @@
 //! Mirrors `core/diag/checks.cpp` conditions, severities, and finding IDs.
 
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 
 use rad_core::humanb;
 
 use crate::sysinfo::{
-    link_gts, link_text, watts_text, CardFacts, Facts, PciHop, K_BUSY_PERCENT,
+    facts_from_c, link_gts, link_text, watts_text, CardFacts, Facts, PciHop, RadRustDiagFacts,
+    RadRustDiagStr, K_BUSY_PERCENT,
 };
 
 const K_GIB: i64 = 1i64 << 30;
@@ -797,6 +799,169 @@ pub fn unsupported_banner() -> Vec<String> {
     out
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RadRustDiagRunFacts {
+    pub version: RadRustDiagStr,
+    pub device_build: bool,
+    pub tp: i32,
+    pub host_backend: bool,
+    pub failed: bool,
+    pub p2p: i32,
+    pub p2p_forced_off: bool,
+    pub p2p_blocked: RadRustDiagStr,
+    pub ignored: *const RadRustDiagStr,
+    pub ignored_len: usize,
+    pub tp_wire_lossy: bool,
+    pub tp_wire_min_kb: i64,
+    pub prefix_cache: bool,
+    pub prefix_cache_off_why: RadRustDiagStr,
+    pub host_pool_mib: i64,
+    pub pinned_bytes: i64,
+    pub host_weight_bytes: i64,
+    pub file_weight_bytes: i64,
+    pub locked_bytes: i64,
+    pub ngram_placement: RadRustDiagStr,
+    pub reference_kernels: bool,
+    pub profile_ops: bool,
+    pub deterministic: bool,
+    pub unsupported: bool,
+    pub all_options: bool,
+    pub environment: *const RadRustDiagStr,
+    pub environment_len: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RadRustDiagFinding {
+    pub level: i32,
+    pub id: RadRustDiagStr,
+    pub what: RadRustDiagStr,
+    pub why: RadRustDiagStr,
+    pub fix: RadRustDiagStr,
+}
+
+unsafe fn run_facts_from_c(r: &RadRustDiagRunFacts) -> RunFacts {
+    let ignored_slice = if r.ignored.is_null() || r.ignored_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(r.ignored, r.ignored_len)
+    };
+    let env_slice = if r.environment.is_null() || r.environment_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(r.environment, r.environment_len)
+    };
+    RunFacts {
+        version: r.version.to_string_lossy(),
+        device_build: r.device_build,
+        tp: r.tp,
+        host_backend: r.host_backend,
+        failed: r.failed,
+        p2p: r.p2p,
+        p2p_forced_off: r.p2p_forced_off,
+        p2p_blocked: r.p2p_blocked.to_string_lossy(),
+        ignored: ignored_slice.iter().map(|s| s.to_string_lossy()).collect(),
+        tp_wire_lossy: r.tp_wire_lossy,
+        tp_wire_min_kb: r.tp_wire_min_kb,
+        prefix_cache: r.prefix_cache,
+        prefix_cache_off_why: r.prefix_cache_off_why.to_string_lossy(),
+        host_pool_mib: r.host_pool_mib,
+        pinned_bytes: r.pinned_bytes,
+        host_weight_bytes: r.host_weight_bytes,
+        file_weight_bytes: r.file_weight_bytes,
+        locked_bytes: r.locked_bytes,
+        ngram_placement: r.ngram_placement.to_string_lossy(),
+        reference_kernels: r.reference_kernels,
+        profile_ops: r.profile_ops,
+        deterministic: r.deterministic,
+        unsupported: r.unsupported,
+        all_options: r.all_options,
+        environment: env_slice.iter().map(|s| s.to_string_lossy()).collect(),
+    }
+}
+
+fn emit_findings_c(
+    findings: &[Finding],
+    cb: Option<extern "C" fn(*mut c_void, *const RadRustDiagFinding, usize)>,
+    ctx: *mut c_void,
+) {
+    let Some(f) = cb else {
+        return;
+    };
+    let views: Vec<RadRustDiagFinding> = findings
+        .iter()
+        .map(|x| RadRustDiagFinding {
+            level: x.level as i32,
+            id: RadRustDiagStr::from_str(&x.id),
+            what: RadRustDiagStr::from_str(&x.what),
+            why: RadRustDiagStr::from_str(&x.why),
+            fix: RadRustDiagStr::from_str(&x.fix),
+        })
+        .collect();
+    f(ctx, views.as_ptr(), views.len());
+}
+
+/// C ABI wrapper for [`incompatible`], passing the findings slice synchronously to `cb`.
+///
+/// # Safety
+/// `facts` and all borrowed string/slice pointers inside it must be valid; `cb` must not retain
+/// pointers from `findings` past return.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_diag_incompatible(
+    facts: *const RadRustDiagFacts,
+    cb: Option<extern "C" fn(*mut c_void, *const RadRustDiagFinding, usize)>,
+    ctx: *mut c_void,
+) {
+    let f = match facts.as_ref() {
+        Some(ptr) => facts_from_c(ptr),
+        None => Facts::default(),
+    };
+    let out = incompatible(&f);
+    emit_findings_c(&out, cb, ctx);
+}
+
+/// C ABI wrapper for [`check`], passing the findings slice synchronously to `cb`.
+///
+/// # Safety
+/// `facts` and `run` (and all borrowed pointers inside them) must be valid; `cb` must not retain
+/// pointers from `findings` past return.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_diag_check(
+    facts: *const RadRustDiagFacts,
+    run: *const RadRustDiagRunFacts,
+    cb: Option<extern "C" fn(*mut c_void, *const RadRustDiagFinding, usize)>,
+    ctx: *mut c_void,
+) {
+    let f = match facts.as_ref() {
+        Some(ptr) => facts_from_c(ptr),
+        None => Facts::default(),
+    };
+    let r = match run.as_ref() {
+        Some(ptr) => run_facts_from_c(ptr),
+        None => RunFacts::default(),
+    };
+    let out = check(&f, &r);
+    emit_findings_c(&out, cb, ctx);
+}
+
+/// C ABI wrapper for [`unsupported_banner`], passing the banner lines synchronously to `cb`.
+///
+/// # Safety
+/// `cb` must not retain pointers from `lines` past return.
+#[no_mangle]
+pub extern "C" fn rad_rust_diag_unsupported_banner(
+    cb: Option<extern "C" fn(*mut c_void, *const RadRustDiagStr, usize)>,
+    ctx: *mut c_void,
+) {
+    let Some(f) = cb else {
+        return;
+    };
+    let lines = unsupported_banner();
+    let views: Vec<RadRustDiagStr> = lines.iter().map(|s| RadRustDiagStr::from_str(s)).collect();
+    f(ctx, views.as_ptr(), views.len());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,5 +1130,72 @@ mod tests {
         let banner = unsupported_banner();
         assert_eq!(banner.len(), 7);
         assert!(banner[1].contains("UNSUPPORTED CONFIGURATION"));
+
+        extern "C" fn banner_cb(ctx: *mut c_void, lines: *const RadRustDiagStr, len: usize) {
+            let out = unsafe { &mut *(ctx as *mut Vec<String>) };
+            let slice = unsafe { std::slice::from_raw_parts(lines, len) };
+            for s in slice {
+                out.push(unsafe { s.to_string_lossy() });
+            }
+        }
+        let mut c_banner = Vec::new();
+        rad_rust_diag_unsupported_banner(
+            Some(banner_cb),
+            (&mut c_banner as *mut Vec<String>) as *mut c_void,
+        );
+        assert_eq!(c_banner, banner);
+
+        extern "C" fn findings_cb(ctx: *mut c_void, ptr: *const RadRustDiagFinding, len: usize) {
+            let out = unsafe { &mut *(ctx as *mut Vec<(i32, String)>) };
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            for f in slice {
+                out.push((f.level, unsafe { f.id.to_string_lossy() }));
+            }
+        }
+        let mut c_incompat = Vec::new();
+        let mut f_bad = served_machine();
+        f_bad.host.cwsr_enable = 0;
+        let host_c = crate::sysinfo::RadRustDiagHostFacts {
+            cpu_model: RadRustDiagStr::from_str(&f_bad.host.cpu_model),
+            cores: f_bad.host.cores,
+            threads: f_bad.host.threads,
+            mem_total: f_bad.host.mem_total,
+            mem_available: f_bad.host.mem_available,
+            swap_total: f_bad.host.swap_total,
+            swap_free: f_bad.host.swap_free,
+            kernel: RadRustDiagStr::from_str(&f_bad.host.kernel),
+            distro: RadRustDiagStr::from_str(&f_bad.host.distro),
+            container: RadRustDiagStr::from_str(&f_bad.host.container),
+            cgroup_mem_limit: f_bad.host.cgroup_mem_limit,
+            memlock_soft: f_bad.host.memlock_soft,
+            thp_enabled: RadRustDiagStr::from_str(&f_bad.host.thp_enabled),
+            thp_defrag: RadRustDiagStr::from_str(&f_bad.host.thp_defrag),
+            thp_shmem: RadRustDiagStr::from_str(&f_bad.host.thp_shmem),
+            iommu: RadRustDiagStr::from_str(&f_bad.host.iommu),
+            iommu_why: RadRustDiagStr::from_str(&f_bad.host.iommu_why),
+            cmdline: RadRustDiagStr::from_str(&f_bad.host.cmdline),
+            ttm_pages_limit: f_bad.host.ttm_pages_limit,
+            page_size: f_bad.host.page_size,
+            cwsr_enable: f_bad.host.cwsr_enable,
+            io_uring: RadRustDiagStr::from_str(&f_bad.host.io_uring),
+            cpu_governor: RadRustDiagStr::from_str(&f_bad.host.cpu_governor),
+            cpu_epp: RadRustDiagStr::from_str(&f_bad.host.cpu_epp),
+            cpu_driver: RadRustDiagStr::from_str(&f_bad.host.cpu_driver),
+            runtime: RadRustDiagStr::from_str(&f_bad.host.runtime),
+            media: RadRustDiagStr::from_str(&f_bad.host.media),
+        };
+        let facts_c = RadRustDiagFacts {
+            host: host_c,
+            cards: std::ptr::null(),
+            cards_len: 0,
+        };
+        unsafe {
+            rad_rust_diag_incompatible(
+                &facts_c,
+                Some(findings_cb),
+                (&mut c_incompat as *mut Vec<(i32, String)>) as *mut c_void,
+            );
+        }
+        assert_eq!(c_incompat, vec![(FindingLevel::Warn as i32, "cwsr-off".to_string())]);
     }
 }

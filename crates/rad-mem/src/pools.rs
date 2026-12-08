@@ -296,6 +296,137 @@ pub unsafe extern "C" fn rad_rust_pool_tracker_ok(t: *const PoolAllocatorTracker
     !t.is_null() && (*t).ok()
 }
 
+/// Resets an existing `PoolAllocatorTracker` in place.
+///
+/// # Safety
+/// `t` must be null or a valid `PoolAllocatorTracker` pointer; `name` must be null or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_pool_tracker_reset(
+    t: *mut PoolAllocatorTracker,
+    name: *const c_char,
+    bytes: i64,
+) {
+    if t.is_null() {
+        return;
+    }
+    let nm = if name.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(name).to_str().unwrap_or("")
+    };
+    (*t).reset(nm, bytes);
+}
+
+/// Records a backing allocation refusal on `t`.
+///
+/// # Safety
+/// `t` must be null or a valid `PoolAllocatorTracker` pointer; C strings must be null or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_pool_tracker_record_refusal(
+    t: *mut PoolAllocatorTracker,
+    what: *const c_char,
+    wanted: i64,
+    refused: *const c_char,
+) {
+    if t.is_null() {
+        return;
+    }
+    let w = if what.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(what).to_str().unwrap_or("")
+    };
+    let r = if refused.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(refused).to_str().unwrap_or("")
+    };
+    (*t).record_refusal(w, wanted, r);
+}
+
+/// Reads the most recent shortfall's `(wanted, available)` from `t`.
+///
+/// # Safety
+/// `t` must be a valid `PoolAllocatorTracker` pointer; `out_wanted` and `out_avail` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_pool_tracker_last_shortfall(
+    t: *const PoolAllocatorTracker,
+    out_wanted: *mut i64,
+    out_avail: *mut i64,
+) -> bool {
+    if t.is_null() {
+        return false;
+    }
+    if let Some(sf) = (*t).shortfalls().last() {
+        if !out_wanted.is_null() {
+            *out_wanted = sf.wanted;
+        }
+        if !out_avail.is_null() {
+            *out_avail = sf.available;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Formats `t.report()` and delivers bytes via `cb(ctx, ptr, len)`.
+///
+/// # Safety
+/// `t` must be null or a valid `PoolAllocatorTracker` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_pool_tracker_report(
+    t: *const PoolAllocatorTracker,
+    cb: extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
+    ctx: *mut std::ffi::c_void,
+) {
+    if t.is_null() {
+        return;
+    }
+    let s = (*t).report();
+    cb(ctx, s.as_ptr(), s.len());
+}
+
+/// Formats a `Shortfall::str()` description and delivers bytes via `cb(ctx, ptr, len)`.
+///
+/// # Safety
+/// `pool`, `what`, and `refused` must be null or valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_shortfall_str(
+    pool: *const c_char,
+    what: *const c_char,
+    wanted: i64,
+    available: i64,
+    refused: *const c_char,
+    cb: extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
+    ctx: *mut std::ffi::c_void,
+) {
+    let p = if pool.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(pool).to_str().unwrap_or("")
+    };
+    let w = if what.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(what).to_str().unwrap_or("")
+    };
+    let r = if refused.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(refused).to_str().unwrap_or("")
+    };
+    let sf = Shortfall {
+        pool: p.to_string(),
+        what: w.to_string(),
+        wanted,
+        available,
+        refused: r.to_string(),
+    };
+    let s = sf.format_desc();
+    cb(ctx, s.as_ptr(), s.len());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

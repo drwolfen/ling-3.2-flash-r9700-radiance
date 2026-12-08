@@ -35,9 +35,7 @@
  */
 #pragma once
 #include "../rad_core.h"
-#ifdef RAD_WITH_RUST
 #include "rad_rust_ffi.h"
-#endif
 
 #include <condition_variable>
 #include <cstdint>
@@ -56,11 +54,7 @@ constexpr int kXsKinds = 4;
 
 /* A trunk pass's kind from its batch shape (RadBatch::n_seq_decode). */
 inline int xs_trunk_kind(int64_t n_seq, int64_t n_seq_decode) {
-#ifdef RAD_WITH_RUST
     return rad_rust_xs_trunk_kind(n_seq, n_seq_decode);
-#else
-    return n_seq_decode <= 0 ? kXsPrefill : n_seq_decode >= n_seq ? kXsDecode : kXsMixed;
-#endif
 }
 
 /* Which model-wide expert each index of each rank's histogram row is. */

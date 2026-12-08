@@ -78,6 +78,174 @@ pub unsafe extern "C" fn rad_rust_kld_fnv1a(
     rad_core::util::fnv1a64_cont(seed, bytes)
 }
 
+/// C ABI wrapper for [`exp_le0`].
+#[no_mangle]
+pub extern "C" fn rad_rust_kld_exp_le0(x: f32) -> f32 {
+    exp_le0(x)
+}
+
+/// C ABI job descriptor matching `Kld::Job` in `core/kld.cpp`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RadRustKldJob {
+    pub row: i64,
+    pub at: i64,
+    pub next_tok: i32,
+    pub _pad: i32,
+}
+
+/// C ABI logit shard descriptor matching `KldShard` in `core/kld.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RadRustKldShard {
+    pub rows: *const f32,
+    pub vocab0: i64,
+    pub width: i64,
+}
+
+/// C ABI wrapper for [`score_rows_parallel`] against file-backed full or sparse references.
+///
+/// # Safety
+/// - `jobs` must point to `n_jobs` readable [`RadRustKldJob`] items.
+/// - `shards` must point to `n_shards` readable [`RadRustKldShard`] items, each covering at least
+///   `(max_at + 1) * width` floats when `width > 0`.
+/// - `fd_top` and `fd_rows` (and `fd_logp` when `!sparse`) must be valid open file descriptors
+///   borrowed for the duration of the call (they are NOT closed by Rust).
+/// - `kl_out`, `nll_q_out`, `nll_p_out`, `top1_out` must each point to `n_rows` writable elements.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_kld_score_rows(
+    jobs: *const RadRustKldJob,
+    n_jobs: usize,
+    shards: *const RadRustKldShard,
+    n_shards: usize,
+    fd_logp: i32,
+    fd_top: i32,
+    fd_rows: i32,
+    n_vocab: i64,
+    top_k: i32,
+    sparse: bool,
+    n_rows: usize,
+    kl_out: *mut f32,
+    nll_q_out: *mut f32,
+    nll_p_out: *mut f32,
+    top1_out: *mut u8,
+) -> i32 {
+    use std::fs::File;
+    use std::mem::ManuallyDrop;
+    use std::os::unix::io::FromRawFd;
+
+    if n_jobs == 0 {
+        return rad_core::RAD_OK;
+    }
+    if jobs.is_null()
+        || (n_shards > 0 && shards.is_null())
+        || kl_out.is_null()
+        || nll_q_out.is_null()
+        || nll_p_out.is_null()
+        || top1_out.is_null()
+        || n_vocab <= 0
+        || top_k <= 0
+        || fd_top < 0
+        || fd_rows < 0
+        || (!sparse && fd_logp < 0)
+    {
+        return rad_core::RAD_E_INVAL;
+    }
+
+    let c_jobs = std::slice::from_raw_parts(jobs, n_jobs);
+    let mut rust_jobs = Vec::with_capacity(n_jobs);
+    let mut max_at = 0usize;
+    for j in c_jobs {
+        if j.row < 0 || (j.row as usize) >= n_rows || j.at < 0 {
+            return rad_core::RAD_E_INVAL;
+        }
+        let at = j.at as usize;
+        max_at = max_at.max(at);
+        rust_jobs.push(ScoreJob {
+            row: j.row as usize,
+            at,
+            next_tok: j.next_tok,
+        });
+    }
+
+    let c_shards = if n_shards == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(shards, n_shards)
+    };
+    let mut rust_shards = Vec::with_capacity(n_shards);
+    let block_rows = match max_at.checked_add(1) {
+        Some(v) => v,
+        None => return rad_core::RAD_E_INVAL,
+    };
+    for s in c_shards {
+        if s.width < 0 || s.vocab0 < 0 {
+            return rad_core::RAD_E_INVAL;
+        }
+        let w = s.width as usize;
+        let len = match block_rows.checked_mul(w) {
+            Some(v) => v,
+            None => return rad_core::RAD_E_INVAL,
+        };
+        let slice = if len == 0 {
+            &[]
+        } else {
+            if s.rows.is_null() {
+                return rad_core::RAD_E_INVAL;
+            }
+            std::slice::from_raw_parts(s.rows, len)
+        };
+        rust_shards.push(KldShard {
+            rows: slice,
+            vocab0: s.vocab0,
+            width: w,
+        });
+    }
+
+    let f_top = ManuallyDrop::new(File::from_raw_fd(fd_top));
+    let f_rows = ManuallyDrop::new(File::from_raw_fd(fd_rows));
+    let f_logp = if !sparse {
+        Some(ManuallyDrop::new(File::from_raw_fd(fd_logp)))
+    } else {
+        None
+    };
+
+    let ref_src = match &f_logp {
+        Some(fl) => RefSource::FullFiles {
+            logp_f16: fl,
+            top: &f_top,
+            rows: &f_rows,
+            n_vocab: n_vocab as usize,
+            top_k: top_k as usize,
+        },
+        None => RefSource::SparseFiles {
+            top: &f_top,
+            rows: &f_rows,
+            n_vocab: n_vocab as usize,
+            top_k: top_k as usize,
+        },
+    };
+
+    let scored = match score_rows_parallel(&rust_jobs, &rust_shards, &ref_src) {
+        Ok(s) => s,
+        Err(KldError::Io(_)) => return rad_core::RAD_E_IO,
+        Err(KldError::InvalidInput(_)) => return rad_core::RAD_E_FORMAT,
+    };
+
+    let kl_slice = std::slice::from_raw_parts_mut(kl_out, n_rows);
+    let nq_slice = std::slice::from_raw_parts_mut(nll_q_out, n_rows);
+    let np_slice = std::slice::from_raw_parts_mut(nll_p_out, n_rows);
+    let top1_slice = std::slice::from_raw_parts_mut(top1_out, n_rows);
+    for (i, j) in rust_jobs.iter().enumerate() {
+        let r = j.row;
+        kl_slice[r] = scored.kl[i];
+        nq_slice[r] = scored.nll_q[i];
+        np_slice[r] = scored.nll_p[i];
+        top1_slice[r] = scored.top1[i];
+    }
+    rad_core::RAD_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

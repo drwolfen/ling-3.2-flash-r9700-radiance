@@ -1,11 +1,12 @@
 //! Tuning cache parser and writer (`core/format/tunecache.{h,cpp}`).
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use rad_core::{RAD_E_FORMAT, RAD_E_IO};
+use rad_core::{RAD_E_FORMAT, RAD_E_INVAL, RAD_E_IO, RAD_OK};
 
 /// One tuned kernel measurement row.
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +156,15 @@ impl TuneCache {
 
     /// Loads `$RADIANCE_HOME/tune/<machine>.tune`. Missing file returns `Ok(())` with empty rows.
     pub fn load(&mut self, radiance_home: &Path, machine: &str) -> Result<(), (i32, String)> {
+        self.load_with_stats(radiance_home, machine).map(|_| ())
+    }
+
+    /// Like [`Self::load`], also returning the count of malformed rows skipped.
+    pub fn load_with_stats(
+        &mut self,
+        radiance_home: &Path,
+        machine: &str,
+    ) -> Result<usize, (i32, String)> {
         self.rows.clear();
         self.index.clear();
         self.machine = machine.to_string();
@@ -162,10 +172,10 @@ impl TuneCache {
         let path = Self::path_for(radiance_home, machine);
         let text = match fs::read_to_string(&path) {
             Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err((RAD_E_IO, format!("{}: {e}", path.display()))),
         };
-        self.load_text(&text, machine, &path.display().to_string())
+        self.load_text_stats(&text, machine, &path.display().to_string())
     }
 
     /// Parses tune cache contents from `text`.
@@ -175,11 +185,22 @@ impl TuneCache {
         machine: &str,
         label: &str,
     ) -> Result<(), (i32, String)> {
+        self.load_text_stats(text, machine, label).map(|_| ())
+    }
+
+    /// Like [`Self::load_text`], returning the count of malformed rows skipped.
+    pub fn load_text_stats(
+        &mut self,
+        text: &str,
+        machine: &str,
+        label: &str,
+    ) -> Result<usize, (i32, String)> {
         self.rows.clear();
         self.index.clear();
         self.machine = machine.to_string();
 
         let mut saw_magic = false;
+        let mut bad = 0usize;
         for (idx, raw) in text.lines().enumerate() {
             let lineno = idx + 1;
             let s = raw.trim_end_matches(['\r', '\n']);
@@ -219,12 +240,15 @@ impl TuneCache {
                 continue;
             }
             if tok.len() < 5 {
+                bad += 1;
                 continue;
             }
             let Ok(us) = tok[3].parse::<f64>() else {
+                bad += 1;
                 continue;
             };
             if !(us > 0.0) || !us.is_finite() {
+                bad += 1;
                 continue;
             }
             let choice = if tok[2] == "-" {
@@ -258,7 +282,7 @@ impl TuneCache {
                 format!("{label}: empty or missing the 'radtune 2' line"),
             ));
         }
-        Ok(())
+        Ok(bad)
     }
 
     /// Atomically writes the cache to `$RADIANCE_HOME/tune/<machine>.tune` via `.tmp` + rename.
@@ -313,6 +337,249 @@ impl TuneCache {
             writeln!(w, "{} {} {} {:.6} {} {}", r.kernel, r.plugin, ch, r.us, ms, r.geom)?;
         }
         Ok(())
+    }
+}
+
+/// C ABI borrowed view of a [`TuneRow`].
+#[repr(C)]
+pub struct RadRustTuneRow {
+    pub kernel: *const u8,
+    pub kernel_len: usize,
+    pub plugin: *const u8,
+    pub plugin_len: usize,
+    pub choice: *const u8,
+    pub choice_len: usize,
+    pub geom: *const u8,
+    pub geom_len: usize,
+    pub us: f64,
+    pub measured: *const u8,
+    pub measured_len: usize,
+}
+
+pub type RadRustTuneBytesCb = unsafe extern "C" fn(ctx: *mut c_void, ptr: *const u8, len: usize);
+pub type RadRustTuneChoicePairCb =
+    unsafe extern "C" fn(ctx: *mut c_void, key: *const u8, key_len: usize, val: i64);
+pub type RadRustTuneRowCb = unsafe extern "C" fn(ctx: *mut c_void, row: *const RadRustTuneRow);
+
+unsafe fn write_err_buf(err: *mut u8, cap: usize, msg: &str) {
+    if err.is_null() || cap == 0 {
+        return;
+    }
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), err, n);
+    *err.add(n) = 0;
+}
+
+unsafe fn slice_utf8(ptr: *const u8, len: usize) -> std::borrow::Cow<'static, str> {
+    if len == 0 || ptr.is_null() {
+        return std::borrow::Cow::Borrowed("");
+    }
+    let bytes = std::slice::from_raw_parts(ptr, len);
+    std::borrow::Cow::Owned(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// C ABI wrapper for [`TuneCache::rel_path`].
+///
+/// # Safety
+/// `machine` must be valid for `machine_len` bytes when `machine_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_tunecache_rel_path(
+    machine: *const u8,
+    machine_len: usize,
+    on_bytes: Option<RadRustTuneBytesCb>,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = on_bytes else {
+        return;
+    };
+    let m = slice_utf8(machine, machine_len);
+    let s = TuneCache::rel_path(&m);
+    cb(ctx, s.as_ptr(), s.len());
+}
+
+/// C ABI wrapper for [`TuneCache::path_for`].
+///
+/// # Safety
+/// `home` and `machine` must be valid for their given byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_tunecache_path_for(
+    home: *const u8,
+    home_len: usize,
+    machine: *const u8,
+    machine_len: usize,
+    on_bytes: Option<RadRustTuneBytesCb>,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = on_bytes else {
+        return;
+    };
+    let h = slice_utf8(home, home_len);
+    let m = slice_utf8(machine, machine_len);
+    let p = format!("{h}/{}", TuneCache::rel_path(&m));
+    cb(ctx, p.as_ptr(), p.len());
+}
+
+/// C ABI wrapper for [`TuneCache::now_iso8601`]. Writes NUL-terminated string to `out` and returns
+/// byte length excluding NUL.
+///
+/// # Safety
+/// `out` must be writable for `cap` bytes when `cap > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_tunecache_now_iso8601(out: *mut u8, cap: usize) -> usize {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let s = TuneCache::now_iso8601();
+    let n = s.len().min(cap - 1);
+    std::ptr::copy_nonoverlapping(s.as_bytes().as_ptr(), out, n);
+    *out.add(n) = 0;
+    n
+}
+
+/// C ABI wrapper for [`TuneCache::canon_choice`].
+///
+/// # Safety
+/// `keys`, `key_lens`, `vals` must each hold `n` valid entries when `n > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_tunecache_canon_choice(
+    keys: *const *const u8,
+    key_lens: *const usize,
+    vals: *const i64,
+    n: usize,
+    on_bytes: Option<RadRustTuneBytesCb>,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = on_bytes else {
+        return;
+    };
+    let mut pairs = Vec::with_capacity(n);
+    if n > 0 && !keys.is_null() && !key_lens.is_null() && !vals.is_null() {
+        let ks = std::slice::from_raw_parts(keys, n);
+        let kls = std::slice::from_raw_parts(key_lens, n);
+        let vs = std::slice::from_raw_parts(vals, n);
+        for i in 0..n {
+            pairs.push((slice_utf8(ks[i], kls[i]).into_owned(), vs[i]));
+        }
+    }
+    let s = TuneCache::canon_choice(&pairs);
+    cb(ctx, s.as_ptr(), s.len());
+}
+
+/// C ABI wrapper for [`TuneCache::parse_choice`].
+///
+/// # Safety
+/// `s` must be valid for `s_len` bytes when `s_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_tunecache_parse_choice(
+    s: *const u8,
+    s_len: usize,
+    on_pair: Option<RadRustTuneChoicePairCb>,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = on_pair else {
+        return;
+    };
+    let txt = slice_utf8(s, s_len);
+    for (k, v) in TuneCache::parse_choice(&txt) {
+        cb(ctx, k.as_ptr(), k.len(), v);
+    }
+}
+
+/// C ABI wrapper for [`TuneCache::load_with_stats`].
+///
+/// # Safety
+/// `home`, `machine` must be valid for their byte lengths; `on_row` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_tunecache_load(
+    home: *const u8,
+    home_len: usize,
+    machine: *const u8,
+    machine_len: usize,
+    on_row: Option<RadRustTuneRowCb>,
+    ctx: *mut c_void,
+    out_bad: *mut usize,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if !out_bad.is_null() {
+        *out_bad = 0;
+    }
+    let Some(cb) = on_row else {
+        return RAD_E_INVAL;
+    };
+    let h = slice_utf8(home, home_len);
+    let m = slice_utf8(machine, machine_len);
+    let mut tc = TuneCache::default();
+    match tc.load_with_stats(Path::new(&*h), &m) {
+        Ok(bad) => {
+            if !out_bad.is_null() {
+                *out_bad = bad;
+            }
+            for r in tc.rows() {
+                let cr = RadRustTuneRow {
+                    kernel: r.kernel.as_ptr(),
+                    kernel_len: r.kernel.len(),
+                    plugin: r.plugin.as_ptr(),
+                    plugin_len: r.plugin.len(),
+                    choice: r.choice.as_ptr(),
+                    choice_len: r.choice.len(),
+                    geom: r.geom.as_ptr(),
+                    geom_len: r.geom.len(),
+                    us: r.us,
+                    measured: r.measured.as_ptr(),
+                    measured_len: r.measured.len(),
+                };
+                cb(ctx, &cr);
+            }
+            RAD_OK
+        }
+        Err((code, msg)) => {
+            write_err_buf(err, err_cap, &msg);
+            code
+        }
+    }
+}
+
+/// C ABI wrapper for [`TuneCache::save`].
+///
+/// # Safety
+/// `rows` must point to `n_rows` valid [`RadRustTuneRow`] items when `n_rows > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_tunecache_save(
+    home: *const u8,
+    home_len: usize,
+    machine: *const u8,
+    machine_len: usize,
+    rows: *const RadRustTuneRow,
+    n_rows: usize,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if n_rows > 0 && rows.is_null() {
+        return RAD_E_INVAL;
+    }
+    let h = slice_utf8(home, home_len);
+    let m = slice_utf8(machine, machine_len);
+    let mut tc = TuneCache::new(m.into_owned());
+    if n_rows > 0 {
+        for r in std::slice::from_raw_parts(rows, n_rows) {
+            tc.put(TuneRow {
+                kernel: slice_utf8(r.kernel, r.kernel_len).into_owned(),
+                plugin: slice_utf8(r.plugin, r.plugin_len).into_owned(),
+                choice: slice_utf8(r.choice, r.choice_len).into_owned(),
+                geom: slice_utf8(r.geom, r.geom_len).into_owned(),
+                us: r.us,
+                measured: slice_utf8(r.measured, r.measured_len).into_owned(),
+            });
+        }
+    }
+    match tc.save(Path::new(&*h)) {
+        Ok(()) => RAD_OK,
+        Err((code, msg)) => {
+            write_err_buf(err, err_cap, &msg);
+            code
+        }
     }
 }
 

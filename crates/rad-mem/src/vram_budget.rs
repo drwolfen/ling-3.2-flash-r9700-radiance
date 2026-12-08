@@ -225,6 +225,27 @@ pub fn resolve(
     out: Option<&mut VramBudget>,
     log: bool,
 ) -> i32 {
+    resolve_impl(cfg, per_rank, out, log, None, None)
+}
+
+fn resolve_impl(
+    cfg: &mut VramBudgetConfig,
+    per_rank: &[VramFacts],
+    out: Option<&mut VramBudget>,
+    log: bool,
+    mut log_fn: Option<&mut dyn FnMut(i32, &str)>,
+    mut derived_headroom: Option<&mut bool>,
+) -> i32 {
+    if let Some(ref mut dh) = derived_headroom {
+        **dh = false;
+    }
+    let mut emit = |lvl: i32, msg: &str| {
+        if log {
+            if let Some(ref mut f) = log_fn {
+                f(lvl, msg);
+            }
+        }
+    };
     let mut b = VramBudget::default();
     if per_rank.is_empty() {
         if let Some(o) = out {
@@ -289,6 +310,7 @@ pub fn resolve(
                 humanb(cfg.vram_claim),
                 humanb(freeb)
             );
+            emit(0, &b.report);
             if let Some(o) = out {
                 *o = b;
             }
@@ -305,12 +327,16 @@ pub fn resolve(
                 "--gpu-memory-mib {} is above this card's {} MiB",
                 cfg.gpu_memory_mib, cap_mib
             );
+            emit(0, &b.report);
             if let Some(o) = out {
                 *o = b;
             }
             return RAD_E_INVAL;
         }
         cfg.gpu_headroom_mib = cap_mib - cfg.gpu_memory_mib;
+        if let Some(ref mut dh) = derived_headroom {
+            **dh = true;
+        }
     }
 
     b.headroom = 0;
@@ -398,6 +424,7 @@ pub fn resolve(
             how,
             kld_hint
         );
+        emit(0, &b.report);
         if let Some(o) = out {
             *o = b;
         }
@@ -405,10 +432,32 @@ pub fn resolve(
     }
 
     // ---- static weights come off the top, as a floor ----
+    let want_statics = b.statics;
     b.statics = b.statics.min(b.claimable);
+    if want_statics >= b.claimable && b.claimable > 0 {
+        emit(
+            1,
+            &format!(
+                "the static (non-expert) weights alone want {} of the {} this card can give, so \
+                 every expert streams from host memory and the KV cache gets nothing; use more \
+                 cards or a smaller --max-num-batched-tokens",
+                humanb(want_statics),
+                humanb(b.claimable)
+            ),
+        );
+    }
     if cfg.placement == "layer_offload" && kv_one > 0 && b.claimable - b.statics < kv_one {
         let spilled = b.statics - (b.claimable - kv_one).max(0);
         b.statics -= spilled;
+        emit(
+            2,
+            &format!(
+                "layer_offload: {} of the static weights leave the card so one --max-model-len \
+                 sequence's cache ({}) fits",
+                humanb(spilled),
+                humanb(kv_one)
+            ),
+        );
     }
     b.elastic = (b.claimable - b.statics).max(0);
 
@@ -430,6 +479,19 @@ pub fn resolve(
                 .expert_ceiling
                 .max(b.expert_floor)
                 .min(b.elastic - kv);
+            if b.expert_floor > 0 && exp < b.expert_floor {
+                emit(
+                    1,
+                    &format!(
+                        "one --max-model-len sequence's cache ({}) leaves the experts {}, short of \
+                         the {} the pinned host pool cannot hold: raise --host-pool-mib or lower \
+                         --max-model-len",
+                        humanb(kv_one),
+                        humanb(exp),
+                        humanb(b.expert_floor)
+                    ),
+                );
+            }
         } else {
             kv = kv_cap.min((b.elastic - b.expert_ceiling).max(kv_one));
             exp = b.expert_ceiling.min(b.elastic - kv);
@@ -503,6 +565,19 @@ pub fn resolve(
             stage_from_experts = true;
             b.weights = b.statics + b.experts;
         }
+    }
+
+    if b.kv_ceiling > 0 && cfg.max_ctx > 0 {
+        emit(
+            2,
+            &format!(
+                "kv: the pool backs {:.0}% of the worst case ({}), {:.1} full-length sessions; a \
+                 larger --host-pool-mib gives the cache more",
+                100.0 * paged_share(&b),
+                ceiling_case(cfg),
+                ceiling_sessions(cfg) * paged_share(&b)
+            ),
+        );
     }
 
     cfg.vram_weights_mib = to_mib_up(b.weights);
@@ -692,6 +767,7 @@ pub fn resolve(
             humanb(b.claimable),
             humanb(b.arena)
         ));
+        emit(0, &b.report);
         if let Some(o) = out {
             *o = b;
         }
@@ -992,6 +1068,262 @@ pub unsafe extern "C" fn rad_rust_vram_budget_need(
     if !want_out.is_null() {
         *want_out = want;
     }
+}
+
+/// FFI view of `Config` fields consumed by `vram_budget_*`.
+#[repr(C)]
+pub struct RadRustVramBudgetConfigWire {
+    pub gpu_headroom_mib: i64,
+    pub gpu_memory_mib: i64,
+    pub vram_claim: i64,
+    pub placement: *const std::ffi::c_char,
+    pub host_pool_mib: i64,
+    pub max_ctx: i64,
+    pub max_seqs: i64,
+    pub kv_streams: bool,
+    pub kv_host_tokens: i64,
+    pub devices: *const i32,
+    pub n_devices: usize,
+    pub card_headroom_keys: *const i32,
+    pub card_headroom_vals: *const i64,
+    pub n_card_headroom: usize,
+    pub kld: bool,
+    pub vram_weights_mib: i64,
+    pub vram_kv_mib: i64,
+}
+
+/// FFI output struct matching scalar fields of `rad::VramBudget` (without `report`).
+#[repr(C)]
+#[derive(Default)]
+pub struct RadRustVramBudgetOut {
+    pub capacity: i64,
+    pub already_held: i64,
+    pub headroom: i64,
+    pub arena: i64,
+    pub staging: i64,
+    pub drift: i64,
+    pub queues: i64,
+    pub prefetch: i64,
+    pub n_queues: i32,
+    pub queue_bytes: i64,
+    pub claimable: i64,
+    pub statics: i64,
+    pub elastic: i64,
+    pub expert_floor: i64,
+    pub lends: bool,
+    pub kv_ceiling: i64,
+    pub expert_ceiling: i64,
+    pub kv_fixed: i64,
+    pub experts: i64,
+    pub kv: i64,
+    pub unusable: i64,
+    pub stage: i64,
+    pub stage_per_rank: bool,
+    pub weights: i64,
+    pub unified: bool,
+    pub host_pinned: i64,
+}
+
+unsafe fn wire_to_cfg(w: &RadRustVramBudgetConfigWire) -> VramBudgetConfig {
+    let placement = if w.placement.is_null() {
+        String::new()
+    } else {
+        std::ffi::CStr::from_ptr(w.placement)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let devices = if w.n_devices > 0 && !w.devices.is_null() {
+        std::slice::from_raw_parts(w.devices, w.n_devices).to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut card_headroom_mib = BTreeMap::new();
+    if w.n_card_headroom > 0 && !w.card_headroom_keys.is_null() && !w.card_headroom_vals.is_null()
+    {
+        let keys = std::slice::from_raw_parts(w.card_headroom_keys, w.n_card_headroom);
+        let vals = std::slice::from_raw_parts(w.card_headroom_vals, w.n_card_headroom);
+        for (&k, &v) in keys.iter().zip(vals.iter()) {
+            card_headroom_mib.insert(k, v);
+        }
+    }
+    VramBudgetConfig {
+        gpu_headroom_mib: w.gpu_headroom_mib,
+        gpu_memory_mib: w.gpu_memory_mib,
+        vram_claim: w.vram_claim,
+        placement,
+        host_pool_mib: w.host_pool_mib,
+        max_ctx: w.max_ctx,
+        max_seqs: w.max_seqs,
+        kv_streams: w.kv_streams,
+        kv_host_tokens: w.kv_host_tokens,
+        devices,
+        card_headroom_mib,
+        kld: w.kld,
+        vram_weights_mib: w.vram_weights_mib,
+        vram_kv_mib: w.vram_kv_mib,
+    }
+}
+
+/// # Safety
+/// `cfg` must point to a valid `RadRustVramBudgetConfigWire`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_vram_budget_headroom_mib(
+    cfg: *const RadRustVramBudgetConfigWire,
+    rank: usize,
+) -> i64 {
+    if cfg.is_null() {
+        return 0;
+    }
+    let c = wire_to_cfg(&*cfg);
+    vram_budget_headroom_mib(&c, rank)
+}
+
+/// # Safety
+/// `cfg` must be valid; `per_rank` must point to `n_ranks` elements when `n_ranks > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_vram_budget_rank_spare_mib(
+    cfg: *const RadRustVramBudgetConfigWire,
+    per_rank: *const VramFacts,
+    n_ranks: usize,
+    rank: usize,
+) -> i64 {
+    if cfg.is_null() {
+        return 0;
+    }
+    let c = wire_to_cfg(&*cfg);
+    let ranks = if n_ranks == 0 || per_rank.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(per_rank, n_ranks)
+    };
+    vram_budget_rank_spare_mib(&c, ranks, rank)
+}
+
+/// Resolves the VRAM budget from C configuration and per-rank facts.
+///
+/// # Safety
+/// `cfg` must be valid; `per_rank` must point to `n_ranks` elements when `n_ranks > 0`.
+/// Optional output pointers (`out_budget`, `out_derived_headroom`) may be null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_vram_budget_resolve(
+    cfg: *mut RadRustVramBudgetConfigWire,
+    per_rank: *const VramFacts,
+    n_ranks: usize,
+    log: bool,
+    out_budget: *mut RadRustVramBudgetOut,
+    out_derived_headroom: *mut bool,
+    report_cb: Option<extern "C" fn(*mut std::ffi::c_void, *const u8, usize)>,
+    report_ctx: *mut std::ffi::c_void,
+    log_cb: Option<extern "C" fn(*mut std::ffi::c_void, i32, *const u8, usize)>,
+    log_ctx: *mut std::ffi::c_void,
+) -> i32 {
+    if cfg.is_null() {
+        return RAD_E_INVAL;
+    }
+    let mut c = wire_to_cfg(&*cfg);
+    let ranks = if n_ranks == 0 || per_rank.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(per_rank, n_ranks)
+    };
+    let mut b = VramBudget::default();
+    let mut derived = false;
+    let mut logger = |lvl: i32, msg: &str| {
+        if let Some(f) = log_cb {
+            f(log_ctx, lvl, msg.as_ptr(), msg.len());
+        }
+    };
+    let rc = resolve_impl(
+        &mut c,
+        ranks,
+        Some(&mut b),
+        log,
+        if log_cb.is_some() {
+            Some(&mut logger)
+        } else {
+            None
+        },
+        Some(&mut derived),
+    );
+    (*cfg).gpu_headroom_mib = c.gpu_headroom_mib;
+    (*cfg).vram_weights_mib = c.vram_weights_mib;
+    (*cfg).vram_kv_mib = c.vram_kv_mib;
+    if !out_derived_headroom.is_null() {
+        *out_derived_headroom = derived;
+    }
+    if !out_budget.is_null() {
+        *out_budget = RadRustVramBudgetOut {
+            capacity: b.capacity,
+            already_held: b.already_held,
+            headroom: b.headroom,
+            arena: b.arena,
+            staging: b.staging,
+            drift: b.drift,
+            queues: b.queues,
+            prefetch: b.prefetch,
+            n_queues: b.n_queues,
+            queue_bytes: b.queue_bytes,
+            claimable: b.claimable,
+            statics: b.statics,
+            elastic: b.elastic,
+            expert_floor: b.expert_floor,
+            lends: b.lends,
+            kv_ceiling: b.kv_ceiling,
+            expert_ceiling: b.expert_ceiling,
+            kv_fixed: b.kv_fixed,
+            experts: b.experts,
+            kv: b.kv,
+            unusable: b.unusable,
+            stage: b.stage,
+            stage_per_rank: b.stage_per_rank,
+            weights: b.weights,
+            unified: b.unified,
+            host_pinned: b.host_pinned,
+        };
+    }
+    if let Some(f) = report_cb {
+        f(report_ctx, b.report.as_ptr(), b.report.len());
+    }
+    rc
+}
+
+/// # Safety
+/// `overflow_mib` and `out_mib` must point to `n` elements when `n > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_vram_budget_host_pool_split(
+    overflow_mib: *const i64,
+    n: usize,
+    total_host_mib: i64,
+    out_mib: *mut i64,
+) -> bool {
+    if n <= 1 || overflow_mib.is_null() || out_mib.is_null() {
+        return false;
+    }
+    let over = std::slice::from_raw_parts(overflow_mib, n);
+    let Some(res) = vram_budget_host_pool_split(over, total_host_mib) else {
+        return false;
+    };
+    std::ptr::copy_nonoverlapping(res.as_ptr(), out_mib, n);
+    true
+}
+
+/// # Safety
+/// `overflow_mib`, `donor_cap_mib`, and `host_mib` must point to `n` elements when `n > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_vram_budget_host_pool_headroom(
+    overflow_mib: *const i64,
+    donor_cap_mib: *const i64,
+    n: usize,
+    total_host_mib: i64,
+    host_mib: *mut i64,
+) -> i64 {
+    if n == 0 || overflow_mib.is_null() || donor_cap_mib.is_null() || host_mib.is_null() {
+        return 0;
+    }
+    let over = std::slice::from_raw_parts(overflow_mib, n);
+    let donor = std::slice::from_raw_parts(donor_cap_mib, n);
+    let host = std::slice::from_raw_parts_mut(host_mib, n);
+    vram_budget_host_pool_headroom(over, donor, total_host_mib, host)
 }
 
 #[cfg(test)]

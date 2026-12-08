@@ -171,6 +171,16 @@ pub unsafe extern "C" fn rad_rust_step_cost_free(sc: *mut StepCost) {
 /// # Safety
 /// `sc` must be null or a valid pointer to `StepCost`.
 #[no_mangle]
+pub unsafe extern "C" fn rad_rust_step_cost_clone(sc: *const StepCost) -> *mut StepCost {
+    if sc.is_null() {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new((*sc).clone()))
+}
+
+/// # Safety
+/// `sc` must be null or a valid pointer to `StepCost`.
+#[no_mangle]
 pub unsafe extern "C" fn rad_rust_step_cost_reset(sc: *mut StepCost, row_cost: f64) {
     if let Some(s) = sc.as_mut() {
         s.reset(row_cost);

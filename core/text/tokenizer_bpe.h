@@ -18,9 +18,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#ifdef RAD_WITH_RUST
 #include "rad_rust_ffi.h"
-#endif
 
 namespace rad {
 
@@ -53,82 +51,43 @@ inline uint64_t tok_hash(std::string_view s) { return tok_hash(s.data(), s.size(
  * count refer to the lower one. */
 class TokTable {
 public:
-#ifdef RAD_WITH_RUST
     TokTable() = default;
     ~TokTable();
     TokTable(const TokTable&) = delete;
     TokTable& operator=(const TokTable&) = delete;
     TokTable(TokTable&& o) noexcept : rust_(o.rust_), n_(o.n_) { o.rust_ = nullptr; o.n_ = 0; }
     TokTable& operator=(TokTable&& o) noexcept;
-#endif
     void    reserve(size_t n);
     bool    insert(std::string_view key, int32_t id);     /* false when the key was present */
     int32_t find(std::string_view key) const;
     size_t  size() const { return n_; }
 
 private:
-#ifdef RAD_WITH_RUST
     RadRustTokTable* rust_ = nullptr;
     size_t           n_ = 0;
-#else
-    struct Slot { uint32_t off = 0, len = 0; int32_t id = -1; uint32_t tag = 0; };
-    std::vector<Slot> slots_;
-    std::string       keys_;
-    size_t            n_ = 0;
-    size_t            mask_ = 0;
-    void grow();
-#endif
 };
 
 /* (left id, right id) -> (rank, id of the merged text or -1). First insert wins here too: a
  * duplicated merge keeps its lowest rank. */
 class MergeTable {
 public:
-#ifdef RAD_WITH_RUST
     MergeTable() = default;
     ~MergeTable();
     MergeTable(const MergeTable&) = delete;
     MergeTable& operator=(const MergeTable&) = delete;
     MergeTable(MergeTable&& o) noexcept : rust_(o.rust_), n_(o.n_) { o.rust_ = nullptr; o.n_ = 0; }
     MergeTable& operator=(MergeTable&& o) noexcept;
-#endif
     void reserve(size_t n);
     bool insert(int32_t l, int32_t r, uint32_t rank, int32_t merged);
     /* rank, or UINT32_MAX when the pair does not merge. */
     uint32_t find(int32_t l, int32_t r, int32_t* merged) const
-#ifdef RAD_WITH_RUST
     ;
-#else
-    {
-        if (l < 0 || r < 0 || slots_.empty()) return UINT32_MAX;
-        const uint64_t key = ((uint64_t)(uint32_t)l << 32) | (uint32_t)r;
-        for (size_t i = mix(key) & mask_;; i = (i + 1) & mask_) {
-            const Slot& s = slots_[i];
-            if (s.key == key) { *merged = s.merged; return s.rank; }
-            if (s.key == kEmpty) return UINT32_MAX;
-        }
-    }
-#endif
     size_t size() const { return n_; }
 
 private:
-#ifdef RAD_WITH_RUST
     friend void bpe_merge(std::vector<struct BpeSym>&, const MergeTable&, struct BpeMergeScratch&, bool);
     RadRustMergeTable* rust_ = nullptr;
     size_t             n_ = 0;
-#else
-    static constexpr uint64_t kEmpty = ~0ull;
-    struct Slot { uint64_t key = kEmpty; uint32_t rank = 0; int32_t merged = -1; };
-    static uint64_t mix(uint64_t k) {
-        k ^= k >> 33;
-        k *= 0xFF51AFD7ED558CCDull;
-        k ^= k >> 33;
-        return k;
-    }
-    std::vector<Slot> slots_;
-    size_t n_ = 0, mask_ = 0;
-    void grow();
-#endif
 };
 
 /* One symbol of a word being merged: a byte span of the word and the id its text spells, or -1
@@ -141,7 +100,6 @@ constexpr size_t kBpeLinearMax = 64;
 /* Reusable storage for the heap merge's linked symbols and candidates. Long pre-tokens (URLs,
  * base64 and other unbroken runs) would otherwise allocate both arrays for every word in a call. */
 struct BpeMergeScratch {
-#ifdef RAD_WITH_RUST
     RadRustBpeScratch* rust = nullptr;
     BpeMergeScratch() = default;
     ~BpeMergeScratch();
@@ -149,19 +107,6 @@ struct BpeMergeScratch {
     BpeMergeScratch& operator=(const BpeMergeScratch&) = delete;
     BpeMergeScratch(BpeMergeScratch&& o) noexcept : rust(o.rust) { o.rust = nullptr; }
     BpeMergeScratch& operator=(BpeMergeScratch&& o) noexcept;
-#else
-    struct Node { int32_t prev, next; uint32_t ver; bool alive; };
-    struct Cand {
-        uint32_t rank, left, right, vl, vr;
-        int32_t  merged;
-        /* std::*_heap is a max-heap: the pair that should come out first compares greatest. */
-        bool operator<(const Cand& o) const {
-            return rank != o.rank ? rank > o.rank : left > o.left;
-        }
-    };
-    std::vector<Node> nodes;
-    std::vector<Cand> heap;
-#endif
 };
 
 /* Merge `syms` in place until no adjacent pair has a rank. `force_heap` lets a test check that

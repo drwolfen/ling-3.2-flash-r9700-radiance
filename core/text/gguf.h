@@ -14,6 +14,7 @@
  */
 #pragma once
 #include "rad_internal.h"
+#include "text/text_rust_ffi.h"
 
 #include <string>
 #include <string_view>
@@ -113,10 +114,10 @@ public:
     const void* tensor_data(const GgufTensor& t) const;
 
 private:
-    int parse(bool require_tensor_alignment = true);   /* base_ and file_bytes_ set; closes on a refusal */
+    int populate_from_rust();
 
     std::string path_;
-    std::vector<uint8_t> owned_;     /* open_memory's bytes; empty for a mapping */
+    RadRustGgufFile* rust_ = nullptr;
     const uint8_t* base_ = nullptr;
     uint64_t  file_bytes_ = 0;
     uint32_t  version_ = 0;

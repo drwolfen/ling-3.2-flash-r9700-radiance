@@ -463,6 +463,70 @@ pub extern "C" fn rad_rust_ckpt_policy_held(
     }
 }
 
+/// Simulates `CheckpointPolicy::held` via a C `select` callback
+/// `select_cb(user_ctx, positions, n_pos, keep_out, keep_cap) -> n_keep`.
+#[no_mangle]
+pub extern "C" fn rad_rust_ckpt_policy_held_sim_cb(
+    ctx: i64,
+    interval: i64,
+    select_cb: extern "C" fn(
+        *mut std::ffi::c_void,
+        *const i64,
+        usize,
+        *mut i64,
+        usize,
+    ) -> usize,
+    user_ctx: *mut std::ffi::c_void,
+) -> i64 {
+    struct CbPolicy {
+        select_cb: extern "C" fn(
+            *mut std::ffi::c_void,
+            *const i64,
+            usize,
+            *mut i64,
+            usize,
+        ) -> usize,
+        user_ctx: *mut std::ffi::c_void,
+    }
+    impl CheckpointPolicy for CbPolicy {
+        fn name(&self) -> &'static str {
+            "cb"
+        }
+        fn select(&self, positions: &[i64], keep: &mut Vec<i64>) {
+            keep.clear();
+            if positions.is_empty() {
+                return;
+            }
+            keep.resize(positions.len(), 0);
+            let n = (self.select_cb)(
+                self.user_ctx,
+                positions.as_ptr(),
+                positions.len(),
+                keep.as_mut_ptr(),
+                keep.len(),
+            );
+            if n > keep.len() {
+                keep.resize(n, 0);
+                let n2 = (self.select_cb)(
+                    self.user_ctx,
+                    positions.as_ptr(),
+                    positions.len(),
+                    keep.as_mut_ptr(),
+                    keep.len(),
+                );
+                keep.truncate(n2);
+            } else {
+                keep.truncate(n);
+            }
+        }
+    }
+    let p = CbPolicy {
+        select_cb,
+        user_ctx,
+    };
+    checkpoint_policy_held_sim(&p, ctx, interval)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

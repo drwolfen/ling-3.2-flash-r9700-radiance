@@ -111,7 +111,7 @@ struct PleLayer {
     ActQ     a_embd{}, a_fed{};
 
     rad_kvgroup kv_tok = 0, kv_conv = 0;
-    rad_buf b_ids = 0, b_emb = 0, b_embd = 0, b_k = 0, b_v = 0, b_gv = 0, b_gvn = 0, b_out = 0;
+    rad_buf b_ids = 0, b_ids_dev = 0, b_emb = 0, b_embd = 0, b_k = 0, b_v = 0, b_gv = 0, b_gvn = 0, b_out = 0;
     rad_op  op_ids = 0, op_gather = 0, op_embd = 0;
     rad_op  op_gate = 0, op_conv = 0, op_add = 0;
     /* The draft passes' hint (hint_ids, hint_fetch), where a drafter and `ngram_hint` exist: the
@@ -329,13 +329,16 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
      * block (80 times for the key projection), so reading `e` from the host arena repeats link
      * traffic: at a 2048-token chunk the projections take about 3.0 and 0.9 ms from the host arena
      * versus 1.4 and 0.3 ms from VRAM. The copy is 10.5 MB per chunk, 5 KB per token at decode. */
-    b_embd = decl_b(b, nm.f("ple_emb_dev"), g.act_dtype, {g.max_tok, c.embed_dim});
+    b_ids_dev = decl_b(b, nm.f("ple_ids_dev"), RAD_I32, {(1 + kAheadChunks) * g.max_tok, c.heads},
+                       RAD_BUF_PERSIST);
+    b_embd = decl_b(b, nm.f("ple_emb_dev"), g.act_dtype, {g.max_tok, c.embed_dim},
+                    RAD_BUF_PERSIST);
     b_k   = decl_b(b, nm.f("ple_k"),   g.act_dtype, {g.max_tok, HN});
     b_v   = decl_b(b, nm.f("ple_v"),   g.act_dtype, {g.max_tok, g.n_embd});
     b_gv  = decl_b(b, nm.f("ple_gv"),  g.act_dtype, {g.max_tok, HN});
     b_gvn = decl_b(b, nm.f("ple_gvn"), g.act_dtype, {g.max_tok, HN});
     b_out = decl_b(b, nm.f("ple_out"), g.act_dtype, {g.max_tok, HN});
-    if (!b_ids || !b_emb || !b_embd || !b_k || !b_v || !b_gv || !b_gvn || !b_out)
+    if (!b_ids || !b_ids_dev || !b_emb || !b_embd || !b_k || !b_v || !b_gv || !b_gvn || !b_out)
         return RAD_E_INVAL;
 
     /* State slots come from RadKVGroupBatch::state_index, filled per group by the step batch, as in
@@ -489,6 +492,9 @@ inline void PleLayer::ids(RadCtx* c_, const RadBatch* batch) const {
     batch_split(batch, &D, &DT);
     const int64_t P = S - D;
 
+    const bool dev_gather = rad_op_domain(c_, op_gather) == RAD_DOMAIN_DEVICE;
+    const rad_buf id_buf = dev_gather ? b_ids_dev : b_ids;
+
     if (D > 0)
         RAD_ISSUE_N(c_, op_ids, DT,
                     praw(batch->token_ids, RAD_I32, DT), kv_cache(kv_tok, layer_),
@@ -497,7 +503,7 @@ inline void PleLayer::ids(RadCtx* c_, const RadBatch* batch) const {
                     praw(tk_idx, RAD_I32, D),
                     praw(batch->ctx_lens, RAD_I32, D),
                     praw(batch->num_accepted, RAD_I32, D),
-                    brows(b_ids, DT), RAD_NONE);
+                    brows(id_buf, DT), RAD_NONE);
     /* The prompt following the last prefill chunk is hashed in the same launch into the rows
      * after the step's (`tok` reaches A tokens past the step); the window left behind is the
      * step's alone. */
@@ -515,8 +521,8 @@ inline void PleLayer::ids(RadCtx* c_, const RadBatch* batch) const {
                         praw(tk_idx, RAD_I32, 1),
                         praw(p == 0 ? batch->ctx_lens : batch->positions + r0, RAD_I32, 1),
                         RAD_NONE,
-                        brows(b_ids, T),
-                        p == 1 && A > 0 ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
+                        brows(id_buf, T),
+                        p == 1 && A > 0 ? brow_slice(id_buf, T, A, c.heads) : RAD_NONE);
             if (p == 0) rad_ckpt_snap(c_, kv_tok, layer_);
         }
     } else if (P > 0)
@@ -527,8 +533,8 @@ inline void PleLayer::ids(RadCtx* c_, const RadBatch* batch) const {
                     praw(tk_idx ? tk_idx + D : nullptr, RAD_I32, P),
                     praw(batch->ctx_lens + D, RAD_I32, P),
                     RAD_NONE,
-                    brows(b_ids, T),
-                    A > 0 ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
+                    brows(id_buf, T),
+                    A > 0 ? brow_slice(id_buf, T, A, c.heads) : RAD_NONE);
 }
 
 /* The hint of a draft head's pass. The history pass ends at the token the verify chose and each
@@ -572,13 +578,17 @@ inline void PleLayer::step(RadCtx* c_, const RadBatch* batch) const {
     /* Operands are T rows (the gather derives its per-head rows from numel); the op's M band is
      * T * heads. The trailing operand is the following prompt's ids, which the gather's reader
      * prefetches for the next step. */
+    const bool dev_gather = rad_op_domain(c_, op_gather) == RAD_DOMAIN_DEVICE;
+    const rad_buf id_buf = dev_gather ? b_ids_dev : b_ids;
+    const rad_buf emb_dst = dev_gather ? b_embd : b_emb;
     const int64_t A = P > 0 ? ahead_rows(batch) : 0;
     RAD_ISSUE_N(c_, op_gather, T * c.heads,
-                brows(b_ids, T), RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),
-                brows(b_emb, T),
-                A > 0 ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
+                brows(id_buf, T), RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),
+                brows(emb_dst, T),
+                A > 0 ? brow_slice(id_buf, T, A, c.heads) : RAD_NONE);
 
-    RAD_ISSUE_N(c_, op_embd,  T, brows(b_emb, T), brows(b_embd, T));
+    if (!dev_gather)
+        RAD_ISSUE_N(c_, op_embd,  T, brows(b_emb, T), brows(b_embd, T));
     key.step(c_, a_embd, b_k, T, 0, T);
     value.step(c_, a_fed, b_v, T, 0, T);
 

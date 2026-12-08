@@ -2,6 +2,7 @@
 //! persistent row worker pool, stall diagnostics, and core utilities.
 #![allow(non_camel_case_types)]
 
+pub mod config;
 pub mod error;
 pub mod isa;
 pub mod numa;

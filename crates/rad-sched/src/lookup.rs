@@ -7,6 +7,7 @@ use crate::ngram::TokenSeq;
 use crate::step_cost::StepCost;
 
 /// Per-sequence survival estimates and pending proposal evaluation state.
+#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct LookupSeq {
     pub started: bool,
@@ -61,6 +62,20 @@ pub struct LookupGate {
 impl Default for LookupGate {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Clone for LookupGate {
+    fn clone(&self) -> Self {
+        Self {
+            max_depth: self.max_depth,
+            alpha: self.alpha,
+            cost: self.cost.clone(),
+            proposed: AtomicI64::new(self.proposed.load(Ordering::Relaxed)),
+            held: AtomicI64::new(self.held.load(Ordering::Relaxed)),
+            held_drafts: AtomicI64::new(self.held_drafts.load(Ordering::Relaxed)),
+            held_hits: AtomicI64::new(self.held_hits.load(Ordering::Relaxed)),
+        }
     }
 }
 
@@ -298,6 +313,185 @@ impl LookupGate {
     pub fn held_hits(&self) -> i64 {
         self.held_hits.load(Ordering::Relaxed)
     }
+}
+
+// ------------------------------------------------------------------ C ABI
+
+#[no_mangle]
+pub extern "C" fn rad_rust_lookup_new() -> *mut LookupGate {
+    Box::into_raw(Box::new(LookupGate::new()))
+}
+
+/// # Safety
+/// `g` must be null or returned by `rad_rust_lookup_new` / `rad_rust_lookup_clone`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_free(g: *mut LookupGate) {
+    if !g.is_null() {
+        drop(Box::from_raw(g));
+    }
+}
+
+/// # Safety
+/// `g` must be null or a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_clone(g: *const LookupGate) -> *mut LookupGate {
+    if g.is_null() {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new((*g).clone()))
+}
+
+/// # Safety
+/// `g` must be a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_configure(g: *mut LookupGate, max_depth: i32) {
+    if let Some(gate) = g.as_mut() {
+        gate.configure(max_depth);
+    }
+}
+
+/// # Safety
+/// `g` must be null or a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_max_depth(g: *const LookupGate) -> i32 {
+    g.as_ref().map_or(0, LookupGate::max_depth)
+}
+
+/// # Safety
+/// `g` and `q` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_expect(
+    g: *const LookupGate,
+    q: *mut LookupSeq,
+    cls: i32,
+    k: i32,
+) -> f64 {
+    match (g.as_ref(), q.as_mut()) {
+        (Some(gate), Some(seq)) => gate.expect(seq, cls, k),
+        _ => 0.0,
+    }
+}
+
+/// # Safety
+/// `g` and `q` must be valid; `prop` must point to `n` elements when `n > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_offer(
+    g: *const LookupGate,
+    q: *mut LookupSeq,
+    pos: i64,
+    prop: *const i32,
+    n: i32,
+    match_len: i32,
+) {
+    let (Some(gate), Some(seq)) = (g.as_ref(), q.as_mut()) else {
+        return;
+    };
+    let prop_slice = if n <= 0 || prop.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(prop, n as usize)
+    };
+    gate.offer(seq, pos, prop_slice, n, match_len);
+}
+
+/// # Safety
+/// `g` and `q` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_held(g: *const LookupGate, q: *mut LookupSeq, n: i32) {
+    if let (Some(gate), Some(seq)) = (g.as_ref(), q.as_mut()) {
+        gate.held(seq, n);
+    }
+}
+
+/// # Safety
+/// `g` and `q` must be valid; `a` (`na`) and `b` (`nb`) must be valid slices when non-empty.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_advance(
+    g: *const LookupGate,
+    q: *mut LookupSeq,
+    a: *const i32,
+    na: i64,
+    b: *const i32,
+    nb: i64,
+) {
+    let (Some(gate), Some(seq)) = (g.as_ref(), q.as_mut()) else {
+        return;
+    };
+    let sa = if na > 0 && !a.is_null() {
+        std::slice::from_raw_parts(a, na as usize)
+    } else {
+        &[]
+    };
+    let sb = if nb > 0 && !b.is_null() {
+        std::slice::from_raw_parts(b, nb as usize)
+    } else {
+        &[]
+    };
+    gate.advance(seq, &TokenSeq::new(sa, sb));
+}
+
+/// # Safety
+/// `g` must be null or a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_pays(
+    g: *const LookupGate,
+    gain: f64,
+    k: i32,
+    rows: i64,
+    tokens: f64,
+) -> bool {
+    g.as_ref().is_some_and(|gate| gate.pays(gain, k, rows, tokens))
+}
+
+/// # Safety
+/// `g` must be a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_step_time(g: *mut LookupGate, rows: i64, ms: f64) {
+    if let Some(gate) = g.as_mut() {
+        gate.step_time(rows, ms);
+    }
+}
+
+/// # Safety
+/// `g` must be null or a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_step_cost(g: *const LookupGate, rows: i64) -> f64 {
+    g.as_ref().map_or(0.0, |gate| gate.step_cost(rows))
+}
+
+/// # Safety
+/// `g` must be null or a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_cost_samples(g: *const LookupGate, rows: i64) -> i64 {
+    g.as_ref().map_or(0, |gate| gate.cost_samples(rows))
+}
+
+/// # Safety
+/// `g` must be null or a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_proposed(g: *const LookupGate) -> i64 {
+    g.as_ref().map_or(0, LookupGate::proposed)
+}
+
+/// # Safety
+/// `g` must be null or a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_held_count(g: *const LookupGate) -> i64 {
+    g.as_ref().map_or(0, LookupGate::held_count)
+}
+
+/// # Safety
+/// `g` must be null or a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_held_drafts(g: *const LookupGate) -> i64 {
+    g.as_ref().map_or(0, LookupGate::held_drafts)
+}
+
+/// # Safety
+/// `g` must be null or a valid `LookupGate` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_lookup_held_hits(g: *const LookupGate) -> i64 {
+    g.as_ref().map_or(0, LookupGate::held_hits)
 }
 
 #[cfg(test)]

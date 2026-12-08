@@ -2,9 +2,7 @@
 #include "util/stallwatch.h"
 
 #include "rad_internal.h"
-#ifdef RAD_WITH_RUST
 #include "rad_rust_ffi.h"
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -35,46 +33,6 @@ std::string read_first_line(const std::string& path) {
     return s;
 }
 
-#ifndef RAD_WITH_RUST
-/* KFD ioctl numbers (type 'K') from <linux/kfd_ioctl.h>, listed by number because the build's
- * header can be older than the running driver. */
-const char* kfd_ioctl_name(unsigned nr) {
-    static const char* const k[] = {
-        nullptr, "GET_VERSION", "CREATE_QUEUE", "DESTROY_QUEUE", "SET_MEMORY_POLICY",
-        "GET_CLOCK_COUNTERS", "GET_PROCESS_APERTURES", "UPDATE_QUEUE", "CREATE_EVENT",
-        "DESTROY_EVENT", "SET_EVENT", "RESET_EVENT", "WAIT_EVENTS", "DBG_REGISTER",
-        "DBG_UNREGISTER", "DBG_ADDRESS_WATCH", "DBG_WAVE_CONTROL", "SET_SCRATCH_BACKING_VA",
-        "GET_TILE_CONFIG", "SET_TRAP_HANDLER", "GET_PROCESS_APERTURES_NEW", "ACQUIRE_VM",
-        "ALLOC_MEMORY_OF_GPU", "FREE_MEMORY_OF_GPU", "MAP_MEMORY_TO_GPU", "UNMAP_MEMORY_FROM_GPU",
-        "SET_CU_MASK", "GET_QUEUE_WAVE_STATE", "GET_DMABUF_INFO", "IMPORT_DMABUF",
-        "ALLOC_QUEUE_GWS", "SMI_EVENTS", "SVM", "SET_XNACK_MODE", "CRIU_OP", "AVAILABLE_MEMORY",
-        "EXPORT_DMABUF", "RUNTIME_ENABLE", "DBG_TRAP", "CREATE_PROCESS", "PROFILER",
-    };
-    return nr < sizeof k / sizeof k[0] ? k[nr] : nullptr;
-}
-
-/* The system calls a waiting thread is found in, by their x86-64 numbers. */
-const char* syscall_name(long nr) {
-#if defined(__x86_64__)
-    switch (nr) {
-        case 0: return "read";         case 1: return "write";       case 2: return "open";
-        case 3: return "close";        case 4: return "stat";        case 7: return "poll";
-        case 9: return "mmap";         case 10: return "mprotect";   case 11: return "munmap";
-        case 16: return "ioctl";       case 17: return "pread64";    case 18: return "pwrite64";
-        case 23: return "select";      case 28: return "madvise";    case 35: return "nanosleep";
-        case 61: return "wait4";       case 149: return "mlock";     case 202: return "futex";
-        case 230: return "clock_nanosleep";                          case 232: return "epoll_wait";
-        case 237: return "mbind";      case 257: return "openat";    case 262: return "newfstatat";
-        case 270: return "pselect6";   case 271: return "ppoll";     case 281: return "epoll_pwait";
-        case 332: return "statx";      case 426: return "io_uring_enter"; case 437: return "openat2";
-        default: return nullptr;
-    }
-#else
-    (void)nr;
-    return nullptr;
-#endif
-}
-#endif
 
 bool is_ioctl(long nr) { return nr == SYS_ioctl; }
 
@@ -109,27 +67,6 @@ void install_stack_handler() {
     });
 }
 
-#ifndef RAD_WITH_RUST
-std::string stack_of(pid_t tid) {
-    install_stack_handler();
-    g_have.store(0, std::memory_order_relaxed);
-    g_want_tid.store(tid, std::memory_order_release);
-    if (syscall(SYS_tgkill, getpid(), tid, stack_signal()) != 0) {
-        g_want_tid.store(0);
-        return "the thread could not be signalled";
-    }
-    for (int i = 0; i < 200 && !g_have.load(std::memory_order_acquire); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    g_want_tid.store(0, std::memory_order_release);
-    if (!g_have.load(std::memory_order_acquire))
-        return "no stack: the thread did not take the signal within 2 s";
-    std::string s;
-    /* Frame 0 and 1 are the handler and the signal trampoline. */
-    for (int i = 2; i < g_n_frames; ++i)
-        s += (s.empty() ? "" : " ") + stall_module_offset((uintptr_t)g_frames[i]);
-    return s;
-}
-#endif
 
 }  /* namespace */
 
@@ -165,7 +102,6 @@ std::string stall_module_offset(uintptr_t addr) {
 }
 
 std::string stall_decode_syscall(const std::string& line) {
-#ifdef RAD_WITH_RUST
     std::string buf(512, '\0');
     const size_t need = rad_rust_stall_decode_syscall(line.c_str(), buf.data(), buf.size());
     if (need >= buf.size()) {
@@ -174,42 +110,9 @@ std::string stall_decode_syscall(const std::string& line) {
     }
     buf.resize(need);
     return buf;
-#else
-    if (line.empty()) return "unknown";
-    if (line == "running") return "running";
-    std::istringstream in(line);
-    long nr = 0;
-    if (!(in >> nr)) return "unknown";
-    if (nr < 0) return "not in a system call";
-    std::vector<unsigned long> a;
-    std::string w;
-    while (in >> w) a.push_back(std::strtoul(w.c_str(), nullptr, 16));
-    /* Six arguments, then the stack pointer and the program counter. */
-    const unsigned long pc = a.size() >= 8 ? a[7] : 0;
-    std::string s;
-    if (is_ioctl(nr) && a.size() >= 2) {
-        const long fd = (long)a[0];
-        const unsigned long req = a[1];
-        char target[256] = "";
-        const ssize_t n = readlink(fmt("/proc/self/fd/%ld", fd).c_str(), target, sizeof target - 1);
-        if (n > 0) target[n] = 0; else std::snprintf(target, sizeof target, "fd %ld", fd);
-        const unsigned type = (unsigned)((req >> 8) & 0xff), num = (unsigned)(req & 0xff);
-        const char* kfd = type == 'K' ? kfd_ioctl_name(num) : nullptr;
-        s = kfd ? fmt("ioctl(%s, AMDKFD_IOC_%s)", target, kfd)
-                : fmt("ioctl(%s, request 0x%lx: type '%c' number 0x%x)", target, req,
-                      type >= 0x20 && type < 0x7f ? (char)type : '?', num);
-    } else if (const char* name = syscall_name(nr)) {
-        s = name;
-    } else {
-        s = fmt("system call %ld", nr);
-    }
-    if (pc) s += ", called from " + stall_module_offset(pc);
-    return s;
-#endif
 }
 
 std::string stall_describe_thread(pid_t tid, bool stack) {
-#ifdef RAD_WITH_RUST
     std::string buf(2048, '\0');
     const size_t need = rad_rust_stall_describe_thread((int32_t)tid, stack ? 1 : 0, buf.data(), buf.size());
     if (need >= buf.size()) {
@@ -218,26 +121,6 @@ std::string stall_describe_thread(pid_t tid, bool stack) {
     }
     buf.resize(need);
     return buf;
-#else
-    const std::string dir = fmt("/proc/self/task/%d/", (int)tid);
-    const std::string stat = read_first_line(dir + "stat");
-    /* The state is the field after the parenthesised name, which may itself hold spaces. */
-    char state = '?';
-    const size_t rp = stat.rfind(')');
-    if (rp != std::string::npos && rp + 2 < stat.size()) state = stat[rp + 2];
-    const std::string wchan = read_first_line(dir + "wchan");
-    const std::string sc = read_first_line(dir + "syscall");
-    std::string s = fmt("tid %d (%s), state %c", (int)tid, read_first_line(dir + "comm").c_str(),
-                        state);
-    if (!wchan.empty() && wchan != "0") s += ", waiting in the kernel at " + wchan;
-    s += ", " + stall_decode_syscall(sc);
-    long nr = -1;
-    std::sscanf(sc.c_str(), "%ld", &nr);
-    /* A thread in a driver call is not signalled: the call already says where it waits, and the
-     * signal could end the wait early instead of restarting it. */
-    if (stack && !is_ioctl(nr) && state != 'D') s += "\n    stack: " + stack_of(tid);
-    return s;
-#endif
 }
 
 struct StallWatch::Impl {

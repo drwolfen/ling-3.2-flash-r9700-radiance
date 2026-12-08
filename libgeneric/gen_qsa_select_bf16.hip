@@ -99,13 +99,13 @@ __device__ __forceinline__ void bin_suffix(const uint32_t* hist, uint32_t* suf, 
         x = gen_wave_suffix_u32(hist[t], lane);
         if (lane == 0) wt[wave] = x;
     }
-    __syncthreads();
+    gen_lds_barrier();
     if (t < kBins) {
         uint32_t above = 0;
         for (int w = wave + 1; w < kBins / kWave; ++w) above += wt[w];
         suf[t] = x + above;
     }
-    __syncthreads();
+    gen_lds_barrier();
 }
 
 /* Sum of the wave counts before this wave, and the total, from `wsum` (published before a
@@ -136,7 +136,7 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
 
     __shared__ uint32_t hist[kBins];
     __shared__ uint32_t suf[kBins];
-    __shared__ uint32_t wsum[kWaves];
+    __shared__ uint32_t wsum[2 * kWaves];
     __shared__ uint32_t sh_T, sh_need, sh_out;
     __shared__ int      sh_seq;
     GEN_DYN_LDS(uint32_t, sh_key);         /* `cap` keys, or nothing when the gate said no */
@@ -146,10 +146,10 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
     const int lane = t & (kWave - 1), wave = t >> 5;
 
     if (t == 0) sh_seq = 0;
-    __syncthreads();
+    gen_lds_barrier();
     for (int i = t; i < nseq; i += kThreads)
         if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-    __syncthreads();
+    gen_lds_barrier();
     const int seq = sh_seq;
     const int p   = pos ? pos[m] : 0;
     const int own = (p + 1) / ratio;            /* blocks entirely in THIS query's past */
@@ -167,7 +167,7 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
             const int b = b0 + t;
             if (b < n) sh_key[b] = keyof<Signed>(sc[b], tb[b]);
         }
-        __syncthreads();
+        gen_lds_barrier();
     }
 
     /* ---- the threshold: T is the exact key of the topk-th largest and `need` how many entries
@@ -177,14 +177,14 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
         uint32_t fixed = 0, want = (uint32_t)topk;
         for (int shift = 24; shift >= 0; shift -= 8) {
             for (int i = t; i < kBins; i += kThreads) hist[i] = 0;
-            __syncthreads();
+            gen_lds_barrier();
             const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
             for (int b = t; b < n; b += kThreads) {
                 const uint32_t k = cached ? sh_key[b] : keyof<Signed>(sc[b], tb[b]);
                 if (k != 0u && (k & mask) == (fixed & mask))
                     atomicAdd(&hist[(k >> shift) & 255u], 1u);
             }
-            __syncthreads();
+            gen_lds_barrier();
             /* ---- the digit: the largest bin whose suffix sum reaches `want`, found by a parallel
              * suffix scan instead of a serial walk from bin 255 (real scores occupy a few adjacent
              * exponents, so the walk mostly crosses empty bins). About a third faster at decode,
@@ -194,7 +194,7 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
              * bin. The t == 0 preset covers fewer live keys than `want` (enough padding). */
             bin_suffix<kThreads>(hist, suf, wsum);
             if (t == 0) { sh_T = fixed; sh_need = want - suf[0]; }
-            __syncthreads();
+            gen_lds_barrier();
             {
                 const uint32_t after = (t + 1 < kBins) ? suf[t + 1] : 0u;
                 if (suf[t] >= want && after < want) {
@@ -202,7 +202,7 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
                     sh_need = want - after;
                 }
             }
-            __syncthreads();
+            gen_lds_barrier();
             /* topk or fewer live keys: every one is taken, in block order, as libref takes them,
              * and T = 0 says so. Only the first digit counts every live key (a later one counts
              * one bin, which holds at least `want`, often exactly), and no later digit may run:
@@ -215,9 +215,9 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
         }
         T = fixed; need = want;
     }
-    __syncthreads();
+    gen_lds_barrier();
     if (t == 0) sh_out = 0;
-    __syncthreads();
+    gen_lds_barrier();
 
     /* ---- the emit. Entries strictly above the threshold are always in; entries equal to it are
      * in while slots remain, lowest block index first. Slots come from a workgroup prefix count,
@@ -231,20 +231,19 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
         const bool eq = k != 0u && n > topk && k == T;
 
         /* High entries take slots from the running output count, ties from the count of ties
-         * already taken. */
+         * already taken; pack both per-wave counts into wsum[2*kWaves] behind one barrier. */
         const unsigned long long mh = __ballot(hi), me = __ballot(eq);
         const uint32_t rh = (uint32_t)__popcll(mh & ((1ull << lane) - 1ull));
         const uint32_t re = (uint32_t)__popcll(me & ((1ull << lane) - 1ull));
-        if (lane == 0) wsum[wave] = (uint32_t)__popcll(mh);
-        __syncthreads();
-        uint32_t before_h, tot_h;
-        counts_before<kWaves>(wsum, lane, wave, &before_h, &tot_h);
+        if (lane == 0) {
+            wsum[wave]          = (uint32_t)__popcll(mh);
+            wsum[kWaves + wave] = (uint32_t)__popcll(me);
+        }
+        gen_lds_barrier();
+        uint32_t before_h, tot_h, before_e, tot_e;
+        counts_before<kWaves>(wsum,          lane, wave, &before_h, &tot_h);
+        counts_before<kWaves>(wsum + kWaves, lane, wave, &before_e, &tot_e);
         const uint32_t base_h = sh_out + before_h;
-        __syncthreads();
-        if (lane == 0) wsum[wave] = (uint32_t)__popcll(me);
-        __syncthreads();
-        uint32_t before_e, tot_e;
-        counts_before<kWaves>(wsum, lane, wave, &before_e, &tot_e);
         const uint32_t base_e = taken_eq + before_e;
 
         if (hi) {
@@ -258,10 +257,10 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
                 ou[slot] = tb[b];
             }
         }
-        __syncthreads();
+        gen_lds_barrier();
         if (t == 0) sh_out += tot_h;
         taken_eq += tot_e;
-        __syncthreads();
+        gen_lds_barrier();
     }
 
     /* ---- the partial page, appended last. bt[n] is the page the query lives in, present exactly

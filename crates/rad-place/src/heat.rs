@@ -1487,6 +1487,215 @@ pub unsafe extern "C" fn rad_rust_heat_admit_hot(h: *const c_void, unit: i32) ->
     unsafe { &*h.cast::<HeatEngine>() }.admit_hot(unit)
 }
 
+/// Deep-clones an opaque `HeatEngine` handle (returning null if `h` is null).
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_clone(h: *const c_void) -> *mut c_void {
+    if h.is_null() {
+        return std::ptr::null_mut();
+    }
+    let cloned = unsafe { &*h.cast::<HeatEngine>() }.clone();
+    Box::into_raw(Box::new(cloned)).cast::<c_void>()
+}
+
+/// Returns whether dynamic heat placement is enabled.
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_enabled(h: *const c_void) -> bool {
+    !h.is_null() && unsafe { &*h.cast::<HeatEngine>() }.enabled()
+}
+
+/// Credits a sparse routing histogram (`experts`, optional `counts`) on `layer`.
+///
+/// # Safety
+/// `h` must be valid; `experts` (and `counts` if non-null) must point to `n` elements when `n > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_observe_ids(
+    h: *mut c_void,
+    layer: i32,
+    experts: *const i32,
+    counts: *const i32,
+    n: i32,
+) {
+    if h.is_null() || n < 0 || (n > 0 && experts.is_null()) {
+        return;
+    }
+    let eng = unsafe { &mut *h.cast::<HeatEngine>() };
+    let exp_slice = if n == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(experts, n as usize) }
+    };
+    let cnt_slice = if n == 0 || counts.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts(counts, n as usize) })
+    };
+    eng.observe_ids(layer, exp_slice, cnt_slice);
+}
+
+/// Marks whether a non-movable hot-cache unit may be evicted as a demotion victim.
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_set_evictable(
+    h: *mut c_void,
+    unit: i32,
+    evictable: bool,
+) {
+    if !h.is_null() {
+        unsafe { &mut *h.cast::<HeatEngine>() }.set_evictable(unit, evictable);
+    }
+}
+
+/// Overrides whether a unit can participate in promotions/demotions.
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_set_movable(h: *mut c_void, unit: i32, movable: bool) {
+    if !h.is_null() {
+        unsafe { &mut *h.cast::<HeatEngine>() }.set_movable(unit, movable);
+    }
+}
+
+/// Returns `unit`'s current tier (`0..=4`).
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_tier(h: *const c_void, unit: i32) -> i32 {
+    if h.is_null() {
+        return Tier::VRAM as i32;
+    }
+    unsafe { &*h.cast::<HeatEngine>() }.tier(unit) as i32
+}
+
+/// Lock-free atomic read of `unit`'s published tier (`0..=4`) safe from observer threads.
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle whose `init` is not concurrently running.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_tier_published(h: *const c_void, unit: i32) -> i32 {
+    if h.is_null() || unit < 0 {
+        return Tier::VRAM as i32;
+    }
+    let ptr = h.cast::<HeatEngine>();
+    let mirror = unsafe { &*std::ptr::addr_of!((*ptr).tier_pub_) };
+    let u = unit as usize;
+    if u >= mirror.len() {
+        return Tier::VRAM as i32;
+    }
+    Tier::from_u8(mirror.get(u)) as i32
+}
+
+/// Returns whether `unit` is currently marked busy in flight.
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_busy(h: *const c_void, unit: i32) -> bool {
+    !h.is_null() && unsafe { &*h.cast::<HeatEngine>() }.busy(unit)
+}
+
+/// Returns whether `unit` is marked evictable.
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_evictable(h: *const c_void, unit: i32) -> bool {
+    !h.is_null() && unsafe { &*h.cast::<HeatEngine>() }.evictable(unit)
+}
+
+/// Returns `unit`'s current heat value.
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_heat(h: *const c_void, unit: i32) -> f32 {
+    if h.is_null() {
+        return 0.0;
+    }
+    unsafe { &*h.cast::<HeatEngine>() }.heat(unit)
+}
+
+/// Returns resident unit count in `unit`'s layer.
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_layer_residents(h: *const c_void, unit: i32) -> i32 {
+    if h.is_null() {
+        return 0;
+    }
+    unsafe { &*h.cast::<HeatEngine>() }.layer_residents(unit)
+}
+
+/// Picks the best single swap pair without marking units busy.
+///
+/// # Safety
+/// `h` and `out` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_pick(h: *const c_void, out: *mut Swap) -> bool {
+    if h.is_null() || out.is_null() {
+        return false;
+    }
+    let mut sw = Swap::default();
+    if unsafe { &*h.cast::<HeatEngine>() }.pick(&mut sw) {
+        unsafe { *out = sw };
+        true
+    } else {
+        false
+    }
+}
+
+/// Proposes all swaps for the current step and delivers them via `cb(ctx, ptr, len)`.
+///
+/// # Safety
+/// `h` must be a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_step_cb(
+    h: *mut c_void,
+    cb: extern "C" fn(*mut c_void, *const Swap, usize),
+    ctx: *mut c_void,
+) -> i32 {
+    if h.is_null() {
+        return RAD_E_INVAL;
+    }
+    let eng = unsafe { &mut *h.cast::<HeatEngine>() };
+    let mut swaps = Vec::new();
+    let rc = eng.step(&mut swaps);
+    if rc == RAD_OK {
+        cb(ctx, swaps.as_ptr(), swaps.len());
+    }
+    rc
+}
+
+/// Renders the exit banner report via `cb(ctx, ptr, len)`.
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_report(
+    h: *const c_void,
+    cb: extern "C" fn(*mut c_void, *const u8, usize),
+    ctx: *mut c_void,
+) {
+    let text = if h.is_null() {
+        "heat engine: off (static placement); residency and therefore the summation \
+         order are fixed for the run\n"
+            .to_string()
+    } else {
+        unsafe { &*h.cast::<HeatEngine>() }.report()
+    };
+    cb(ctx, text.as_ptr(), text.len());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

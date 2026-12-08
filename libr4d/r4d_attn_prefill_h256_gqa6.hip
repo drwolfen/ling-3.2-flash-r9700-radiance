@@ -380,7 +380,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                         const uint2 cw = *(const uint2*)(base + VOFF + o * 8);
                         v4c[r][2 * j]     = cw.x;
                         v4c[r][2 * j + 1] = cw.y;
-                        sc[j]             = *(const uint16_t*)(base + VSOFF);
+                        sc[j]             = ldg_u16((const uint16_t*)(base + VSOFF));
                     } else {
                         // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
@@ -497,7 +497,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     } else {
                         kreg[p] = make_uint4(*(const uint32_t*)(rp + ch * 4), 0, 0, 0);
                     }
-                    ksc8[p] = *(const uint16_t*)(rp + KSOFF);
+                    ksc8[p] = ldg_u16((const uint16_t*)(rp + KSOFF));
                 } else if (I8) {
                     // i8: the chunk's codes (sixteen, or eight without the wide fetch) and the
                     // key's scale.
@@ -508,7 +508,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                         const uint2 r = *(const uint2*)(rp + ch * 8);
                         kreg[p] = make_uint4(r.x, r.y, 0, 0);
                     }
-                    ksc8[p] = *(const uint16_t*)(rp + KSOFF);
+                    ksc8[p] = ldg_u16((const uint16_t*)(rp + KSOFF));
                 } else if (K6) {
                     // k6_v4: the chunk's sixteen low nibbles, its high-bit word, its group's scale.
                     const uint8_t* rp = (const uint8_t*)a.kv + o;

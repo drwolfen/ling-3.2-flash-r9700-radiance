@@ -1,166 +1,84 @@
 /* recipe.cpp -- see recipe.h. */
 #include "recipe.h"
 #include "../plugin/registry.h"
-#ifdef RAD_WITH_RUST
+#include "format_rust_ffi.h"
 #include "rad_rust_ffi.h"
-#endif
 
-#include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
 
 namespace rad {
 
-std::string RecipeRule::options_text() const {
-    std::vector<std::pair<std::string, std::string>> o = options;
-    std::sort(o.begin(), o.end());
-    std::string s;
-    for (const auto& [k, v] : o) {
-        if (!s.empty()) s += ',';
-        s += k + "=" + v;
-    }
-    return s;
-}
-
-bool recipe_glob(const char* p, const char* n) {
-#ifdef RAD_WITH_RUST
-    return rad_rust_recipe_glob(p, n);
-#else
-    /* Iterative, with one backtrack point: the last `*` and where it was tried from. */
-    const char *star = nullptr, *retry = nullptr;
-    while (*n) {
-        if (*p == '*') { star = p++; retry = n; continue; }
-        if (*p && (*p == '?' || *p == *n)) { ++p; ++n; continue; }
-        if (!star) return false;
-        p = star + 1;
-        n = ++retry;
-    }
-    while (*p == '*') ++p;
-    return *p == 0;
-#endif
-}
-
 namespace {
 
-/* Expand `$NAME` and `${NAME}` from the environment. An unset name is refused rather than
- * expanded to empty (e.g. an empty calibration directory). */
-bool expand(const std::string& in, std::string* out, std::string* why) {
-    out->clear();
-    for (size_t i = 0; i < in.size(); ++i) {
-        if (in[i] != '$') { out->push_back(in[i]); continue; }
-        size_t b = i + 1, e;
-        const bool braced = b < in.size() && in[b] == '{';
-        if (braced) {
-            e = in.find('}', ++b);
-            if (e == std::string::npos) { *why = "an unclosed ${ in '" + in + "'"; return false; }
-        } else {
-            e = b;
-            while (e < in.size() && (std::isalnum((unsigned char)in[e]) || in[e] == '_')) ++e;
-        }
-        const std::string name = in.substr(b, e - b);
-        if (name.empty()) { *why = "a bare $ in '" + in + "'"; return false; }
-        const char* v = std::getenv(name.c_str());
-        if (!v) { *why = "$" + name + " is not set"; return false; }
-        out->append(v);
-        i = braced ? e : e - 1;
-    }
-    return true;
+void collect_bytes(void* ctx, const uint8_t* ptr, size_t len) {
+    static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(ptr), len);
 }
 
-bool add_option(RecipeRule* r, const std::string& kv, std::string* why) {
-    const size_t eq = kv.find('=');
-    if (eq == std::string::npos || eq == 0) {
-        *why = "'" + kv + "' is not key=value";
-        return false;
+void collect_rule(void* ctx,
+                  const uint8_t* pattern, size_t pattern_len,
+                  const uint8_t* quantizer, size_t quantizer_len,
+                  const uint8_t* origin, size_t origin_len,
+                  const uint8_t* const* opt_keys, const size_t* opt_key_lens,
+                  const uint8_t* const* opt_vals, const size_t* opt_val_lens,
+                  size_t n_opts) {
+    auto* rules = static_cast<std::vector<RecipeRule>*>(ctx);
+    RecipeRule r;
+    r.pattern.assign(reinterpret_cast<const char*>(pattern), pattern_len);
+    r.quantizer.assign(reinterpret_cast<const char*>(quantizer), quantizer_len);
+    r.origin.assign(reinterpret_cast<const char*>(origin), origin_len);
+    r.options.reserve(n_opts);
+    for (size_t i = 0; i < n_opts; ++i) {
+        r.options.emplace_back(
+            std::string(reinterpret_cast<const char*>(opt_keys[i]), opt_key_lens[i]),
+            std::string(reinterpret_cast<const char*>(opt_vals[i]), opt_val_lens[i]));
     }
-    std::string v;
-    if (!expand(kv.substr(eq + 1), &v, why)) return false;
-    for (const auto& o : r->options)
-        if (o.first == kv.substr(0, eq)) {
-            *why = "option '" + o.first + "' given twice";
-            return false;
-        }
-    r->options.emplace_back(kv.substr(0, eq), v);
-    return true;
+    rules->push_back(std::move(r));
 }
 
 }  /* namespace */
 
-int Recipe::add_text(const std::string& text, const std::string& origin, std::string* why) {
-    size_t at = 0;
-    int line = 0;
-    while (at <= text.size()) {
-        size_t nl = text.find('\n', at);
-        if (nl == std::string::npos) nl = text.size();
-        std::string l = text.substr(at, nl - at);
-        at = nl + 1;
-        ++line;
-        const size_t hash = l.find('#');
-        if (hash != std::string::npos) l.resize(hash);
-        std::vector<std::string> words;
-        size_t i = 0;
-        while (i < l.size()) {
-            while (i < l.size() && std::isspace((unsigned char)l[i])) ++i;
-            const size_t s = i;
-            while (i < l.size() && !std::isspace((unsigned char)l[i])) ++i;
-            if (i > s) words.push_back(l.substr(s, i - s));
-        }
-        if (words.empty()) continue;
-        const std::string where = origin + ":" + std::to_string(line);
-        if (words.size() < 2) {
-            if (why) *why = where + ": a rule is PATTERN QUANTISER [key=value ...]";
-            return RAD_E_FORMAT;
-        }
-        RecipeRule r;
-        r.pattern = words[0];
-        r.quantizer = words[1];
-        r.origin = where;
-        for (size_t k = 2; k < words.size(); ++k) {
-            std::string w;
-            if (!add_option(&r, words[k], &w)) {
-                if (why) *why = where + ": " + w;
-                return RAD_E_FORMAT;
-            }
-        }
-        rules_.push_back(std::move(r));
+std::string RecipeRule::options_text() const {
+    std::vector<const uint8_t*> ks, vs;
+    std::vector<size_t> kls, vls;
+    ks.reserve(options.size());
+    kls.reserve(options.size());
+    vs.reserve(options.size());
+    vls.reserve(options.size());
+    for (const auto& [k, v] : options) {
+        ks.push_back(reinterpret_cast<const uint8_t*>(k.data()));
+        kls.push_back(k.size());
+        vs.push_back(reinterpret_cast<const uint8_t*>(v.data()));
+        vls.push_back(v.size());
     }
-    return RAD_OK;
+    std::string out;
+    rad_rust_recipe_options_text(ks.data(), kls.data(), vs.data(), vls.data(), options.size(),
+                                 collect_bytes, &out);
+    return out;
+}
+
+bool recipe_glob(const char* p, const char* n) {
+    return rad_rust_recipe_glob(p, n);
+}
+
+int Recipe::add_text(const std::string& text, const std::string& origin, std::string* why) {
+    uint8_t err[1024] = {0};
+    const int32_t rc = rad_rust_recipe_parse_text(
+        reinterpret_cast<const uint8_t*>(text.data()), text.size(),
+        reinterpret_cast<const uint8_t*>(origin.data()), origin.size(),
+        collect_rule, &rules_, err, sizeof err);
+    if (rc != RAD_OK && why && err[0]) *why = reinterpret_cast<const char*>(err);
+    return (int)rc;
 }
 
 int Recipe::add_flag(const std::string& spec, std::string* why) {
-    const size_t eq = spec.find('=');
-    if (eq == std::string::npos || eq == 0) {
-        if (why) *why = "--quant '" + spec + "': PATTERN=QUANTISER[:key=value,...]";
-        return RAD_E_FORMAT;
-    }
-    RecipeRule r;
-    r.pattern = spec.substr(0, eq);
-    r.origin = "--quant";
-    const std::string rest = spec.substr(eq + 1);
-    const size_t colon = rest.find(':');
-    r.quantizer = rest.substr(0, colon);
-    if (r.quantizer.empty()) {
-        if (why) *why = "--quant '" + spec + "' names no quantiser";
-        return RAD_E_FORMAT;
-    }
-    if (colon != std::string::npos) {
-        const std::string opts = rest.substr(colon + 1);
-        size_t at = 0;
-        while (at <= opts.size()) {
-            size_t c = opts.find(',', at);
-            if (c == std::string::npos) c = opts.size();
-            std::string w;
-            if (c > at && !add_option(&r, opts.substr(at, c - at), &w)) {
-                if (why) *why = "--quant '" + spec + "': " + w;
-                return RAD_E_FORMAT;
-            }
-            at = c + 1;
-        }
-    }
-    rules_.push_back(std::move(r));
-    return RAD_OK;
+    uint8_t err[1024] = {0};
+    const int32_t rc = rad_rust_recipe_parse_flag(
+        reinterpret_cast<const uint8_t*>(spec.data()), spec.size(),
+        collect_rule, &rules_, err, sizeof err);
+    if (rc != RAD_OK && why && err[0]) *why = reinterpret_cast<const char*>(err);
+    return (int)rc;
 }
 
 const RecipeRule* Recipe::match(const std::string& name) const {
@@ -230,13 +148,31 @@ int CompiledRule::build(const RecipeRule& r, const Registry& reg, std::string* w
 }
 
 std::string Recipe::text() const {
-    std::string s;
+    std::vector<const uint8_t*> ps, qs, oks, ovs;
+    std::vector<size_t> pls, qls, ocs, okls, ovls;
+    ps.reserve(rules_.size());
+    pls.reserve(rules_.size());
+    qs.reserve(rules_.size());
+    qls.reserve(rules_.size());
+    ocs.reserve(rules_.size());
     for (const RecipeRule& r : rules_) {
-        s += r.pattern + " " + r.quantizer;
-        for (const auto& [k, v] : r.options) s += " " + k + "=" + v;
-        s += "\n";
+        ps.push_back(reinterpret_cast<const uint8_t*>(r.pattern.data()));
+        pls.push_back(r.pattern.size());
+        qs.push_back(reinterpret_cast<const uint8_t*>(r.quantizer.data()));
+        qls.push_back(r.quantizer.size());
+        ocs.push_back(r.options.size());
+        for (const auto& [k, v] : r.options) {
+            oks.push_back(reinterpret_cast<const uint8_t*>(k.data()));
+            okls.push_back(k.size());
+            ovs.push_back(reinterpret_cast<const uint8_t*>(v.data()));
+            ovls.push_back(v.size());
+        }
     }
-    return s;
+    std::string out;
+    rad_rust_recipe_format_text(ps.data(), pls.data(), qs.data(), qls.data(), ocs.data(),
+                                oks.data(), okls.data(), ovs.data(), ovls.data(),
+                                rules_.size(), collect_bytes, &out);
+    return out;
 }
 
 }  /* namespace rad */

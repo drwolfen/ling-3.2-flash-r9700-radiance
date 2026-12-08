@@ -1,10 +1,13 @@
 /* pools.cpp -- see pools.h. */
 #include <algorithm>
+#include "mem/mem_rust_ffi.h"
 #include "mem/pools.h"
 
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <new>
+#include <unordered_map>
 
 namespace rad {
 
@@ -42,15 +45,27 @@ MemAllocator& rad_malloc_allocator() { static MallocAllocator a; return a; }
 /* ------------------------------------------------------------------ Shortfall */
 
 std::string Shortfall::str() const {
-    if (!refused.empty())
-        return fmt("%s: %s of %s refused: %s", pool.c_str(), what.c_str(),
-                   humanb(wanted).c_str(), refused.c_str());
-    return fmt("%s: %s wanted %s, %s available, short by %s",
-               pool.c_str(), what.c_str(), humanb(wanted).c_str(),
-               humanb(available).c_str(), humanb(missing()).c_str());
+    std::string out;
+    auto cb = [](void* ctx, const uint8_t* ptr, size_t n) {
+        static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(ptr), n);
+    };
+    rad_rust_shortfall_str(pool.c_str(), what.c_str(), wanted, available, refused.c_str(),
+                           cb, &out);
+    return out;
 }
 
 /* ------------------------------------------------------------------ Pool */
+
+namespace {
+std::mutex g_pool_mu;
+std::unordered_map<const Pool*, RadRustPoolTracker*> g_pool_rust;
+
+RadRustPoolTracker* get_tracker(const Pool* p) {
+    std::lock_guard<std::mutex> lk(g_pool_mu);
+    auto it = g_pool_rust.find(p);
+    return it != g_pool_rust.end() ? it->second : nullptr;
+}
+}  /* namespace */
 
 Pool::~Pool() { release(); }
 
@@ -65,6 +80,12 @@ void Pool::release() {
     }
     base_ = nullptr;
     bytes_ = used_ = 0;
+    std::lock_guard<std::mutex> lk(g_pool_mu);
+    auto it = g_pool_rust.find(this);
+    if (it != g_pool_rust.end()) {
+        if (it->second) rad_rust_pool_tracker_free(it->second);
+        g_pool_rust.erase(it);
+    }
 }
 
 void Pool::reset(std::string_view nm, int64_t bytes, int kind, MemAllocator* a) {
@@ -75,6 +96,8 @@ void Pool::reset(std::string_view nm, int64_t bytes, int kind, MemAllocator* a) 
     alloc_ = a;
     shortfalls_.clear();
     res_.clear();
+    std::lock_guard<std::mutex> lk(g_pool_mu);
+    g_pool_rust[this] = rad_rust_pool_tracker_new(name_.c_str(), bytes);
 }
 
 int Pool::init(std::string_view nm, int64_t bytes, int kind, MemAllocator* a) {
@@ -85,8 +108,10 @@ int Pool::init(std::string_view nm, int64_t bytes, int kind, MemAllocator* a) {
     if (!base_) {
         /* Refuse; never retry smaller (spec §6). Record the driver's reason. */
         const char* why = a == &rad_device_allocator() ? rad_dev_last_error() : nullptr;
-        shortfalls_.push_back({name_, "backing allocation", bytes_, 0,
-                               why && *why ? why : "the allocator returned nothing"});
+        const char* reason = why && *why ? why : "the allocator returned nothing";
+        if (RadRustPoolTracker* t = get_tracker(this))
+            rad_rust_pool_tracker_record_refusal(t, "backing allocation", bytes_, reason);
+        shortfalls_.push_back({name_, "backing allocation", bytes_, 0, reason});
         bytes_ = 0;
         return RAD_E_NOMEM;
     }
@@ -95,13 +120,25 @@ int Pool::init(std::string_view nm, int64_t bytes, int kind, MemAllocator* a) {
 
 void* Pool::reserve(std::string_view what, int64_t bytes, int64_t align, int64_t* off_out) {
     if (bytes < 0 || align <= 0) return nullptr;
-    int64_t off = align_up(used_, align);
-    if (off + bytes > bytes_) {
-        shortfalls_.push_back({name_, std::string(what), bytes, bytes_ - off});
+    RadRustPoolTracker* t = get_tracker(this);
+    if (!t) {
+        std::lock_guard<std::mutex> lk(g_pool_mu);
+        t = g_pool_rust[this];
+        if (!t) {
+            t = rad_rust_pool_tracker_new(name_.c_str(), bytes_);
+            g_pool_rust[this] = t;
+        }
+    }
+    std::string what_s(what);
+    int64_t off = 0;
+    const int rc = rad_rust_pool_tracker_reserve(t, what_s.c_str(), bytes, align, &off);
+    if (rc != RAD_OK) {
+        int64_t w = bytes, avail = 0;
+        (void)rad_rust_pool_tracker_last_shortfall(t, &w, &avail);
+        shortfalls_.push_back({name_, std::move(what_s), w, avail, {}});
         return nullptr;
     }
-    used_ = off + bytes;
-    res_.push_back({std::string(what), off, bytes});
+    used_ = rad_rust_pool_tracker_used(t);
     if (off_out) *off_out = off;
     return (char*)base_ + off;
 }
@@ -122,8 +159,10 @@ int Pool::init_elastic(std::string_view nm, int64_t bytes, int kind, MemAllocato
         /* Refuse; never retry smaller. A failed address reservation on a 64-bit card is a bug,
          * not a budget limit. */
         const char* why = rad_dev_last_error();
-        shortfalls_.push_back({ name_, "address reservation", bytes_, 0,
-                                *why ? why : "the device layer gave no reason" });
+        const char* reason = *why ? why : "the device layer gave no reason";
+        if (RadRustPoolTracker* t = get_tracker(this))
+            rad_rust_pool_tracker_record_refusal(t, "address reservation", bytes_, reason);
+        shortfalls_.push_back({ name_, "address reservation", bytes_, 0, reason });
         bytes_ = 0;
         return rc;
     }
@@ -149,14 +188,17 @@ int Pool::decommit(int64_t off, int64_t bytes) {
 }
 
 std::string Pool::report() const {
-    std::string s = fmt("%-14s %10s budget, %10s used, %10s free\n",
-                        name_.c_str(), humanb(bytes_).c_str(), humanb(used_).c_str(),
-                        humanb(avail()).c_str());
-    for (const auto& r : res_)
-        s += fmt("    %-24s %10s @ +%lld\n", r.what.c_str(), humanb(r.bytes).c_str(),
-                 (long long)r.off);
-    for (const auto& f : shortfalls_) s += "    " + f.str() + "\n";
-    return s;
+    if (RadRustPoolTracker* t = get_tracker(this)) {
+        std::string s;
+        auto cb = [](void* ctx, const uint8_t* ptr, size_t n) {
+            static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(ptr), n);
+        };
+        rad_rust_pool_tracker_report(t, cb, &s);
+        return s;
+    }
+    return fmt("%-14s %10s budget, %10s used, %10s free\n",
+               name_.c_str(), humanb(bytes_).c_str(), humanb(used_).c_str(),
+               humanb(avail()).c_str());
 }
 
 /* ------------------------------------------------------------------ Pools */

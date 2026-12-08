@@ -39,8 +39,9 @@
 #include <cstdint>
 
 #include "draft.h"
-#include "step_cost.h"
 #include "ngram.h"
+#include "sched_rust_ffi.h"
+#include "step_cost.h"
 
 namespace rad {
 
@@ -91,8 +92,31 @@ public:
     /* The shape an untimed row count is priced on: each query row adds 6% to a step. */
     static constexpr double kRowCost = 0.06;
 
+    LookupGate() : rust_(rad_rust_lookup_new()) {}
+    ~LookupGate() {
+        if (rust_) rad_rust_lookup_free(rust_);
+    }
+    LookupGate(const LookupGate& o) : rust_(o.rust_ ? rad_rust_lookup_clone(o.rust_) : nullptr) {}
+    LookupGate& operator=(const LookupGate& o) {
+        if (this != &o) {
+            RadRustLookupGate* next = o.rust_ ? rad_rust_lookup_clone(o.rust_) : nullptr;
+            if (rust_) rad_rust_lookup_free(rust_);
+            rust_ = next;
+        }
+        return *this;
+    }
+    LookupGate(LookupGate&& o) noexcept : rust_(o.rust_) { o.rust_ = nullptr; }
+    LookupGate& operator=(LookupGate&& o) noexcept {
+        if (this != &o) {
+            if (rust_) rad_rust_lookup_free(rust_);
+            rust_ = o.rust_;
+            o.rust_ = nullptr;
+        }
+        return *this;
+    }
+
     void configure(int max_depth);
-    int  max_depth() const { return max_depth_; }
+    int  max_depth() const { return rad_rust_lookup_max_depth(rust_); }
 
     /* ---------------------------------------------------------- one sequence */
     /* The class of a proposal whose match runs `match` tokens back. */
@@ -124,19 +148,13 @@ public:
      * and of the held proposals scored (one at a time per sequence), the drafts that came true:
      * what verifying them would have accepted. Updated by the per-sequence calls above, which are
      * const on the policy, hence mutable. */
-    int64_t proposed() const { return proposed_; }
-    int64_t held_count() const { return held_; }
-    int64_t held_drafts() const { return held_drafts_; }
-    int64_t held_hits() const { return held_hits_; }
+    int64_t proposed() const { return rad_rust_lookup_proposed(rust_); }
+    int64_t held_count() const { return rad_rust_lookup_held_count(rust_); }
+    int64_t held_drafts() const { return rad_rust_lookup_held_drafts(rust_); }
+    int64_t held_hits() const { return rad_rust_lookup_held_hits(rust_); }
 
 private:
-    int    max_depth_ = 0;
-    double alpha_ = 0.0;
-    StepCost cost_{kRowCost};
-    mutable int64_t proposed_ = 0, held_ = 0, held_drafts_ = 0, held_hits_ = 0;
-
-    void start(LookupSeq& q) const;
-    void fold(LookupSeq& q, int cls, int len, int hits) const;
+    RadRustLookupGate* rust_ = nullptr;
 };
 
 }  /* namespace rad */

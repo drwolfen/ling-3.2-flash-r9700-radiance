@@ -469,6 +469,29 @@ pub unsafe extern "C" fn rad_rust_json_stable_prefix(ptr: *const u8, len: usize)
     json_stable_prefix(raw_slice(ptr, len))
 }
 
+/// C ABI wrapper for [`json_quote_append`], invoking `cb(ctx, quoted_ptr, quoted_len)` on
+/// valid UTF-8 and returning `false` without invoking `cb` on invalid UTF-8.
+///
+/// # Safety
+/// `ptr` must be null (when `len == 0`) or readable for `len` bytes; `cb` must be safe to invoke
+/// synchronously.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_json_quote_append(
+    ptr: *const u8,
+    len: usize,
+    cb: Option<extern "C" fn(*mut core::ffi::c_void, *const u8, usize)>,
+    ctx: *mut core::ffi::c_void,
+) -> bool {
+    let mut buf = String::new();
+    if !json_quote_append(&mut buf, raw_slice(ptr, len)) {
+        return false;
+    }
+    if let Some(f) = cb {
+        f(ctx, buf.as_ptr(), buf.len());
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +632,18 @@ mod tests {
             assert_eq!(rad_rust_utf8_trunc(s.as_ptr(), 4), 2);
             let esc = br#"abc\u12"#;
             assert_eq!(rad_rust_json_stable_prefix(esc.as_ptr(), esc.len()), 3);
+
+            extern "C" fn append_cb(ctx: *mut core::ffi::c_void, p: *const u8, n: usize) {
+                let out = unsafe { &mut *(ctx as *mut String) };
+                let s = unsafe { core::str::from_utf8_unchecked(slice::from_raw_parts(p, n)) };
+                out.push_str(s);
+            }
+            let mut quoted = String::new();
+            let qctx = (&mut quoted as *mut String) as *mut core::ffi::c_void;
+            assert!(rad_rust_json_quote_append(b"hi\n\"".as_ptr(), 4, Some(append_cb), qctx));
+            assert_eq!(quoted, "\"hi\\n\\\"\"");
+            assert!(!rad_rust_json_quote_append(b"\x80".as_ptr(), 1, Some(append_cb), qctx));
+            assert_eq!(quoted, "\"hi\\n\\\"\"");
         }
     }
 }

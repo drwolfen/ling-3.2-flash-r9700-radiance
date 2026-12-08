@@ -93,6 +93,7 @@ dependencies = [
  "rad-server",
  "rad-simd",
  "rad-text",
+ "rad-tools",
 ]
 
 [[package]]
@@ -193,6 +194,17 @@ dependencies = [
  "rad-core",
  "rad-simd",
  "rayon",
+]
+
+[[package]]
+name = "rad-tools"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "rad-core",
+ "rad-format",
+ "rad-sample",
+ "rad-text",
 ]
 
 [[package]]

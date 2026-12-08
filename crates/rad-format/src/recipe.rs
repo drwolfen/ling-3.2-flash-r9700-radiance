@@ -1,7 +1,9 @@
 //! Weight quantisation recipe rules and glob matching (`core/format/recipe.{h,cpp}`).
 
-use std::ffi::CStr;
+use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
+
+use rad_core::{RAD_E_FORMAT, RAD_E_INVAL, RAD_OK};
 
 /// A single rule mapping a weight-name glob pattern to a quantiser and options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +252,249 @@ impl Recipe {
         }
         s
     }
+}
+
+pub type RadRustRecipeRuleCb = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    pattern: *const u8,
+    pattern_len: usize,
+    quantizer: *const u8,
+    quantizer_len: usize,
+    origin: *const u8,
+    origin_len: usize,
+    opt_keys: *const *const u8,
+    opt_key_lens: *const usize,
+    opt_vals: *const *const u8,
+    opt_val_lens: *const usize,
+    n_opts: usize,
+);
+
+pub type RadRustRecipeBytesCb = unsafe extern "C" fn(ctx: *mut c_void, ptr: *const u8, len: usize);
+
+unsafe fn write_err_buf(err: *mut u8, cap: usize, msg: &str) {
+    if err.is_null() || cap == 0 {
+        return;
+    }
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), err, n);
+    *err.add(n) = 0;
+}
+
+unsafe fn emit_recipe_rules(rec: &Recipe, on_rule: RadRustRecipeRuleCb, ctx: *mut c_void) {
+    let mut keys = Vec::new();
+    let mut klens = Vec::new();
+    let mut vals = Vec::new();
+    let mut vlens = Vec::new();
+    for r in rec.rules() {
+        keys.clear();
+        klens.clear();
+        vals.clear();
+        vlens.clear();
+        for (k, v) in &r.options {
+            keys.push(k.as_ptr());
+            klens.push(k.len());
+            vals.push(v.as_ptr());
+            vlens.push(v.len());
+        }
+        on_rule(
+            ctx,
+            r.pattern.as_ptr(),
+            r.pattern.len(),
+            r.quantizer.as_ptr(),
+            r.quantizer.len(),
+            r.origin.as_ptr(),
+            r.origin.len(),
+            keys.as_ptr(),
+            klens.as_ptr(),
+            vals.as_ptr(),
+            vlens.as_ptr(),
+            r.options.len(),
+        );
+    }
+}
+
+/// C ABI wrapper for [`Recipe::add_text`].
+///
+/// # Safety
+/// Pointers must be valid for their given byte lengths; `on_rule` must be callable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_recipe_parse_text(
+    text: *const u8,
+    text_len: usize,
+    origin: *const u8,
+    origin_len: usize,
+    on_rule: Option<RadRustRecipeRuleCb>,
+    ctx: *mut c_void,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    let Some(cb) = on_rule else {
+        return RAD_E_INVAL;
+    };
+    let text_bytes = if text_len == 0 {
+        &[][..]
+    } else if text.is_null() {
+        return RAD_E_INVAL;
+    } else {
+        std::slice::from_raw_parts(text, text_len)
+    };
+    let origin_bytes = if origin_len == 0 {
+        &[][..]
+    } else if origin.is_null() {
+        return RAD_E_INVAL;
+    } else {
+        std::slice::from_raw_parts(origin, origin_len)
+    };
+    let text_s = String::from_utf8_lossy(text_bytes);
+    let origin_s = String::from_utf8_lossy(origin_bytes);
+    let mut rec = Recipe::new();
+    if let Err(msg) = rec.add_text(&text_s, &origin_s) {
+        write_err_buf(err, err_cap, &msg);
+        return RAD_E_FORMAT;
+    }
+    emit_recipe_rules(&rec, cb, ctx);
+    RAD_OK
+}
+
+/// C ABI wrapper for [`Recipe::add_flag`].
+///
+/// # Safety
+/// `spec` must be valid for `spec_len` bytes when `spec_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_recipe_parse_flag(
+    spec: *const u8,
+    spec_len: usize,
+    on_rule: Option<RadRustRecipeRuleCb>,
+    ctx: *mut c_void,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    let Some(cb) = on_rule else {
+        return RAD_E_INVAL;
+    };
+    let spec_bytes = if spec_len == 0 {
+        &[][..]
+    } else if spec.is_null() {
+        return RAD_E_INVAL;
+    } else {
+        std::slice::from_raw_parts(spec, spec_len)
+    };
+    let spec_s = String::from_utf8_lossy(spec_bytes);
+    let mut rec = Recipe::new();
+    if let Err(msg) = rec.add_flag(&spec_s) {
+        write_err_buf(err, err_cap, &msg);
+        return RAD_E_FORMAT;
+    }
+    emit_recipe_rules(&rec, cb, ctx);
+    RAD_OK
+}
+
+/// C ABI wrapper for [`RecipeRule::options_text`].
+///
+/// # Safety
+/// Option pointer/length arrays must have `n_opts` valid entries when `n_opts > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_recipe_options_text(
+    opt_keys: *const *const u8,
+    opt_key_lens: *const usize,
+    opt_vals: *const *const u8,
+    opt_val_lens: *const usize,
+    n_opts: usize,
+    on_bytes: Option<RadRustRecipeBytesCb>,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = on_bytes else {
+        return;
+    };
+    let mut opts = Vec::with_capacity(n_opts);
+    if n_opts > 0 && !opt_keys.is_null() && !opt_key_lens.is_null() && !opt_vals.is_null() && !opt_val_lens.is_null() {
+        let ks = std::slice::from_raw_parts(opt_keys, n_opts);
+        let kls = std::slice::from_raw_parts(opt_key_lens, n_opts);
+        let vs = std::slice::from_raw_parts(opt_vals, n_opts);
+        let vls = std::slice::from_raw_parts(opt_val_lens, n_opts);
+        for i in 0..n_opts {
+            let kb = if kls[i] == 0 { &[][..] } else { std::slice::from_raw_parts(ks[i], kls[i]) };
+            let vb = if vls[i] == 0 { &[][..] } else { std::slice::from_raw_parts(vs[i], vls[i]) };
+            opts.push((
+                String::from_utf8_lossy(kb).into_owned(),
+                String::from_utf8_lossy(vb).into_owned(),
+            ));
+        }
+    }
+    let rule = RecipeRule {
+        pattern: String::new(),
+        quantizer: String::new(),
+        options: opts,
+        origin: String::new(),
+    };
+    let text = rule.options_text();
+    cb(ctx, text.as_ptr(), text.len());
+}
+
+/// C ABI wrapper for [`Recipe::text`].
+///
+/// # Safety
+/// Rule arrays must have `n_rules` valid elements; option arrays must hold `sum(opt_counts)` items.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_recipe_format_text(
+    patterns: *const *const u8,
+    pattern_lens: *const usize,
+    quants: *const *const u8,
+    quant_lens: *const usize,
+    opt_counts: *const usize,
+    opt_keys: *const *const u8,
+    opt_key_lens: *const usize,
+    opt_vals: *const *const u8,
+    opt_val_lens: *const usize,
+    n_rules: usize,
+    on_bytes: Option<RadRustRecipeBytesCb>,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = on_bytes else {
+        return;
+    };
+    let mut rec = Recipe::new();
+    if n_rules > 0
+        && !patterns.is_null()
+        && !pattern_lens.is_null()
+        && !quants.is_null()
+        && !quant_lens.is_null()
+        && !opt_counts.is_null()
+    {
+        let ps = std::slice::from_raw_parts(patterns, n_rules);
+        let pls = std::slice::from_raw_parts(pattern_lens, n_rules);
+        let qs = std::slice::from_raw_parts(quants, n_rules);
+        let qls = std::slice::from_raw_parts(quant_lens, n_rules);
+        let ocs = std::slice::from_raw_parts(opt_counts, n_rules);
+        let mut opt_off = 0usize;
+        for i in 0..n_rules {
+            let pb = if pls[i] == 0 { &[][..] } else { std::slice::from_raw_parts(ps[i], pls[i]) };
+            let qb = if qls[i] == 0 { &[][..] } else { std::slice::from_raw_parts(qs[i], qls[i]) };
+            let n_o = ocs[i];
+            let mut opts = Vec::with_capacity(n_o);
+            for j in 0..n_o {
+                let idx = opt_off + j;
+                let klen = *opt_key_lens.add(idx);
+                let vlen = *opt_val_lens.add(idx);
+                let kb = if klen == 0 { &[][..] } else { std::slice::from_raw_parts(*opt_keys.add(idx), klen) };
+                let vb = if vlen == 0 { &[][..] } else { std::slice::from_raw_parts(*opt_vals.add(idx), vlen) };
+                opts.push((
+                    String::from_utf8_lossy(kb).into_owned(),
+                    String::from_utf8_lossy(vb).into_owned(),
+                ));
+            }
+            opt_off += n_o;
+            rec.rules.push(RecipeRule {
+                pattern: String::from_utf8_lossy(pb).into_owned(),
+                quantizer: String::from_utf8_lossy(qb).into_owned(),
+                options: opts,
+                origin: String::new(),
+            });
+        }
+    }
+    let text = rec.text();
+    cb(ctx, text.as_ptr(), text.len());
 }
 
 #[cfg(test)]

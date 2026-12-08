@@ -74,7 +74,13 @@ __device__ __forceinline__ void gen_chain_wait_impl() {
             }
         }
     }
+#if defined(__gfx1201__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
     __syncthreads();
+#endif
     gen_chain_acquire(Scalar);
 }
 
@@ -85,7 +91,13 @@ __device__ __forceinline__ void gen_chain_done() {
     const GenChainRec* r = gen_chain_rec();
     if (!r) return;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#if defined(__gfx1201__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
     __syncthreads();
+#endif
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }

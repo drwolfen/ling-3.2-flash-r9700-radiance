@@ -1,10 +1,11 @@
 //! Bounds-checked GGUF v2/v3 container reader and dtype mapping (`gguf.h` / `gguf.cpp`).
 
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, CStr, CString};
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use rad_core::{RAD_E_FORMAT, RAD_E_INVAL, RAD_E_IO, RAD_OK};
 
@@ -800,6 +801,176 @@ pub unsafe extern "C" fn rad_rust_gguf_tensor_data(
     data.as_ptr()
 }
 
+fn dtype_cname(ggml_type: u32) -> *const c_char {
+    static CNAMES: OnceLock<Vec<Option<CString>>> = OnceLock::new();
+    let table = CNAMES.get_or_init(|| {
+        K_DTYPES
+            .iter()
+            .map(|dt| dt.name.map(|s| CString::new(s).expect("static dtype name")))
+            .collect()
+    });
+    table
+        .get(ggml_type as usize)
+        .and_then(|o| o.as_ref())
+        .map_or(std::ptr::null(), |s| s.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn rad_rust_gguf_dtype_count() -> usize {
+    K_DTYPES.len()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gguf_dtype_cinfo(
+    ggml_type: u32,
+    out_blck: *mut i32,
+    out_block_bytes: *mut usize,
+    out_name: *mut *const c_char,
+) -> bool {
+    match gguf_dtype(ggml_type) {
+        Some(dt) => {
+            if !out_blck.is_null() {
+                *out_blck = dt.blck;
+            }
+            if !out_block_bytes.is_null() {
+                *out_block_bytes = dt.block_bytes;
+            }
+            if !out_name.is_null() {
+                *out_name = dtype_cname(ggml_type);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gguf_base(g: *const GgufFile) -> *const u8 {
+    if g.is_null() {
+        std::ptr::null()
+    } else {
+        (*g).backing.as_slice().as_ptr()
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gguf_kv_at(
+    g: *const GgufFile,
+    idx: usize,
+    out_key: *mut *const u8,
+    out_key_len: *mut usize,
+    out_type: *mut u32,
+    out_is_array: *mut bool,
+    out_i: *mut *const i64,
+    out_i_len: *mut usize,
+    out_f: *mut *const f64,
+    out_f_len: *mut usize,
+    out_s_len: *mut usize,
+) -> bool {
+    if g.is_null() {
+        return false;
+    }
+    let Some(kv) = (*g).kv().get(idx) else {
+        return false;
+    };
+    if !out_key.is_null() {
+        *out_key = kv.key.as_ptr();
+    }
+    if !out_key_len.is_null() {
+        *out_key_len = kv.key.len();
+    }
+    if !out_type.is_null() {
+        *out_type = kv.val_type;
+    }
+    if !out_is_array.is_null() {
+        *out_is_array = kv.is_array;
+    }
+    if !out_i.is_null() {
+        *out_i = kv.i.as_ptr();
+    }
+    if !out_i_len.is_null() {
+        *out_i_len = kv.i.len();
+    }
+    if !out_f.is_null() {
+        *out_f = kv.f.as_ptr();
+    }
+    if !out_f_len.is_null() {
+        *out_f_len = kv.f.len();
+    }
+    if !out_s_len.is_null() {
+        *out_s_len = kv.s.len();
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gguf_kv_str_at(
+    g: *const GgufFile,
+    kv_idx: usize,
+    str_idx: usize,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> bool {
+    if g.is_null() {
+        return false;
+    }
+    let Some(kv) = (*g).kv().get(kv_idx) else {
+        return false;
+    };
+    let Some(s) = kv.s.get(str_idx) else {
+        return false;
+    };
+    if !out_ptr.is_null() {
+        *out_ptr = s.as_ptr();
+    }
+    if !out_len.is_null() {
+        *out_len = s.len();
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gguf_tensor_at(
+    g: *const GgufFile,
+    idx: usize,
+    out_name: *mut *const u8,
+    out_name_len: *mut usize,
+    out_type: *mut u32,
+    out_n_dims: *mut u32,
+    out_ne: *mut i64,
+    out_offset: *mut u64,
+    out_bytes: *mut u64,
+) -> bool {
+    if g.is_null() {
+        return false;
+    }
+    let Some(t) = (*g).tensors().get(idx) else {
+        return false;
+    };
+    if !out_name.is_null() {
+        *out_name = t.name.as_ptr();
+    }
+    if !out_name_len.is_null() {
+        *out_name_len = t.name.len();
+    }
+    if !out_type.is_null() {
+        *out_type = t.ggml_type;
+    }
+    if !out_n_dims.is_null() {
+        *out_n_dims = t.n_dims;
+    }
+    if !out_ne.is_null() {
+        std::ptr::copy_nonoverlapping(t.ne.as_ptr(), out_ne, 4);
+    }
+    if !out_offset.is_null() {
+        *out_offset = t.offset;
+    }
+    if !out_bytes.is_null() {
+        *out_bytes = t.bytes;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,6 +1087,50 @@ mod tests {
             let ptr = rad_rust_gguf_tensor_data(cg, tn.as_ptr(), &mut nbytes);
             assert!(!ptr.is_null());
             assert_eq!(nbytes, 16);
+
+            assert!(!rad_rust_gguf_base(cg).is_null());
+            let mut blck = 0;
+            let mut bbytes = 0;
+            let mut dname: *const c_char = std::ptr::null();
+            assert!(rad_rust_gguf_dtype_cinfo(0, &mut blck, &mut bbytes, &mut dname));
+            assert_eq!(blck, 1);
+            assert_eq!(bbytes, 4);
+            assert_eq!(CStr::from_ptr(dname).to_str().unwrap(), "f32");
+
+            let mut kp: *const u8 = std::ptr::null();
+            let mut kl = 0usize;
+            let mut kt = 0u32;
+            let mut ka = false;
+            assert!(rad_rust_gguf_kv_at(
+                cg,
+                0,
+                &mut kp,
+                &mut kl,
+                &mut kt,
+                &mut ka,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ));
+            assert_eq!(std::slice::from_raw_parts(kp, kl), b"general.architecture");
+
+            let mut ne = [0i64; 4];
+            assert!(rad_rust_gguf_tensor_at(
+                cg,
+                0,
+                &mut kp,
+                &mut kl,
+                &mut kt,
+                std::ptr::null_mut(),
+                ne.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ));
+            assert_eq!(std::slice::from_raw_parts(kp, kl), b"w");
+            assert_eq!(ne, [4, 1, 1, 1]);
+
             rad_rust_gguf_close(cg);
         }
         let _ = std::fs::remove_file(&tmp);

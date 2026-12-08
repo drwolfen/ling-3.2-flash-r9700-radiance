@@ -34,9 +34,7 @@
  */
 #include "cvt.h"
 #include "device.h"
-#ifdef RAD_WITH_RUST
 #include "rad_rust_ffi.h"
-#endif
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 
@@ -801,11 +799,7 @@ uint64_t read_progress() {
      * still reading its layer off the drive), and the bytes coming back are the progress that
      * makes such a wait not a stall. */
     uint64_t n =
-#ifdef RAD_WITH_RUST
         rad_rust_dio_progress() + rad::dio_progress.load(std::memory_order_relaxed);
-#else
-        rad::dio_progress.load(std::memory_order_relaxed);
-#endif
     std::lock_guard<std::mutex> lk(G().streams_mu);
     for (Stream* s : G().streams) n += hsa_queue_load_read_index_scacquire(s->q);
     return n;

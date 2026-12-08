@@ -1,11 +1,10 @@
 /* core/server/history.cpp -- see history.h. */
 #include "server/history.h"
+#include "server/server_rust_ffi.h"
 
 #include <chrono>
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <initializer_list>
 #include <limits>
 
@@ -37,9 +36,7 @@ std::string text(const json& o, const char* k) {
 
 /* Four significant digits: what a chart resolves, and a third of the bytes on the wire. */
 double round4(double v) {
-    char b[32];
-    std::snprintf(b, sizeof b, "%.4g", v);
-    return std::strtod(b, nullptr);
+    return rad_rust_history_round4(v);
 }
 
 void put(History::Row& r, const char* k, double v) {
@@ -308,7 +305,7 @@ void History::Series::push(double at, const Row& row) {
     const size_t i = head;
     /* Kept as it is written out, to the millisecond: a page asks for what came after the last
      * time it was given, and a time kept finer than it was sent would be later than itself. */
-    t[i] = std::round(at * 1000.0) / 1000.0;
+    t[i] = rad_rust_series_round_ms(at);
     for (auto& [k, col] : c) col[i] = std::numeric_limits<float>::quiet_NaN();
     for (const auto& [k, v] : row) {
         auto it = c.find(k);
@@ -323,23 +320,23 @@ void History::Series::push(double at, const Row& row) {
 void History::Series::write(json& out, double since) const {
     json times = json::array();
     json cols = json::object();
-    std::vector<size_t> at;
-    const size_t first = (head + (size_t)kRows - n) % (size_t)kRows;
-    /* The ring holds the hour at its fastest rate, so at one row a second it holds more than the
-     * hour: only what is within kKeepS of the latest row is given. */
-    const double oldest = n ? t[(head + (size_t)kRows - 1) % (size_t)kRows] - (double)kKeepS : 0.0;
-    for (size_t k = 0; k < n; ++k) {
-        const size_t i = (first + k) % (size_t)kRows;
-        if (t[i] > since && t[i] > oldest) at.push_back(i);
+    const size_t m = rad_rust_series_select_window(
+        t.data(), t.size(), head, n, (size_t)kKeepS, since, nullptr, nullptr, 0);
+    std::vector<size_t> at(m);
+    if (m > 0) {
+        std::vector<double> ts(m);
+        rad_rust_series_select_window(
+            t.data(), t.size(), head, n, (size_t)kKeepS, since, at.data(), ts.data(), m);
+        for (double ti : ts) times.push_back(ti);
     }
-    for (size_t i : at) times.push_back(t[i]);
+    std::vector<double> vals(m);
     for (const auto& [name, col] : c) {
-        bool any = false;
-        for (size_t i : at) any = any || std::isfinite(col[i]);
-        if (!any) continue;
+        if (m == 0 || !rad_rust_series_extract_col(
+                         col.data(), col.size(), at.data(), m, vals.data()))
+            continue;
         json a = json::array();
-        for (size_t i : at) {
-            if (std::isfinite(col[i])) a.push_back(round4((double)col[i]));
+        for (double v : vals) {
+            if (std::isfinite(v)) a.push_back(v);
             else a.push_back(nullptr);
         }
         cols[name] = std::move(a);

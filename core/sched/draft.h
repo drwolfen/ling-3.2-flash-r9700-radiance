@@ -62,6 +62,7 @@
  */
 #pragma once
 #include "rad_core.h"
+#include "sched_rust_ffi.h"
 #include "step_cost.h"
 
 namespace rad {
@@ -172,49 +173,64 @@ public:
      * takes. */
     static constexpr int kBackoffMax = 8;
 
+    DraftController() : rust_(rad_rust_draft_new()) {}
+    ~DraftController() {
+        if (rust_) rad_rust_draft_free(rust_);
+    }
+    DraftController(const DraftController& o)
+        : p_(o.p_), rust_(o.rust_ ? rad_rust_draft_clone(o.rust_) : nullptr) {}
+    DraftController& operator=(const DraftController& o) {
+        if (this != &o) {
+            RadRustDraftController* next = o.rust_ ? rad_rust_draft_clone(o.rust_) : nullptr;
+            if (rust_) rad_rust_draft_free(rust_);
+            rust_ = next;
+            p_ = o.p_;
+        }
+        return *this;
+    }
+    DraftController(DraftController&& o) noexcept : p_(o.p_), rust_(o.rust_) { o.rust_ = nullptr; }
+    DraftController& operator=(DraftController&& o) noexcept {
+        if (this != &o) {
+            if (rust_) rad_rust_draft_free(rust_);
+            rust_ = o.rust_;
+            p_ = o.p_;
+            o.rust_ = nullptr;
+        }
+        return *this;
+    }
+
     int  configure(const Params& p);
     const Params& params() const { return p_; }
 
     /* The draft depth for the next step; 0 means do not speculate. Constant: under the adaptive
      * policy it is the ceiling, and window_for() is the window. */
-    int  next_depth() const { return p_.head_depth > 0 ? p_.head_depth : p_.max_depth; }
+    int  next_depth() const { return rad_rust_draft_next_depth(rust_); }
 
     /* ---------------------------------------------------------- the adaptive policy */
-    bool adaptive() const { return adapt_; }
+    bool adaptive() const { return rad_rust_draft_adaptive(rust_); }
 
     /* ---------------------------------------------------------- depth 0 (see the top)
      * Set at load from Params; the setters are for tests. Off returns to the drafting depth at
      * once and ends a probe; the measurements stay. */
-    bool depth0() const { return depth0_; }
-    void set_depth0(bool on) {
-        if (on && !depth0_) zero_held_ = kHold;
-        depth0_ = on;
-        if (!on) { zero_ = false; probe_left_ = 0; since_probe_ = 0; backoff_k_ = 0; }
-    }
-    int  probe_every() const { return probe_every_; }
-    void set_probe_every(int n) { probe_every_ = n > 0 ? n : kProbeEvery; }
+    bool depth0() const { return rad_rust_draft_depth0(rust_); }
+    void set_depth0(bool on) { rad_rust_draft_set_depth0(rust_, on); }
+    int  probe_every() const { return rad_rust_draft_probe_every(rust_); }
+    void set_probe_every(int n) { rad_rust_draft_set_probe_every(rust_, n); }
     /* Probe back-off: the most doublings, 0 off; a change starts over. */
-    int  backoff() const { return backoff_max_; }
-    void set_backoff(int n) {
-        backoff_max_ = n < 0 ? 0 : n > kBackoffMax ? kBackoffMax : n;
-        backoff_k_ = 0;
-    }
-    int  backoff_k() const { return backoff_k_; }
+    int  backoff() const { return rad_rust_draft_backoff(rust_); }
+    void set_backoff(int n) { rad_rust_draft_set_backoff(rust_, n); }
+    int  backoff_k() const { return rad_rust_draft_backoff_k(rust_); }
     /* Cycles at 0 between probes now: probe_every << backoff_k, at most 4096. */
-    int  probe_interval() const {
-        if (backoff_k_ <= 0) return probe_every_;
-        const int64_t p = (int64_t)probe_every_ << backoff_k_;
-        return p > 4096 ? 4096 : (int)p;
-    }
+    int  probe_interval() const { return rad_rust_draft_probe_interval(rust_); }
     /* Whether the head drafts this cycle: false only while depth 0 holds D at 0, or a plain probe
      * runs. A block drafter's context pass runs either way; its query pass and every verify row
      * do not. With depth 0 off it is next_depth() > 0. */
-    bool head_runs() const { return p_.max_depth > 0 && !zero_now(); }
+    bool head_runs() const { return rad_rust_draft_head_runs(rust_); }
     /* Depth 0's counters: cycles planned at D = 0, cycles of probes, and moves between 0 and the
      * drafting depth. For tests and metrics. */
-    int64_t zero_cycles() const { return n_zero_; }
-    int64_t probe_cycles() const { return n_probe_; }
-    int64_t zero_moves() const { return n_zero_moves_; }
+    int64_t zero_cycles() const { return rad_rust_draft_zero_cycles(rust_); }
+    int64_t probe_cycles() const { return rad_rust_draft_probe_cycles(rust_); }
+    int64_t zero_moves() const { return rad_rust_draft_zero_moves(rust_); }
     /* The window this sequence may draft into: min(D, its stop), starting its estimate on the
      * first ask; max_depth when the policy is off. Before any step chooses D, D is the ceiling. */
     int  window_for(DraftAdapt& s) const;
@@ -240,17 +256,11 @@ public:
     int  plan_step(DraftAdapt* const* seq, int n_seq, int n_rows);
     /* The step depth in force: 0 before the first step chose one, and while depth 0 holds D at 0
      * (head_runs() tells the two apart). */
-    int  step_depth() const {
-        if (zero_now()) return 0;
-        return probe_left_ > 0 && probe_d_ > 0 ? probe_d_ : step_d_;
-    }
+    int  step_depth() const { return rad_rust_draft_step_depth(rust_); }
     /* The deepest window a step at depth D carries: D capped at the deepest stop it was chosen
      * over; the ceiling before the first choice or with the policy off. Proposals from outside
      * the head (prompt lookup) are held to it, so they add no deeper pass shape. */
-    int  step_window() const {
-        if (zero_now()) return 0;
-        return adapt_ && step_w_ > 0 ? step_w_ : p_.max_depth;
-    }
+    int  step_window() const { return rad_rust_draft_step_window(rust_); }
 
     /* T(R): a drafting decode step of `q_rows` query rows (every sequence's verified token and
      * its drafts) took `ms` since the end of the previous step, the head's rounds included. Fed
@@ -262,7 +272,7 @@ public:
      * 0, and not for the first kPlainWarm plain steps of a run at 0. */
     void plain_time(int n_rows, double ms);
     /* Plain steps measured at a row count. */
-    int64_t plain_samples(int n_rows) const { return n_rows >= 1 ? plain_.samples(n_rows) : 0; }
+    int64_t plain_samples(int n_rows) const { return rad_rust_draft_plain_samples(rust_, n_rows); }
     /* Expected cost of a step of `q_rows` query rows (StepCost::cost): ms once anything is timed,
      * else the unitless prior. */
     double step_cost(int q_rows) const;
@@ -273,19 +283,15 @@ public:
      * verified token included. For tests and logs. */
     double yield(const DraftAdapt& s, int d) const;
     /* Histogram of verifies by window, counted only under the adaptive policy. */
-    int64_t verified_at(int d) const {
-        return (d >= 0 && d <= RAD_SCHED_MAX_SPEC) ? by_depth_[d] : 0;
-    }
+    int64_t verified_at(int d) const { return rad_rust_draft_verified_at(rust_, d); }
 
     /* One verify's outcome: `drafted` proposed, a prefix of `accepted` taken. Metrics only. */
     void observe(int drafted, int accepted);
 
     /* Metrics (spec §14). Cumulative and exact. */
-    int64_t drafted()  const { return tot_drafted_; }
-    int64_t accepted() const { return tot_accepted_; }
-    float   acceptance() const {
-        return tot_drafted_ ? (float)((double)tot_accepted_ / (double)tot_drafted_) : 0.0f;
-    }
+    int64_t drafted()  const { return rad_rust_draft_drafted(rust_); }
+    int64_t accepted() const { return rad_rust_draft_accepted(rust_); }
+    float   acceptance() const { return rad_rust_draft_acceptance(rust_); }
 
     /* Per-position acceptance, a diagnostic rather than a policy input. The pooled ratio cannot
      * tell a drafter that decays gradually from one that fails at a specific position.
@@ -293,73 +299,14 @@ public:
      * `reached`: every earlier position was accepted, so this one was evaluated. `hits`: and it
      * was accepted. Their ratio is the conditional acceptance. Unreached positions are not
      * charged, so a rejection at position 0 does not count against later positions. */
-    int64_t reached(int j) const {
-        return (j >= 0 && j < RAD_SCHED_MAX_SPEC) ? reach_[j] : 0;
-    }
-    int64_t hits(int j) const {
-        return (j >= 0 && j < RAD_SCHED_MAX_SPEC) ? hit_[j] : 0;
-    }
+    int64_t reached(int j) const { return rad_rust_draft_reached(rust_, j); }
+    int64_t hits(int j) const { return rad_rust_draft_hits(rust_, j); }
     /* The deepest position any draft has reached; bounds the meaningful part of both arrays. */
-    int     depth_seen() const { return seen_; }
+    int     depth_seen() const { return rad_rust_draft_depth_seen(rust_); }
 
 private:
-    Params  p_;
-    int64_t tot_drafted_ = 0, tot_accepted_ = 0;
-    int64_t reach_[RAD_SCHED_MAX_SPEC] = {};
-    int64_t hit_  [RAD_SCHED_MAX_SPEC] = {};
-    int     seen_ = 0;
-
-    /* The adaptive policy as configure() resolved it. */
-    bool    adapt_ = false;
-    double  alpha_ = 0.0;                         /* the smoothing step from kHalfLife */
-    int64_t by_depth_[RAD_SCHED_MAX_SPEC + 1] = {};
-    int32_t step_d_ = 0;                          /* D; 0 until a step chose one */
-    int32_t step_w_ = 0;                          /* min(D, the deepest stop it saw) */
-    int32_t step_held_ = 0;                       /* steps since D last moved */
-    /* The prior from finished sequences (adapt_retire), and how many are behind it. */
-    float   prior_[RAD_SCHED_MAX_SPEC] = {};
-    int64_t prior_n_ = 0;
-    /* T(R): drafting steps' times by query rows. */
-    StepCost cost_{kRowCost};
-    int64_t timed_ = 0;                           /* samples cost_ took */
-    /* Depth 0. step_d_ stays the drafting depth (the policy above); zero_ says D is 0
-     * instead. A probe runs probe_left_ more cycles at probe_d_ (0: a plain probe from drafting;
-     * else the drafting depth, from 0). */
-    bool    depth0_ = false;
-    int32_t probe_every_ = kProbeEvery;
-    bool    zero_ = false;
-    int32_t zero_held_ = 0;                       /* cycles since zero_ last moved */
-    int32_t probe_left_ = 0;
-    int32_t probe_d_ = 0;
-    int32_t since_probe_ = 0;                     /* cycles at 0 since the last probe */
-    int32_t zero_run_ = 0;                        /* consecutive cycles the head has not run */
-    int32_t backoff_max_ = 0, backoff_k_ = 0;
-    int64_t cycles_ = 0;                          /* cycles planned */
-    /* The plain step's time by decode rows (no head round), and per row class how many plain
-     * samples it holds and the cycle of the last. */
-    StepCost plain_{kRowCost};
-    int64_t plain_n_[kCostClasses] = {};
-    int64_t plain_at_[kCostClasses] = {};
-    int64_t plain_probe_at_ = 0;                  /* cycles_ at the last plain probe's start */
-    /* The drafting steps per row class: how many were timed, and the MEASURED tokens and time of
-     * those that said what they emitted (moving averages, any depth). */
-    int64_t dn_[kCostClasses] = {};
-    double  dtok_[kCostClasses] = {};
-    double  dms_[kCostClasses] = {};
-    int64_t dtn_[kCostClasses] = {};
-    int64_t n_zero_ = 0, n_probe_ = 0, n_zero_moves_ = 0;
-    bool    zero_now() const {
-        return adapt_ && depth0_ && (probe_left_ > 0 ? probe_d_ == 0 : zero_);
-    }
-    static int cost_class(int n_rows);
-    /* Depth 0's half of plan_step: tok[d] the expected tokens and drafts[d] the drafts at each
-     * depth, `plain` the rows that draft nothing. */
-    void    plan_zero(const double* tok, const int* drafts, double plain, int n_rows);
-
-    /* Fill a sequence's estimate from the prior and set its first stop. */
-    void    start(DraftAdapt& s) const;
-    /* The deepest draft whose chance of being emitted is at least kDraftMinChance. */
-    int     stop_of(const float* a) const;
+    Params                  p_;
+    RadRustDraftController* rust_ = nullptr;
 };
 
 }  /* namespace rad */

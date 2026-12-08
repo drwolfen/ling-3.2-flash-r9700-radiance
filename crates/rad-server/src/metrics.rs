@@ -495,6 +495,100 @@ pub unsafe extern "C" fn rad_rust_hist_snapshot(
     copy_n
 }
 
+unsafe fn write_f64_buf(vals: &[f64], out: *mut f64, cap: usize) -> usize {
+    if !out.is_null() && cap > 0 {
+        let copy_n = vals.len().min(cap);
+        slice::from_raw_parts_mut(out, copy_n).copy_from_slice(&vals[..copy_n]);
+    }
+    vals.len()
+}
+
+/// Writes [`buckets_ttft`] into `out` (up to `cap` elements) and returns total length.
+///
+/// # Safety
+/// `out` must be null (when `cap == 0`) or writable for `cap` `f64` elements.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_buckets_ttft(out: *mut f64, cap: usize) -> usize {
+    write_f64_buf(&buckets_ttft(), out, cap)
+}
+
+/// Writes [`buckets_tpot`] into `out` (up to `cap` elements) and returns total length.
+///
+/// # Safety
+/// `out` must be null (when `cap == 0`) or writable for `cap` `f64` elements.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_buckets_tpot(out: *mut f64, cap: usize) -> usize {
+    write_f64_buf(&buckets_tpot(), out, cap)
+}
+
+/// Writes [`buckets_latency`] into `out` (up to `cap` elements) and returns total length.
+///
+/// # Safety
+/// `out` must be null (when `cap == 0`) or writable for `cap` `f64` elements.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_buckets_latency(out: *mut f64, cap: usize) -> usize {
+    write_f64_buf(&buckets_latency(), out, cap)
+}
+
+/// Writes [`buckets_1_2_5`] into `out` (up to `cap` elements) and returns total length.
+///
+/// # Safety
+/// `out` must be null (when `cap == 0`) or writable for `cap` `f64` elements.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_buckets_1_2_5(
+    max_value: i64,
+    out: *mut f64,
+    cap: usize,
+) -> usize {
+    write_f64_buf(&buckets_1_2_5(max_value), out, cap)
+}
+
+/// Escapes Prometheus label bytes `ptr[..len]` and passes the escaped UTF-8 slice to `cb`.
+///
+/// # Safety
+/// `ptr` must be null (when `len == 0`) or readable for `len` bytes; `cb` must be safe to invoke
+/// synchronously.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_esc_label(
+    ptr: *const u8,
+    len: usize,
+    cb: Option<extern "C" fn(*mut core::ffi::c_void, *const u8, usize)>,
+    ctx: *mut core::ffi::c_void,
+) {
+    let raw = if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ptr, len)
+    };
+    let s = String::from_utf8_lossy(raw);
+    let escaped = esc_label(&s);
+    if let Some(f) = cb {
+        f(ctx, escaped.as_ptr(), escaped.len());
+    }
+}
+
+/// Formats `v` for Prometheus text exposition into `out` (up to `cap - 1` bytes plus NUL),
+/// returning the untruncated byte length.
+///
+/// # Safety
+/// `out` must be null (when `cap == 0`) or writable for `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_fmt_prom_num(
+    v: f64,
+    out: *mut std::os::raw::c_char,
+    cap: usize,
+) -> usize {
+    let mut text = String::with_capacity(32);
+    push_prom_num(&mut text, v);
+    if !out.is_null() && cap > 0 {
+        let bytes = text.as_bytes();
+        let copy_len = bytes.len().min(cap - 1);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, copy_len);
+        *out.add(copy_len) = 0;
+    }
+    text.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +696,32 @@ mod tests {
             assert!(txt.contains("vllm:request_prompt_tokens_count{model_name=\"qwen\",engine=\"0\"} 2\n"));
 
             rad_rust_hist_free(h);
+
+            let mut b = [0.0f64; 32];
+            assert_eq!(rad_rust_buckets_ttft(b.as_mut_ptr(), 32), 22);
+            assert_eq!(rad_rust_buckets_tpot(b.as_mut_ptr(), 32), 19);
+            assert_eq!(rad_rust_buckets_latency(b.as_mut_ptr(), 32), 21);
+            assert_eq!(rad_rust_buckets_1_2_5(32768, b.as_mut_ptr(), 32), 14);
+
+            extern "C" fn collect_str(ctx: *mut core::ffi::c_void, p: *const u8, n: usize) {
+                let s = unsafe { &mut *(ctx as *mut String) };
+                s.push_str(unsafe { core::str::from_utf8_unchecked(slice::from_raw_parts(p, n)) });
+            }
+            let mut lbl = String::new();
+            let lraw = b"a\"b\\c\nd";
+            rad_rust_esc_label(
+                lraw.as_ptr(),
+                lraw.len(),
+                Some(collect_str),
+                (&mut lbl as *mut String) as *mut core::ffi::c_void,
+            );
+            assert_eq!(lbl, "a\\\"b\\\\c\\nd");
+
+            let mut nbuf = [0 as std::os::raw::c_char; 64];
+            let nn = rad_rust_fmt_prom_num(0.014708911, nbuf.as_mut_ptr(), nbuf.len());
+            let nc = std::ffi::CStr::from_ptr(nbuf.as_ptr()).to_str().unwrap();
+            assert_eq!(nn, nc.len());
+            assert_eq!(nc, "0.014708911");
         }
     }
 }

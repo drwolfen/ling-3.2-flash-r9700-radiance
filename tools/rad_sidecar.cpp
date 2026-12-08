@@ -1,79 +1,61 @@
 /* rad-sidecar -- a weight sidecar: some of a container's plain weights, quantised, in a small
- * container of their own.
- *
- * usage: rad-sidecar <model.rad> -o <sidecar.rad> (--recipe FILE | --quant RULE)...
- *                    [--home DIR] [--plan-only] [-v]
- *
- * Every entry of <model.rad> the recipe's first matching rule decides (rad-convert's rules, the
- * same spellings, core/format/recipe.h) is read as f32 from its plain planes (bf16, f16 or f32)
- * and quantised by that rule's quantiser through the loop rad-convert writes containers by
- * (core/format/quantise.h), so the sidecar holds the numbers rad-convert would have written from
- * the same values. The engine serves it under `weight-sidecar: FILE`: each sidecar entry stands
- * in for the container's entry of the same name and logical shape (core/engine_bringup.cpp,
- * Engine::open_weight_sidecar). The container is only read.
- *
- * Refused: a matched entry that is a routed expert's (the container's expert directory addresses
- * those at a fixed stride), or one whose planes are not plain floats (a quantised weight is not
- * quantised again here). A rule its quantiser declines (a norm under a matrix glob) leaves that
- * entry in the container, as rad-convert keeps it. The sidecar records the container's size and
- * entry count (sidecar.container_bytes / sidecar.container_entries), which the engine checks,
- * and the recipe as written.
- */
+ * container of their own. */
 #include "iface.h"
+#include "tools_rust_ffi.h"
 #include "format/encoding.h"
 #include "format/quantise.h"
 #include "format/recipe.h"
 #include "plugin/registry.h"
 #include "rad_quant.h"
 
-#include <sys/stat.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <deque>
 #include <map>
 #include <string>
-#include <tuple>
 #include <vector>
 
 using namespace rad;
 
 namespace {
 
-void usage() {
-    std::printf(
-        "rad-sidecar -- some of a container's plain weights, quantised, as a sidecar the engine "
-        "serves in their place\n"
-        "\n"
-        "usage: rad-sidecar <model.rad> -o <sidecar.rad> (--recipe FILE | --quant RULE)... "
-        "[options]\n"
-        "\n"
-        "  -o, --out FILE     the sidecar to write\n"
-        "      --recipe FILE  rules as rad-convert reads them: PATTERN  QUANTISER  key=value ...;\n"
-        "                     the first rule whose glob matches an entry's name decides it; an\n"
-        "                     entry no rule matches is left out\n"
-        "      --quant RULE   'PATTERN=QUANTISER:key=value,...', ahead of the recipe file's\n"
-        "                     rules. Repeatable\n"
-        "      --home DIR     $RADIANCE_HOME (its quantizers/)\n"
-        "      --plan-only    print what each matched entry becomes, write nothing\n"
-        "  -v, --verbose\n"
-        "  -h, --help\n"
-        "\n"
-        "Serve it with weight-sidecar: <sidecar.rad> in the model's entry beside model: "
-        "<model.rad>.\n");
+struct SidecarArgs {
+    std::string in, out, home;
+    std::vector<std::string> recipe_files, quant_flags;
+};
+
+void on_in_cb(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<SidecarArgs*>(ctx)->in.assign(reinterpret_cast<const char*>(p), n);
+}
+void on_out_cb(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<SidecarArgs*>(ctx)->out.assign(reinterpret_cast<const char*>(p), n);
+}
+void on_home_cb(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<SidecarArgs*>(ctx)->home.assign(reinterpret_cast<const char*>(p), n);
+}
+void on_recipe_cb(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<SidecarArgs*>(ctx)->recipe_files.emplace_back(reinterpret_cast<const char*>(p), n);
+}
+void on_quant_cb(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<SidecarArgs*>(ctx)->quant_flags.emplace_back(reinterpret_cast<const char*>(p), n);
+}
+
+void collect_str(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(p), n);
 }
 
 std::string basename_of(const std::string& p) {
-    const size_t s = p.find_last_of('/');
-    return s == std::string::npos ? p : p.substr(s + 1);
+    std::string out;
+    rad_rust_sidecar_basename(reinterpret_cast<const uint8_t*>(p.data()), p.size(),
+                              collect_str, &out);
+    return out;
 }
 
 std::string enc_text(const RadEncoding& e) {
-    char b[200];
-    rad_enc_format(&e, b, sizeof b);
-    return b;
+    std::string out;
+    rad_rust_sidecar_enc_text(&e, collect_str, &out);
+    return out;
 }
 
 struct Job {
@@ -90,44 +72,29 @@ struct Job {
 }  /* namespace */
 
 int main(int argc, char** argv) {
-    std::string in, out, home = rad_home();
-    std::vector<std::string> recipe_files, quant_flags;
+    SidecarArgs args;
+    const std::string def_home = rad_home();
     bool plan_only = false, verbose = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        auto next = [&](const char* what) {
-            return rad_flag_value("rad-sidecar", argc, argv, &i, what);
-        };
-        if (a == "-h" || a == "--help") { usage(); return 0; }
-        else if (a == "-o" || a == "--out") out = next("--out");
-        else if (a == "--recipe") recipe_files.push_back(next("--recipe"));
-        else if (a == "--quant") quant_flags.push_back(next("--quant"));
-        else if (a == "--home") home = next("--home");
-        else if (a == "--plan-only") plan_only = true;
-        else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
-        else if (!a.empty() && a[0] == '-') {
-            std::fprintf(stderr, "rad-sidecar: unrecognised argument '%s'. Try --help.\n",
-                         a.c_str());
-            return 2;
-        } else if (in.empty()) in = a;
-        else { std::fprintf(stderr, "rad-sidecar: more than one input given\n"); return 2; }
-    }
-    if (in.empty() || (out.empty() && !plan_only) ||
-        (recipe_files.empty() && quant_flags.empty())) {
-        usage();
-        return 2;
-    }
+    const int prc = rad_rust_sidecar_parse_args(
+        argc, argv, def_home.c_str(), &plan_only, &verbose,
+        on_in_cb, on_out_cb, on_home_cb, on_recipe_cb, on_quant_cb, &args);
+    if (prc == 1) return 0;
+    if (prc != 0) return prc;
+    if (verbose) log_set_level(Log::Debug);
 
-    /* ---- the rules, typed by the quantisers' own option tables */
+    const std::string& in = args.in;
+    const std::string& out = args.out;
+    const std::string& home = args.home;
+
     Recipe recipe;
-    for (const std::string& q : quant_flags) {
+    for (const std::string& q : args.quant_flags) {
         std::string why;
         if (recipe.add_flag(q, &why) < 0) {
             RAD_ERR("--quant %s: %s", q.c_str(), why.c_str());
             return 2;
         }
     }
-    for (const std::string& f : recipe_files) {
+    for (const std::string& f : args.recipe_files) {
         std::string text, why;
         if (!read_file_bytes(f, &text)) {
             RAD_ERR("--recipe %s cannot be read", f.c_str());
@@ -146,7 +113,6 @@ int main(int argc, char** argv) {
         by_rule[&r] = &compiled.back();
     }
 
-    /* ---- the plan: every matched entry, its encoding as the quantiser answers it */
     RadFile f;
     RAD_TRY(f.open(in.c_str()));
     std::vector<Job> jobs;
@@ -157,18 +123,14 @@ int main(int argc, char** argv) {
         const RecipeRule* r = recipe.match(name);
         if (!r) continue;
         const RadEncoding& se = f.encoding(e);
-        if (e.expert >= 0) {
-            RAD_ERR("%s (%s) matches '%s', a routed expert's weight: the container's expert "
-                    "directory addresses those at a fixed stride, so a sidecar does not replace "
-                    "them", r->origin.c_str(), r->pattern.c_str(), name.c_str());
-            return 2;
-        }
-        const uint32_t dt = se.n_planes == 1 ? se.plane[0].dtype : (uint32_t)RAD_DT_INVALID;
-        if (!rad_enc_is(&se, "plain") || se.n_planes != 1 ||
-            (dt != RAD_BF16 && dt != RAD_F16 && dt != RAD_F32)) {
-            RAD_ERR("%s (%s) matches '%s', which the container holds as %s: only plain bf16 / "
-                    "f16 / f32 weights are quantised here, not a quantised one again",
-                    r->origin.c_str(), r->pattern.c_str(), name.c_str(), enc_text(se).c_str());
+        int64_t rows = 1, cols = 1;
+        uint8_t err[1024] = {0};
+        if (!rad_rust_sidecar_validate_entry(
+                reinterpret_cast<const uint8_t*>(r->origin.data()), r->origin.size(),
+                reinterpret_cast<const uint8_t*>(r->pattern.data()), r->pattern.size(),
+                reinterpret_cast<const uint8_t*>(name.data()), name.size(),
+                e.expert, &se, e.rank, e.shape, &rows, &cols, err, sizeof err)) {
+            RAD_ERR("%s", reinterpret_cast<const char*>(err));
             return 2;
         }
         Job j;
@@ -178,9 +140,6 @@ int main(int argc, char** argv) {
         j.qw.name = nullptr;
         j.qw.rank = e.rank;
         for (uint32_t k = 0; k < RAD_MAX_RANK; ++k) j.qw.shape[k] = e.shape[k];
-        const int64_t cols = e.rank ? e.shape[e.rank - 1] : 1;
-        int64_t rows = 1;
-        for (uint32_t k = 0; k + 1 < e.rank; ++k) rows *= e.shape[k];
         j.qw.rows = rows;
         j.qw.cols = cols;
         j.qw.layer = e.layer;
@@ -188,7 +147,6 @@ int main(int argc, char** argv) {
         j.qw.importance = nullptr;
         jobs.push_back(std::move(j));
     }
-    /* names point into the jobs' own strings once the vector stops moving */
     for (Job& j : jobs) j.qw.name = j.name.c_str();
     std::vector<Job> keep;
     for (Job& j : jobs) {
@@ -214,20 +172,25 @@ int main(int argc, char** argv) {
                 "nothing to write", in.c_str(), (long long)declined);
         return 2;
     }
-    /* movement-unit order, as rad-convert writes: model-level weights, then each layer's */
-    std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) {
-        return std::make_tuple(a.e->layer < 0 ? -1 : a.e->layer, a.name) <
-               std::make_tuple(b.e->layer < 0 ? -1 : b.e->layer, b.name);
-    });
-    /* the sort moved the names; point each at its own string again */
+    {
+        std::vector<RadRustSidecarJobSortKey> keys(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            keys[i] = { i, jobs[i].e->layer,
+                        reinterpret_cast<const uint8_t*>(jobs[i].name.data()), jobs[i].name.size() };
+        }
+        std::vector<size_t> order(jobs.size());
+        rad_rust_sidecar_sort_jobs(keys.data(), keys.size(), order.data());
+        std::vector<Job> sorted;
+        sorted.reserve(jobs.size());
+        for (size_t idx : order) sorted.push_back(std::move(jobs[idx]));
+        jobs.swap(sorted);
+    }
     for (Job& j : jobs) j.qw.name = j.name.c_str();
     for (const Job& j : jobs) src_bytes += (int64_t)j.e->bytes;
     if (plan_only) {
         int64_t nb = 0;
         for (const Job& j : jobs) {
-            int64_t b = 0;
-            for (int k = 0; k < j.enc.n_planes; ++k)
-                b += rad_enc_plane_bytes(&j.enc.plane[k], j.qw.rows, j.qw.cols);
+            const int64_t b = rad_rust_sidecar_plan_bytes(&j.enc, j.qw.rows, j.qw.cols);
             nb += b;
             std::printf("%-52s %-24s -> %-48s %12lld -> %12lld bytes (%s)\n", j.name.c_str(),
                         enc_text(f.encoding(*j.e)).c_str(), enc_text(j.enc).c_str(),
@@ -239,7 +202,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    /* ---- the sidecar */
     RadWriter w;
     RAD_TRY(w.begin(out.c_str()));
     w.set_arch(f.str(f.header().arch_id));

@@ -1,8 +1,6 @@
-/* The vision-only extension, for Gemma 4 MoE and Inkling 2. The base container supplies the entire
- * decoder and drafter. The architecture's checkpoint maps are used only for the new encoder
- * weights, which are the checkpoint's bf16 tensors (an Inkling 2 tower's q and k rows permuted by
- * its row-piece maps). */
+/* The vision-only extension, for Gemma 4 MoE and Inkling 2. */
 #include "iface.h"
+#include "tools_rust_ffi.h"
 #include "format/checkpoint.h"
 #include "mm/processor.h"
 #include "text/tokenizer.h"
@@ -12,21 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
-#include <sys/stat.h>
-#include <tuple>
 #include <unistd.h>
 
 namespace rad {
 namespace {
-
-bool vision_metadata(std::string_view k) {
-    return (k.starts_with("vision_config.") && k != "vision_config._name_or_path") ||
-           k.starts_with("processor.image_processor.") ||
-           k.starts_with("processor.video_processor.") ||
-           k == "vision_soft_tokens_per_image" || k == "image_token_id" ||
-           k == "video_token_id" || k == "boi_token_id" || k == "eoi_token_id" ||
-           k == "text_config.use_bidirectional_attention" || k == "use_bidirectional_attention";
-}
 
 std::string meta_value(const RadFile& f, const RadFileKV& kv) {
     if (kv.type == RAD_P_INT) return std::to_string(kv.v.i);
@@ -34,8 +21,6 @@ std::string meta_value(const RadFile& f, const RadFileKV& kv) {
     return f.str(kv.v.s);
 }
 
-/* The temporary directory is private and beside the destination. A hard link publishes the
- * validated file atomically, failing even if the destination appeared after the initial check. */
 struct PendingOutput {
     std::string dir, path;
     ~PendingOutput() {
@@ -87,11 +72,10 @@ int copy_vocab(RadWriter& writer, const RadFile& base, bool aux) {
 }  /* namespace */
 
 int rad_add_gemma4_vision(const std::string& base_path, const std::string& input,
-                         const std::string& config_dir, const std::string& out,
-                         const std::string& home, const std::vector<std::string>& hierarchy,
-                         bool plan_only) {
-    struct stat st{};
-    if (::lstat(out.c_str(), &st) == 0 || errno != ENOENT) {
+                          const std::string& config_dir, const std::string& out,
+                          const std::string& home, const std::vector<std::string>& hierarchy,
+                          bool plan_only) {
+    if (!rad_rust_vision_output_available(out.c_str())) {
         RAD_ERR("%s: --add-vision requires a new output path", out.c_str());
         return RAD_E_INVAL;
     }
@@ -99,47 +83,64 @@ int rad_add_gemma4_vision(const std::string& base_path, const std::string& input
     RadFile base;
     RAD_TRY(base.open(base_path.c_str()));
     const RadFileHeader& h = base.header();
-    /* The families this tool extends, each with its tower's vision_config.model_type. */
     const std::string arch = base.str(h.arch_id);
+    const std::string quant = base.str(h.quant);
+    const std::string enc_meta = base.get_s("radiance.encoder", "");
     const bool inkling = arch == "inkling2";
-    const char* tower = inkling ? "inkling2_vision" : "gemma4_vision";
-    if ((arch != "gemma4" && !inkling) || *base.str(h.quant) ||
-        *base.get_s("radiance.encoder", "") || !base.vocab()) {
-        RAD_ERR("--add-vision requires a text-only gemma4 MoE or inkling2 container with its "
-                "original vocab");
-        return RAD_E_UNSUPPORTED;
+    uint8_t err[1024] = {0};
+    {
+        const int32_t rc = rad_rust_vision_validate_base(
+            reinterpret_cast<const uint8_t*>(arch.data()), arch.size(),
+            reinterpret_cast<const uint8_t*>(quant.data()), quant.size(),
+            reinterpret_cast<const uint8_t*>(enc_meta.data()), enc_meta.size(),
+            (bool)base.vocab(), err, sizeof err);
+        if (rc != RAD_OK) {
+            RAD_ERR("%s", reinterpret_cast<const char*>(err));
+            return rc;
+        }
     }
+
     Checkpoint ck;
     if (!config_dir.empty()) ck.set_meta_dir(config_dir);
     RAD_TRY(ck.open(input));
     const MetaOwn& source = ck.meta();
-    /* Inkling 2 ships its experts NVFP4 and MXFP8 (the source states a quant); its tower is bf16
-     * all the same, which `provide` below insists on, weight by weight. */
-    if (ck.is_gguf() || source.arch != arch || (!source.quant.empty() && !inkling) ||
-        source.m.n_expert <= 0 ||
-        std::string_view(rad_meta_gets(&source.m, "vision_config.model_type", "")) != tower) {
-        RAD_ERR("--add-vision requires a %s safetensors source with %s config",
-                inkling ? "Inkling 2" : "Gemma 4 MoE", tower);
-        return RAD_E_UNSUPPORTED;
+    const std::string vtype = rad_meta_gets(&source.m, "vision_config.model_type", "");
+    {
+        err[0] = 0;
+        const int32_t rc = rad_rust_vision_validate_source(
+            reinterpret_cast<const uint8_t*>(arch.data()), arch.size(), ck.is_gguf(),
+            reinterpret_cast<const uint8_t*>(source.arch.data()), source.arch.size(),
+            reinterpret_cast<const uint8_t*>(source.quant.data()), source.quant.size(),
+            source.m.n_expert,
+            reinterpret_cast<const uint8_t*>(vtype.data()), vtype.size(), err, sizeof err);
+        if (rc != RAD_OK) {
+            RAD_ERR("%s", reinterpret_cast<const char*>(err));
+            return rc;
+        }
     }
 
     MetaOwn meta;
     meta.arch = base.str(h.arch_id);
     meta.name = base.str(h.model_name);
     meta.m = source.m;
-    for (const auto& [key, expected] : std::initializer_list<std::pair<const char*, int64_t>>{
-             {"n_layers", source.m.n_layers}, {"n_embd", source.m.n_embd},
-             {"n_head", source.m.n_head}, {"n_head_kv", source.m.n_head_kv},
-             {"head_dim", source.m.head_dim}, {"n_ff", source.m.n_ff},
-             {"n_vocab", source.m.n_vocab}, {"n_expert", source.m.n_expert}}) {
-        int64_t n = 0;
-        if (!base.get_i(key, &n) || n <= 0 || n != expected) {
-            RAD_ERR("--add-vision: base and source have different or missing '%s'", key);
-            return RAD_E_INVAL;
+    {
+        const char* keys[8] = { "n_layers", "n_embd", "n_head", "n_head_kv",
+                                "head_dim", "n_ff", "n_vocab", "n_expert" };
+        const int64_t src_vals[8] = { source.m.n_layers, source.m.n_embd, source.m.n_head,
+                                      source.m.n_head_kv, source.m.head_dim, source.m.n_ff,
+                                      source.m.n_vocab, source.m.n_expert };
+        bool base_ok[8] = {};
+        int64_t base_vals[8] = {};
+        for (int i = 0; i < 8; ++i) base_ok[i] = base.get_i(keys[i], &base_vals[i]);
+        err[0] = 0;
+        const int32_t rc = rad_rust_vision_check_dims(keys, base_ok, base_vals, src_vals, 8,
+                                                      err, sizeof err);
+        if (rc != RAD_OK) {
+            RAD_ERR("%s", reinterpret_cast<const char*>(err));
+            return rc;
         }
     }
-    /* Inkling 2's config states no trained context (the container holds 0); the declare below
-     * only needs a positive one to size its buffers. */
+
     if (!base.get_i("n_ctx_train", &meta.m.n_ctx_train) || meta.m.n_ctx_train < 0 ||
         (meta.m.n_ctx_train == 0 && !inkling))
         return RAD_E_FORMAT;
@@ -160,7 +161,8 @@ int rad_add_gemma4_vision(const std::string& base_path, const std::string& input
     std::vector<size_t> added_meta;
     for (size_t i = 0; i < source.keys.size(); ++i) {
         const std::string& key = source.keys[i];
-        if (!vision_metadata(key)) continue;
+        if (!rad_rust_vision_is_metadata(reinterpret_cast<const uint8_t*>(key.data()), key.size()))
+            continue;
         const char* old = meta.get(key);
         if (old && source.vals[i] != old) {
             RAD_ERR("--add-vision: metadata '%s' differs between the base and vision source",
@@ -179,8 +181,6 @@ int rad_add_gemma4_vision(const std::string& base_path, const std::string& input
         RAD_ERR("--add-vision: invalid processor metadata: %s", why.c_str());
         return RAD_E_INVAL;
     }
-    /* Gemma 4 numbers its media tokens in the config; Inkling 2's are vocabulary words the
-     * engine resolves at startup (mm::Processor::init). */
     for (int32_t id : {media.tok_image, media.tok_video, media.tok_start, media.tok_end}) {
         if (inkling) break;
         if (id < 0 || (uint32_t)id >= base.vocab().h->n_tokens) {
@@ -300,12 +300,21 @@ int rad_add_gemma4_vision(const std::string& base_path, const std::string& input
              (long long)base.entry_count(), jobs.size() - (size_t)base.entry_count());
     if (plan_only) return RAD_OK;
 
-    std::sort(jobs.begin(), jobs.end(), [](const VisionJob& a, const VisionJob& b) {
-        const auto key = [](const RadWriter::Weight& w) {
-            return std::tie(w.layer, w.expert, w.slot, w.name);
-        };
-        return key(a.weight) < key(b.weight);
-    });
+    {
+        std::vector<RadRustVisionSortKey> keys(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            const auto& w = jobs[i].weight;
+            keys[i] = { i, w.layer, w.expert, w.slot,
+                        reinterpret_cast<const uint8_t*>(w.name.data()), w.name.size() };
+        }
+        std::vector<size_t> order(jobs.size());
+        rad_rust_vision_sort_jobs(keys.data(), keys.size(), order.data());
+        std::vector<VisionJob> sorted;
+        sorted.reserve(jobs.size());
+        for (size_t idx : order) sorted.push_back(std::move(jobs[idx]));
+        jobs.swap(sorted);
+    }
+
     PendingOutput pending;
     RAD_TRY(pending.begin(out));
     RadWriter writer;

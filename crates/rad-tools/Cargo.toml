@@ -1,0 +1,12 @@
+[package]
+name = "rad-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rad-core = { workspace = true }
+rad-format = { workspace = true }
+rad-text = { workspace = true }
+rad-sample = { workspace = true }
+libc = { workspace = true }

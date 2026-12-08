@@ -532,6 +532,487 @@ pub unsafe extern "C" fn rad_rust_pcache_sum64(h: u64, p: *const u8, n: usize) -
     sum64(h, std::slice::from_raw_parts(p, n))
 }
 
+#[no_mangle]
+pub extern "C" fn rad_rust_pcache_age_of(now: u64, t: u64) -> u64 {
+    age_of(now, t)
+}
+
+#[no_mangle]
+pub extern "C" fn rad_rust_pcache_stamp_of(now: u64, age: u64) -> u64 {
+    stamp_of(now, age)
+}
+
+#[repr(C)]
+pub struct RadRustPcacheEntryRef {
+    pub key: BlockHash,
+    pub age_ns: u64,
+    pub depth: i64,
+    pub n_children: u8,
+    pub tokens: *const i32,
+    pub slot_data: *const u8,
+}
+
+#[repr(C)]
+pub struct RadRustPcacheSnapRef {
+    pub prefix: BlockHash,
+    pub session: u64,
+    pub pos: i64,
+    pub age_ns: u64,
+    pub ck_data: *const u8,
+}
+
+#[repr(C)]
+pub struct RadRustPcacheSessionRef {
+    pub id: u64,
+    pub n_tokens: i64,
+    pub first_seen_age_ns: u64,
+    pub last_used_age_ns: u64,
+    pub label: *const u8,
+    pub label_len: usize,
+    pub chain: *const BlockHash,
+    pub chain_len: usize,
+}
+
+fn open_tmp_exclusive(tmp_path: &Path) -> std::io::Result<fs::File> {
+    let _ = fs::remove_file(tmp_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(tmp_path)
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path)
+    }
+}
+
+/// Streams a prefix cache snapshot to `path` via `<path>.tmp` with mode `0600` (`O_NOFOLLOW`),
+/// fsync, and atomic rename.
+///
+/// # Safety
+/// `path`, `identity`, and non-empty entry/snap/session arrays and their inner data pointers must
+/// remain valid for the duration of the call. `out_bytes` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_pcache_write_file(
+    path: *const std::ffi::c_char,
+    identity: *const std::ffi::c_char,
+    slot_bytes: i64,
+    ck_bytes: i64,
+    block_size: i64,
+    entries: *const RadRustPcacheEntryRef,
+    n_entries: usize,
+    snaps: *const RadRustPcacheSnapRef,
+    n_snaps: usize,
+    sessions: *const RadRustPcacheSessionRef,
+    n_sessions: usize,
+    out_bytes: *mut i64,
+) -> i32 {
+    if !out_bytes.is_null() {
+        *out_bytes = 0;
+    }
+    if path.is_null() || identity.is_null() || slot_bytes < 0 || ck_bytes < 0 || block_size <= 0 {
+        return RAD_E_FORMAT;
+    }
+    let path_str = std::ffi::CStr::from_ptr(path).to_string_lossy();
+    let id_str = std::ffi::CStr::from_ptr(identity).to_string_lossy();
+    let p = Path::new(path_str.as_ref());
+    let mut tmp_os = p.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+
+    let f = match open_tmp_exclusive(&tmp_path) {
+        Ok(f) => f,
+        Err(_) => return RAD_E_IO,
+    };
+
+    let full_id = pcache_file_id(&id_str, slot_bytes, ck_bytes, block_size);
+    let id_bytes = full_id.as_bytes();
+    let Ok(id_len) = u32::try_from(id_bytes.len()) else {
+        let _ = fs::remove_file(&tmp_path);
+        return RAD_E_FORMAT;
+    };
+
+    let ent_slice = if n_entries == 0 || entries.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(entries, n_entries)
+    };
+    let snap_slice = if n_snaps == 0 || snaps.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(snaps, n_snaps)
+    };
+    let sess_slice = if n_sessions == 0 || sessions.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(sessions, n_sessions)
+    };
+
+    let write_res: Result<i64, i32> = (|| {
+        let mut hw = HashWriter::new(BufWriter::with_capacity(1 << 20, f));
+        hw.raw(&id_len.to_ne_bytes()).map_err(|_| RAD_E_IO)?;
+        hw.raw(id_bytes).map_err(|_| RAD_E_IO)?;
+        hw.put_u64(ent_slice.len() as u64).map_err(|_| RAD_E_IO)?;
+        hw.put_u64(snap_slice.len() as u64).map_err(|_| RAD_E_IO)?;
+        hw.put_u64(sess_slice.len() as u64).map_err(|_| RAD_E_IO)?;
+
+        let tok_bytes_len = (block_size as usize) * std::mem::size_of::<i32>();
+        let slot_len = slot_bytes as usize;
+        for e in ent_slice {
+            hw.put_block_hash(e.key).map_err(|_| RAD_E_IO)?;
+            hw.put_u64(e.age_ns).map_err(|_| RAD_E_IO)?;
+            hw.put_i64(e.depth).map_err(|_| RAD_E_IO)?;
+            hw.put_u8(e.n_children).map_err(|_| RAD_E_IO)?;
+            let tb = if tok_bytes_len > 0 && !e.tokens.is_null() {
+                std::slice::from_raw_parts(e.tokens.cast::<u8>(), tok_bytes_len)
+            } else {
+                &[]
+            };
+            hw.put(tb).map_err(|_| RAD_E_IO)?;
+            let sb = if slot_len > 0 && !e.slot_data.is_null() {
+                std::slice::from_raw_parts(e.slot_data, slot_len)
+            } else {
+                &[]
+            };
+            hw.put(sb).map_err(|_| RAD_E_IO)?;
+        }
+
+        let ck_len = ck_bytes as usize;
+        for c in snap_slice {
+            hw.put_block_hash(c.prefix).map_err(|_| RAD_E_IO)?;
+            hw.put_u64(K_RESTORED_ID | c.session)
+                .map_err(|_| RAD_E_IO)?;
+            hw.put_i64(c.pos).map_err(|_| RAD_E_IO)?;
+            hw.put_u64(c.age_ns).map_err(|_| RAD_E_IO)?;
+            let cb = if ck_len > 0 && !c.ck_data.is_null() {
+                std::slice::from_raw_parts(c.ck_data, ck_len)
+            } else {
+                &[]
+            };
+            hw.put(cb).map_err(|_| RAD_E_IO)?;
+        }
+
+        for s in sess_slice {
+            let Ok(label_len) = u32::try_from(s.label_len) else {
+                return Err(RAD_E_FORMAT);
+            };
+            hw.put_u64(K_RESTORED_ID | s.id).map_err(|_| RAD_E_IO)?;
+            hw.put_i64(s.n_tokens).map_err(|_| RAD_E_IO)?;
+            hw.put_u64(s.first_seen_age_ns).map_err(|_| RAD_E_IO)?;
+            hw.put_u64(s.last_used_age_ns).map_err(|_| RAD_E_IO)?;
+            hw.put_u32(label_len).map_err(|_| RAD_E_IO)?;
+            let lb = if s.label_len > 0 && !s.label.is_null() {
+                std::slice::from_raw_parts(s.label, s.label_len)
+            } else {
+                &[]
+            };
+            hw.put(lb).map_err(|_| RAD_E_IO)?;
+            hw.put_u64(s.chain_len as u64).map_err(|_| RAD_E_IO)?;
+            let ch_bytes = s.chain_len * std::mem::size_of::<BlockHash>();
+            let cb = if ch_bytes > 0 && !s.chain.is_null() {
+                std::slice::from_raw_parts(s.chain.cast::<u8>(), ch_bytes)
+            } else {
+                &[]
+            };
+            hw.put(cb).map_err(|_| RAD_E_IO)?;
+        }
+
+        let sum = hw.sum;
+        hw.raw(&sum.to_ne_bytes()).map_err(|_| RAD_E_IO)?;
+        hw.w.flush().map_err(|_| RAD_E_IO)?;
+        let inner = hw.w.into_inner().map_err(|_| RAD_E_IO)?;
+        inner.sync_all().map_err(|_| RAD_E_IO)?;
+        let len = inner.metadata().map(|m| m.len() as i64).unwrap_or(0);
+        Ok(len)
+    })();
+
+    let bytes = match write_res {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return e;
+        }
+    };
+    if !out_bytes.is_null() {
+        *out_bytes = bytes;
+    }
+    if fs::rename(&tmp_path, p).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return RAD_E_IO;
+    }
+    RAD_OK
+}
+
+/// Callback table for streaming `rad_rust_pcache_read_file` directly into C++ arenas.
+#[repr(C)]
+pub struct RadRustPcacheReadCallbacks {
+    pub ctx: *mut std::ffi::c_void,
+    pub entry_alloc: extern "C" fn(*mut std::ffi::c_void, *const BlockHash, *mut i32) -> *mut u8,
+    pub entry_abort: extern "C" fn(*mut std::ffi::c_void, i32),
+    pub entry_commit:
+        extern "C" fn(*mut std::ffi::c_void, *const BlockHash, u64, i64, u8, *const i32, i32),
+    pub snap_alloc:
+        extern "C" fn(*mut std::ffi::c_void, *const BlockHash, i64, *mut i32) -> *mut u8,
+    pub snap_abort: extern "C" fn(*mut std::ffi::c_void, i32),
+    pub snap_commit:
+        extern "C" fn(*mut std::ffi::c_void, *const BlockHash, u64, i64, u64, i32),
+    pub on_session: extern "C" fn(
+        *mut std::ffi::c_void,
+        u64,
+        i64,
+        u64,
+        u64,
+        *const u8,
+        usize,
+        *const BlockHash,
+        usize,
+    ),
+    pub on_cold_reason: Option<extern "C" fn(*mut std::ffi::c_void, *const u8, usize)>,
+}
+
+/// Reads and unlinks a `pcache-v120.bin` file once, verifying ownership, permissions, identity,
+/// and `sum64` checksum while streaming payloads directly into arena buffers.
+///
+/// # Safety
+/// `path`, `identity`, and `cb` must be valid; `out_bytes` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_pcache_read_file(
+    path: *const std::ffi::c_char,
+    identity: *const std::ffi::c_char,
+    ready: bool,
+    slot_bytes: i64,
+    ck_bytes: i64,
+    block_size: i64,
+    cb: *const RadRustPcacheReadCallbacks,
+    out_bytes: *mut i64,
+) -> i32 {
+    if !out_bytes.is_null() {
+        *out_bytes = 0;
+    }
+    if path.is_null() || identity.is_null() || cb.is_null() {
+        return RAD_E_FORMAT;
+    }
+    let cbs = &*cb;
+    let cold = |why: &str| -> i32 {
+        if let Some(f) = cbs.on_cold_reason {
+            f(cbs.ctx, why.as_ptr(), why.len());
+        }
+        RAD_E_FORMAT
+    };
+
+    let path_str = std::ffi::CStr::from_ptr(path).to_string_lossy();
+    let p = Path::new(path_str.as_ref());
+
+    #[cfg(unix)]
+    let open_res = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(p)
+    };
+    #[cfg(not(unix))]
+    let open_res = OpenOptions::new().read(true).open(p);
+
+    let f = match open_res {
+        Ok(f) => f,
+        Err(e) => {
+            return if e.kind() == std::io::ErrorKind::NotFound {
+                RAD_E_NOTFOUND
+            } else {
+                RAD_E_IO
+            };
+        }
+    };
+    let _ = fs::remove_file(p);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = f.metadata() else {
+            return cold("not a regular file owned and writable only by this server's user");
+        };
+        let euid = libc::geteuid();
+        if !meta.file_type().is_file() || meta.uid() != euid || (meta.mode() & 0o022) != 0 {
+            return cold("not a regular file owned and writable only by this server's user");
+        }
+    }
+
+    if !ready || slot_bytes < 0 || ck_bytes < 0 || block_size <= 0 {
+        return cold("this server has no host tier to load it into");
+    }
+
+    let file_len = f.metadata().map(|m| m.len() as i64).unwrap_or(0);
+    let id_str = std::ffi::CStr::from_ptr(identity).to_string_lossy();
+    let want_id = pcache_file_id(&id_str, slot_bytes, ck_bytes, block_size);
+    let mut hr = HashReader::new(BufReader::new(f));
+
+    let mut id_len_buf = [0u8; 4];
+    if hr.raw(&mut id_len_buf).is_err() {
+        return cold("written by another model, build or KV layout");
+    }
+    let id_len = u32::from_ne_bytes(id_len_buf) as usize;
+    if id_len != want_id.len() {
+        return cold("written by another model, build or KV layout");
+    }
+    let mut id_buf = vec![0u8; id_len];
+    if hr.raw(&mut id_buf).is_err() || id_buf != want_id.as_bytes() {
+        return cold("written by another model, build or KV layout");
+    }
+
+    let (Ok(n_ent), Ok(n_ck), Ok(n_rows)) = (hr.get_u64(), hr.get_u64(), hr.get_u64()) else {
+        return cold("short file");
+    };
+
+    let mut skip = vec![0u8; slot_bytes.max(ck_bytes) as usize];
+    let mut toks = vec![0i32; block_size as usize];
+    let tok_bytes_len = (block_size as usize) * std::mem::size_of::<i32>();
+    let slot_len = slot_bytes as usize;
+    let ck_len = ck_bytes as usize;
+
+    let mut ok = true;
+    for _ in 0..n_ent {
+        let Ok(key) = hr.get_block_hash() else {
+            ok = false;
+            break;
+        };
+        let (Ok(age_ns), Ok(depth), Ok(n_children)) = (hr.get_u64(), hr.get_i64(), hr.get_u8())
+        else {
+            ok = false;
+            break;
+        };
+        let tok_dst = std::slice::from_raw_parts_mut(toks.as_mut_ptr().cast::<u8>(), tok_bytes_len);
+        if hr.get(tok_dst).is_err() {
+            ok = false;
+            break;
+        }
+        let mut slot_id = -1i32;
+        let dst_ptr = (cbs.entry_alloc)(cbs.ctx, &key, &mut slot_id);
+        let dst_slice = if !dst_ptr.is_null() && slot_id >= 0 {
+            std::slice::from_raw_parts_mut(dst_ptr, slot_len)
+        } else {
+            &mut skip[..slot_len]
+        };
+        if hr.get(dst_slice).is_err() {
+            if slot_id >= 0 {
+                (cbs.entry_abort)(cbs.ctx, slot_id);
+            }
+            ok = false;
+            break;
+        }
+        if slot_id >= 0 {
+            (cbs.entry_commit)(
+                cbs.ctx,
+                &key,
+                age_ns,
+                depth,
+                n_children,
+                toks.as_ptr(),
+                slot_id,
+            );
+        }
+    }
+
+    if ok {
+        for _ in 0..n_ck {
+            let (Ok(prefix), Ok(session), Ok(pos), Ok(age_ns)) =
+                (hr.get_block_hash(), hr.get_u64(), hr.get_i64(), hr.get_u64())
+            else {
+                ok = false;
+                break;
+            };
+            let mut slot_id = -1i32;
+            let dst_ptr = (cbs.snap_alloc)(cbs.ctx, &prefix, pos, &mut slot_id);
+            let dst_slice = if !dst_ptr.is_null() && slot_id >= 0 {
+                std::slice::from_raw_parts_mut(dst_ptr, ck_len)
+            } else {
+                &mut skip[..ck_len]
+            };
+            if hr.get(dst_slice).is_err() {
+                if slot_id >= 0 {
+                    (cbs.snap_abort)(cbs.ctx, slot_id);
+                }
+                ok = false;
+                break;
+            }
+            if slot_id >= 0 {
+                (cbs.snap_commit)(cbs.ctx, &prefix, session, pos, age_ns, slot_id);
+            }
+        }
+    }
+
+    if ok {
+        for _ in 0..n_rows {
+            let (Ok(sid), Ok(n_tokens), Ok(first), Ok(last), Ok(label_len)) = (
+                hr.get_u64(),
+                hr.get_i64(),
+                hr.get_u64(),
+                hr.get_u64(),
+                hr.get_u32(),
+            ) else {
+                ok = false;
+                break;
+            };
+            if label_len > (1u32 << 20) {
+                ok = false;
+                break;
+            }
+            let mut label = vec![0u8; label_len as usize];
+            if hr.get(&mut label).is_err() {
+                ok = false;
+                break;
+            }
+            let Ok(n_chain) = hr.get_u64() else {
+                ok = false;
+                break;
+            };
+            if n_chain > (1u64 << 32) {
+                ok = false;
+                break;
+            }
+            let mut chain = vec![BlockHash::default(); n_chain as usize];
+            let chain_bytes = std::slice::from_raw_parts_mut(
+                chain.as_mut_ptr().cast::<u8>(),
+                (n_chain as usize) * std::mem::size_of::<BlockHash>(),
+            );
+            if hr.get(chain_bytes).is_err() {
+                ok = false;
+                break;
+            }
+            (cbs.on_session)(
+                cbs.ctx,
+                sid,
+                n_tokens,
+                first,
+                last,
+                label.as_ptr(),
+                label.len(),
+                chain.as_ptr(),
+                chain.len(),
+            );
+        }
+    }
+
+    let want_sum = hr.sum;
+    let mut sum_buf = [0u8; 8];
+    if !ok || hr.raw(&mut sum_buf).is_err() || u64::from_ne_bytes(sum_buf) != want_sum {
+        return cold("short file or bad checksum");
+    }
+
+    if !out_bytes.is_null() {
+        *out_bytes = file_len;
+    }
+    RAD_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

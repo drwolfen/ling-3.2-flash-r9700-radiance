@@ -1,6 +1,7 @@
 /* xstats.cpp -- the --expert-stats tally, its merge across ranks and its file. See xstats.h. */
 #include "xstats.h"
 
+#include "place_rust_ffi.h"
 #include "util/json.h"
 
 #include <algorithm>
@@ -14,100 +15,216 @@
 #include <fcntl.h>
 #include <set>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace rad {
 
-static const char* xs_kind_name(int kind) {
-    switch (kind) {
-        case kXsPrefill: return "prefill";
-        case kXsDecode:  return "decode";
-        case kXsMixed:   return "mixed";
-        case kXsDraft:   return "draft";
-        default:         return "?";
+/* ------------------------------------------------------------------ Rust handle bridge */
+
+namespace {
+
+struct TallyReg {
+    void* ptr = nullptr;
+    bool  owned = false;
+};
+
+std::mutex g_xs_mu;
+std::unordered_map<const ExpertStats*, void*> g_stats_rust;
+std::unordered_map<const XsTally*, TallyReg>  g_tally_rust;
+
+void* make_rust_map(const XsMap& m) {
+    const size_t R = (size_t)std::max(m.n_rank, 0);
+    const size_t L = (size_t)std::max(m.n_layer, 0);
+    std::vector<size_t> lens(R * L, 0);
+    std::vector<int32_t> flat;
+    for (size_t r = 0; r < R; ++r) {
+        for (size_t l = 0; l < L; ++l) {
+            if (r < m.gid.size() && l < m.gid[r].size()) {
+                const auto& v = m.gid[r][l];
+                lens[r * L + l] = v.size();
+                flat.insert(flat.end(), v.begin(), v.end());
+            }
+        }
     }
+    void* rmap = rad_rust_xs_map_new();
+    rad_rust_xs_map_build(rmap, flat.data(), lens.data(), R, L,
+                          m.n_expert.data(), m.n_expert.size(), m.n_trunk);
+    return rmap;
 }
+
+void* lookup_tally_rust(const XsTally* t) {
+    std::lock_guard<std::mutex> lk(g_xs_mu);
+    auto it = g_tally_rust.find(t);
+    return it != g_tally_rust.end() ? it->second.ptr : nullptr;
+}
+
+struct WirePack {
+    std::vector<const char*> how_ptrs;
+    std::vector<uint64_t>    hist, pass, obs, sel, counts_flat;
+    RadRustXsSnapWire        wire{};
+};
+
+void pack_wire(const XsSnapshot& s, WirePack* p) {
+    const size_t nl = (size_t)std::max(s.n_layer, 0);
+    p->how_ptrs.resize(nl, "");
+    for (size_t l = 0; l < nl && l < s.how.size(); ++l) p->how_ptrs[l] = s.how[l].c_str();
+
+    auto flatten = [&](const std::vector<uint64_t>* arr, std::vector<uint64_t>& dst) {
+        dst.assign(kXsKinds * nl, 0);
+        for (int k = 0; k < kXsKinds; ++k)
+            for (size_t l = 0; l < nl && l < arr[k].size(); ++l)
+                dst[(size_t)k * nl + l] = arr[k][l];
+    };
+    flatten(s.histograms, p->hist);
+    flatten(s.passes, p->pass);
+    flatten(s.obs_tokens, p->obs);
+    flatten(s.selections, p->sel);
+
+    p->counts_flat.clear();
+    for (int k = 0; k < kXsKinds; ++k) {
+        for (size_t l = 0; l < nl; ++l) {
+            const size_t need = l < s.layer_experts.size() ? (size_t)std::max(s.layer_experts[l], 0) : 0;
+            if (l < s.counts[k].size()) {
+                const auto& row = s.counts[k][l];
+                const size_t copy_n = std::min(need, row.size());
+                p->counts_flat.insert(p->counts_flat.end(), row.begin(), row.begin() + (ptrdiff_t)copy_n);
+                if (copy_n < need) p->counts_flat.resize(p->counts_flat.size() + (need - copy_n), 0);
+            } else {
+                p->counts_flat.resize(p->counts_flat.size() + need, 0);
+            }
+        }
+    }
+
+    RadRustXsSnapWire& w = p->wire;
+    w.model = s.model.c_str();
+    w.arch = s.arch.c_str();
+    w.container = s.container.c_str();
+    w.tp = s.tp;
+    w.n_layer = s.n_layer;
+    w.n_trunk = s.n_trunk;
+    w.n_expert = s.n_expert;
+    w.layer_experts = s.layer_experts.data();
+    w.top_k = s.top_k.data();
+    w.how = p->how_ptrs.data();
+    for (int k = 0; k < kXsKinds; ++k) {
+        w.steps[k] = s.steps[k];
+        w.tokens[k] = s.tokens[k];
+    }
+    w.mixed_decode_tokens = s.mixed_decode_tokens;
+    w.draft_passes = s.draft_passes;
+    w.draft_rows = s.draft_rows;
+    w.histograms = p->hist.data();
+    w.passes = p->pass.data();
+    w.obs_tokens = p->obs.data();
+    w.selections = p->sel.data();
+    w.counts_flat = p->counts_flat.data();
+    w.counts_flat_len = p->counts_flat.size();
+    w.rank_credited = s.rank_credited.data();
+    w.rank_unmapped = s.rank_unmapped.data();
+    w.rank_unclassified = s.rank_unclassified.data();
+    w.rank_dropped = s.rank_dropped.data();
+    w.uptime_s = s.uptime_s;
+    w.written_unix = s.written_unix;
+    w.final_ = s.final_;
+}
+
+void unpack_wire(const RadRustXsSnapWire* w, XsSnapshot* s) {
+    s->model = w->model ? w->model : "";
+    s->arch = w->arch ? w->arch : "";
+    s->container = w->container ? w->container : "";
+    s->tp = w->tp;
+    s->n_layer = w->n_layer;
+    s->n_trunk = w->n_trunk;
+    s->n_expert = w->n_expert;
+    const size_t nl = (size_t)std::max(w->n_layer, 0);
+    const size_t nr = (size_t)std::max(w->tp, 0);
+    s->layer_experts.assign(w->layer_experts, w->layer_experts + nl);
+    s->top_k.assign(w->top_k, w->top_k + nl);
+    s->how.resize(nl);
+    for (size_t l = 0; l < nl; ++l) s->how[l] = (w->how && w->how[l]) ? w->how[l] : "";
+    for (int k = 0; k < kXsKinds; ++k) {
+        s->steps[k] = w->steps[k];
+        s->tokens[k] = w->tokens[k];
+        s->histograms[k].assign(w->histograms + (size_t)k * nl, w->histograms + (size_t)(k + 1) * nl);
+        s->passes[k].assign(w->passes + (size_t)k * nl, w->passes + (size_t)(k + 1) * nl);
+        s->obs_tokens[k].assign(w->obs_tokens + (size_t)k * nl, w->obs_tokens + (size_t)(k + 1) * nl);
+        s->selections[k].assign(w->selections + (size_t)k * nl, w->selections + (size_t)(k + 1) * nl);
+    }
+    s->mixed_decode_tokens = w->mixed_decode_tokens;
+    s->draft_passes = w->draft_passes;
+    s->draft_rows = w->draft_rows;
+    size_t cur = 0;
+    for (int k = 0; k < kXsKinds; ++k) {
+        s->counts[k].resize(nl);
+        for (size_t l = 0; l < nl; ++l) {
+            const size_t len = (size_t)std::max(s->layer_experts[l], 0);
+            if (cur + len <= w->counts_flat_len)
+                s->counts[k][l].assign(w->counts_flat + cur, w->counts_flat + cur + len);
+            else
+                s->counts[k][l].assign(len, 0);
+            cur += len;
+        }
+    }
+    s->rank_credited.assign(w->rank_credited, w->rank_credited + nr);
+    s->rank_unmapped.assign(w->rank_unmapped, w->rank_unmapped + nr);
+    s->rank_unclassified.assign(w->rank_unclassified, w->rank_unclassified + nr);
+    s->rank_dropped.assign(w->rank_dropped, w->rank_dropped + nr);
+    s->uptime_s = w->uptime_s;
+    s->written_unix = w->written_unix;
+    s->final_ = w->final_;
+}
+
+}  /* namespace */
 
 /* ------------------------------------------------------------------ the map */
 
 int xs_map_build(const std::vector<std::vector<std::vector<int32_t>>>& ids,
                  const std::vector<int32_t>& n_model, int32_t n_trunk, XsMap* out) {
     if (!out || ids.empty()) return RAD_E_INVAL;
-    const int32_t R = (int32_t)ids.size();
-    int32_t L = 0;
-    for (const auto& r : ids) L = std::max(L, (int32_t)r.size());
-    out->n_rank = R;
-    out->n_layer = L;
-    out->n_trunk = std::max(0, std::min(n_trunk, L));
-    out->n_expert.assign((size_t)L, 0);
-    out->how.assign((size_t)L, "none");
-    out->gid.assign((size_t)R, std::vector<std::vector<int32_t>>((size_t)L));
-    constexpr int32_t kMaxId = 1 << 20;
-
-    for (int32_t l = 0; l < L; ++l) {
-        std::vector<size_t> n((size_t)R, 0);
-        bool any = false;
-        for (int32_t r = 0; r < R; ++r) {
-            n[(size_t)r] = (size_t)l < ids[(size_t)r].size() ? ids[(size_t)r][(size_t)l].size() : 0;
-            any = any || n[(size_t)r] > 0;
-        }
-        if (!any) continue;
-        for (int32_t r = 0; r < R; ++r) out->gid[(size_t)r][(size_t)l].assign(n[(size_t)r], XsMap::kUnknown);
-
-        /* The container's ids, when every index of every rank has one, distinct within the rank. */
-        bool ok = true;
-        int32_t mx = -1;
-        for (int32_t r = 0; r < R && ok; ++r) {
-            std::set<int32_t> seen;
-            for (size_t e = 0; e < n[(size_t)r] && ok; ++e) {
-                const int32_t g = ids[(size_t)r][(size_t)l][e];
-                if (g < 0 || g >= kMaxId || !seen.insert(g).second) ok = false;
-                else mx = std::max(mx, g);
+    const size_t R = ids.size();
+    size_t L = 0;
+    for (const auto& r : ids) L = std::max(L, r.size());
+    std::vector<size_t> lens(R * L, 0);
+    std::vector<int32_t> flat;
+    for (size_t r = 0; r < R; ++r) {
+        for (size_t l = 0; l < L; ++l) {
+            if (l < ids[r].size()) {
+                lens[r * L + l] = ids[r][l].size();
+                flat.insert(flat.end(), ids[r][l].begin(), ids[r][l].end());
             }
-        }
-        if (ok) {
-            /* An expert several ranks hold (a width slice each) is counted on the lowest. */
-            std::vector<uint8_t> owned((size_t)mx + 1, 0);
-            for (int32_t r = 0; r < R; ++r)
-                for (size_t e = 0; e < n[(size_t)r]; ++e) {
-                    const int32_t g = ids[(size_t)r][(size_t)l][e];
-                    if (owned[(size_t)g]) {
-                        out->gid[(size_t)r][(size_t)l][e] = XsMap::kElsewhere;
-                    } else {
-                        owned[(size_t)g] = 1;
-                        out->gid[(size_t)r][(size_t)l][e] = g;
-                    }
-                }
-            out->n_expert[(size_t)l] = mx + 1;
-            out->how[(size_t)l] = "container";
-            continue;
-        }
-
-        /* No ids: the indices are the model's on one rank, or where every rank holds the model's
-         * count; otherwise each rank holds a run of its own, in rank order. */
-        bool same = true;
-        for (int32_t r = 1; r < R; ++r) same = same && n[(size_t)r] == n[0];
-        const int64_t nm = (size_t)l < n_model.size() ? n_model[(size_t)l] : 0;
-        if (R == 1 || (same && nm > 0 && (int64_t)n[0] == nm)) {
-            for (int32_t r = 0; r < R; ++r)
-                for (size_t e = 0; e < n[(size_t)r]; ++e)
-                    out->gid[(size_t)r][(size_t)l][e] = r == 0 ? (int32_t)e : XsMap::kElsewhere;
-            out->n_expert[(size_t)l] = (int32_t)n[0];
-            out->how[(size_t)l] = R == 1 ? "index" : "replicated";
-        } else {
-            int64_t base = 0;
-            for (int32_t r = 0; r < R; ++r) {
-                for (size_t e = 0; e < n[(size_t)r]; ++e)
-                    out->gid[(size_t)r][(size_t)l][e] = (int32_t)(base + (int64_t)e);
-                base += (int64_t)n[(size_t)r];
-            }
-            out->n_expert[(size_t)l] = (int32_t)base;
-            out->how[(size_t)l] = "rank order";
-            if (nm > 0 && base != nm)
-                RAD_WARN("--expert-stats: layer %d's ranks hold %lld experts between them, the model "
-                         "%lld; its counts are numbered in rank order regardless",
-                         (int)l, (long long)base, (long long)nm);
         }
     }
+    void* m = rad_rust_xs_map_new();
+    const int rc = rad_rust_xs_map_build(m, flat.data(), lens.data(), R, L,
+                                         n_model.data(), n_model.size(), n_trunk);
+    if (rc != RAD_OK) {
+        rad_rust_xs_map_free(m);
+        return rc;
+    }
+    out->n_rank = rad_rust_xs_map_n_rank(m);
+    out->n_layer = rad_rust_xs_map_n_layer(m);
+    out->n_trunk = rad_rust_xs_map_n_trunk(m);
+    out->n_expert.resize(L);
+    out->how.resize(L);
+    out->gid.assign(R, std::vector<std::vector<int32_t>>(L));
+    char hbuf[32];
+    for (size_t l = 0; l < L; ++l) {
+        out->n_expert[l] = rad_rust_xs_map_n_expert(m, (int32_t)l);
+        const size_t hlen = rad_rust_xs_map_how(m, (int32_t)l, hbuf, sizeof hbuf);
+        out->how[l].assign(hbuf, std::min(hlen, sizeof hbuf - 1));
+        for (size_t r = 0; r < R; ++r) {
+            const size_t n = lens[r * L + l];
+            out->gid[r][l].resize(n);
+            for (size_t e = 0; e < n; ++e)
+                out->gid[r][l][e] = rad_rust_xs_map_gid(m, (int32_t)r, (int32_t)l, (int32_t)e);
+        }
+        const int64_t nm = l < n_model.size() ? n_model[l] : 0;
+        if (out->how[l] == "rank order" && nm > 0 && out->n_expert[l] != nm)
+            RAD_WARN("--expert-stats: layer %d's ranks hold %lld experts between them, the model "
+                     "%lld; its counts are numbered in rank order regardless",
+                     (int)l, (long long)out->n_expert[l], (long long)nm);
+    }
+    rad_rust_xs_map_free(m);
     return RAD_OK;
 }
 
@@ -116,21 +233,18 @@ int xs_map_build(const std::vector<std::vector<std::vector<int32_t>>>& ids,
 void XsTally::init(const XsMap* map, int rank) {
     map_ = map;
     rank_ = rank;
-    ring_.assign((size_t)kRing, Rec{});
-    const size_t L = (size_t)map->n_layer;
-    off_.assign(L + 1, 0);
-    for (size_t l = 0; l < L; ++l) off_[l + 1] = off_[l] + (size_t)map->n_expert[l];
-    for (int k = 0; k < kXsKinds; ++k) {
-        counts_[k].assign(off_[L], 0);
-        hist_[k].assign(L, 0);
-        passes_[k].assign(L, 0);
-        tok_[k].assign(L, 0);
-        sel_[k].assign(L, 0);
-        steps_[k] = tokens_[k] = 0;
+    credited_ = dropped_ = 0;
+    if (!map) return;
+    void* rmap = make_rust_map(*map);
+    std::lock_guard<std::mutex> lk(g_xs_mu);
+    auto& reg = g_tally_rust[this];
+    if (!reg.ptr) {
+        reg.ptr = rad_rust_xs_tally_new(rmap, rank);
+        reg.owned = true;
+    } else if (reg.owned) {
+        rad_rust_xs_tally_init(reg.ptr, rmap, rank);
     }
-    top_k_.assign(L, 0);
-    mixed_decode_ = draft_passes_ = draft_rows_ = 0;
-    credited_ = unmapped_ = unclassified_ = dropped_ = 0;
+    rad_rust_xs_map_free(rmap);
 }
 
 void XsTally::issued(const RadBatch& b) {
@@ -139,258 +253,49 @@ void XsTally::issued(const RadBatch& b) {
 
 void XsTally::issued(int step, int draft_pass, int64_t n_seq, int64_t n_seq_decode, int64_t n_tok,
                      int64_t n_tok_decode) {
-    if (step < 0) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    Rec& r = ring_[(size_t)(step % kRing)];
-    if (r.step != step) {
-        r = Rec{};
-        r.step = step;
-    }
-    if (draft_pass == 0) {
-        const int k = xs_trunk_kind(n_seq, n_seq_decode);
-        r.kind = (uint8_t)k;
-        r.trunk = true;
-        r.n_tok = n_tok;
-        ++steps_[k];
-        tokens_[k] += (uint64_t)std::max<int64_t>(n_tok, 0);
-        if (k == kXsMixed) mixed_decode_ += (uint64_t)std::max<int64_t>(n_tok_decode, 0);
-    } else {
-        /* Each draft pass overwrites the head's row, so the bank holds the last pass's rows. */
-        r.draft_rows = n_tok;
-        ++draft_passes_;
-        draft_rows_ += (uint64_t)std::max<int64_t>(n_tok, 0);
-    }
+    if (void* rt = lookup_tally_rust(this))
+        rad_rust_xs_tally_issued(rt, step, draft_pass, n_seq, n_seq_decode, n_tok, n_tok_decode);
 }
 
 void XsTally::credit(int layer, int step, const int32_t* counts, int64_t n, int reports,
                      int64_t top_k) {
-    if (!map_ || !counts || layer < 0 || layer >= map_->n_layer || step < 0) return;
-    const Rec& r = ring_[(size_t)(step % kRing)];
-    const bool known = r.step == step;
-    int kind;
-    int64_t toks = 0;
-    if (layer >= map_->n_trunk) {
-        kind = kXsDraft;
-        if (known) toks = r.draft_rows;
-        else ++unclassified_;
-    } else if (known && r.trunk) {
-        kind = r.kind;
-        toks = r.n_tok;
-    } else {
-        kind = kXsMixed;
-        ++unclassified_;
+    if (void* rt = lookup_tally_rust(this)) {
+        rad_rust_xs_tally_credit(rt, layer, step, counts, n, reports, top_k);
+        credited_ = rad_rust_xs_tally_credited(rt);
     }
-
-    const std::vector<int32_t>& g = map_->gid[(size_t)rank_][(size_t)layer];
-    const int64_t m = std::min<int64_t>(n, (int64_t)g.size());
-    uint64_t* const plane = counts_[kind].data() + off_[(size_t)layer];
-    uint64_t sel = 0;
-    for (int64_t e = 0; e < m; ++e) {
-        const int32_t c = counts[e];
-        if (c <= 0) continue;
-        const int32_t gi = g[(size_t)e];
-        if (gi >= 0) {
-            plane[gi] += (uint64_t)c;
-            sel += (uint64_t)c;
-        } else if (gi == XsMap::kUnknown) {
-            unmapped_ += (uint64_t)c;
-        }
-    }
-    for (int64_t e = m; e < n; ++e)
-        if (counts[e] > 0) unmapped_ += (uint64_t)counts[e];
-
-    ++hist_[kind][(size_t)layer];
-    passes_[kind][(size_t)layer] += (uint64_t)std::max(reports, 1);
-    tok_[kind][(size_t)layer] += (uint64_t)std::max<int64_t>(toks, 0);
-    sel_[kind][(size_t)layer] += sel;
-    if (top_k > top_k_[(size_t)layer]) top_k_[(size_t)layer] = (int32_t)top_k;
-    ++credited_;
 }
 
 void XsTally::snapshot_into(XsSnapshot* s, const std::vector<int32_t>& token_rank, bool issued) {
-    std::lock_guard<std::mutex> lk(mu_);
-    const size_t L = (size_t)map_->n_layer;
-    for (int k = 0; k < kXsKinds; ++k) {
-        for (size_t l = 0; l < L; ++l) {
-            std::vector<uint64_t>& row = s->counts[k][l];
-            const uint64_t* src = counts_[k].data() + off_[l];
-            for (size_t e = 0; e < row.size(); ++e) row[e] += src[e];
-            s->selections[k][l] += sel_[k][l];
-            if (l < token_rank.size() && token_rank[l] == rank_) {
-                s->histograms[k][l] = hist_[k][l];
-                s->passes[k][l] = passes_[k][l];
-                s->obs_tokens[k][l] = tok_[k][l];
-            }
-        }
-        if (issued) {
-            s->steps[k] = steps_[k];
-            s->tokens[k] = tokens_[k];
-        }
+    if (!s) return;
+    if (void* rt = lookup_tally_rust(this)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        rad_rust_xs_tally_note_dropped(rt, dropped_);
+        if (s->n_layer < 0) return;
+        WirePack pack;
+        pack_wire(*s, &pack);
+        auto cb = [](void* ctx, const RadRustXsSnapWire* out_w) {
+            unpack_wire(out_w, static_cast<XsSnapshot*>(ctx));
+        };
+        rad_rust_xs_tally_snapshot_into_wire(rt, &pack.wire, token_rank.data(),
+                                             token_rank.size(), issued, cb, s);
     }
-    if (issued) {
-        s->mixed_decode_tokens = mixed_decode_;
-        s->draft_passes = draft_passes_;
-        s->draft_rows = draft_rows_;
-    }
-    for (size_t l = 0; l < L; ++l) s->top_k[l] = std::max(s->top_k[l], top_k_[l]);
-    s->rank_credited[(size_t)rank_] = credited_;
-    s->rank_unmapped[(size_t)rank_] = unmapped_;
-    s->rank_unclassified[(size_t)rank_] = unclassified_;
-    s->rank_dropped[(size_t)rank_] = dropped_;
 }
 
 /* ------------------------------------------------------------------ the file */
 
-namespace {
-
-void put_u64s(std::string& o, const std::vector<uint64_t>& v) {
-    o += '[';
-    for (size_t i = 0; i < v.size(); ++i) {
-        if (i) o += ',';
-        o += std::to_string(v[i]);
-    }
-    o += ']';
-}
-
-void put_i32s(std::string& o, const std::vector<int32_t>& v) {
-    o += '[';
-    for (size_t i = 0; i < v.size(); ++i) {
-        if (i) o += ',';
-        o += std::to_string(v[i]);
-    }
-    o += ']';
-}
-
-std::string jstr(const std::string& s) { return Json(s).dump(); }
-
-/* {"prefill": f(0), "decode": f(1), ...} on one line. */
-template <typename F>
-void put_kinds(std::string& o, F f) {
-    o += '{';
-    for (int k = 0; k < kXsKinds; ++k) {
-        if (k) o += ", ";
-        o += jstr(xs_kind_name(k));
-        o += ": ";
-        f(o, k);
-    }
-    o += '}';
-}
-
-}  /* namespace */
-
 std::string xs_json(const XsSnapshot& s) {
-    std::string o;
-    o.reserve(4096 + (size_t)s.n_layer * (size_t)std::max(s.n_expert, 1) * kXsKinds * 4);
-    o += "{\n";
-    o += "  \"format\": \"radiance-expert-stats/1\",\n";
-    o += "  \"model\": " + jstr(s.model) + ",\n";
-    o += "  \"arch\": " + jstr(s.arch) + ",\n";
-    o += "  \"container\": " + jstr(s.container) + ",\n";
-    o += "  \"tp\": " + std::to_string(s.tp) + ",\n";
-    o += std::string("  \"final\": ") + (s.final_ ? "true" : "false") + ",\n";
-    o += "  \"written_unix\": " + std::to_string(s.written_unix) + ",\n";
-    char up[64];
-    snprintf(up, sizeof up, "%.1f", s.uptime_s);
-    o += std::string("  \"uptime_s\": ") + up + ",\n";
-    o += "  \"n_layers\": " + std::to_string(s.n_layer) + ",\n";
-    o += "  \"n_trunk_layers\": " + std::to_string(s.n_trunk) + ",\n";
-    o += "  \"n_experts\": " + std::to_string(s.n_expert) + ",\n";
-    o += "  \"layer_experts\": ";
-    put_i32s(o, s.layer_experts);
-    o += ",\n  \"top_k\": ";
-    put_i32s(o, s.top_k);
-    o += ",\n  \"map\": [";
-    for (size_t l = 0; l < s.how.size(); ++l) o += (l ? "," : "") + jstr(s.how[l]);
-    o += "],\n  \"kinds\": [";
-    for (int k = 0; k < kXsKinds; ++k) o += (k ? "," : "") + jstr(xs_kind_name(k));
-    o += "],\n";
-    /* Issued: trunk steps and tokens by kind; the draft kind's are passes and rows. */
-    o += "  \"steps\": ";
-    put_kinds(o, [&](std::string& x, int k) {
-        x += std::to_string(k == kXsDraft ? s.draft_passes : s.steps[k]);
-    });
-    o += ",\n  \"tokens\": ";
-    put_kinds(o, [&](std::string& x, int k) {
-        x += std::to_string(k == kXsDraft ? s.draft_rows : s.tokens[k]);
-    });
-    o += ",\n  \"mixed_decode_tokens\": " + std::to_string(s.mixed_decode_tokens);
-    auto per_layer = [&](const char* name, const std::vector<uint64_t>* v) {
-        o += ",\n  \"";
-        o += name;
-        o += "\": ";
-        put_kinds(o, [&](std::string& x, int k) { put_u64s(x, v[k]); });
+    WirePack pack;
+    pack_wire(s, &pack);
+    std::string out;
+    auto cb = [](void* ctx, const uint8_t* ptr, size_t len) {
+        static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(ptr), len);
     };
-    per_layer("histograms", s.histograms);
-    per_layer("passes", s.passes);
-    per_layer("observed_tokens", s.obs_tokens);
-    per_layer("selections", s.selections);
-    o += ",\n  \"ranks\": {\"credited\": ";
-    put_u64s(o, s.rank_credited);
-    o += ", \"unmapped\": ";
-    put_u64s(o, s.rank_unmapped);
-    o += ", \"unclassified\": ";
-    put_u64s(o, s.rank_unclassified);
-    o += ", \"dropped\": ";
-    put_u64s(o, s.rank_dropped);
-    o += "},\n  \"counts\": {";
-    for (int k = 0; k < kXsKinds; ++k) {
-        o += k ? ",\n    " : "\n    ";
-        o += jstr(xs_kind_name(k));
-        o += ": [";
-        for (size_t l = 0; l < s.counts[k].size(); ++l) {
-            o += l ? ",\n      " : "\n      ";
-            put_u64s(o, s.counts[k][l]);
-        }
-        o += "\n    ]";
-    }
-    o += "\n  }\n}\n";
-    return o;
+    rad_rust_xs_json_from_wire(&pack.wire, cb, &out);
+    return out;
 }
 
 int xs_write_atomic(const std::string& path, const std::string& text) {
-#ifdef RAD_WITH_RUST
     return rad_rust_xs_write_atomic(path.c_str(), text.data(), text.size());
-#else
-    const std::string tmp = path + ".tmp." + std::to_string((long long)getpid());
-    /* Created exclusively and never through a symbolic link: the name is predictable (the pid is
-     * public), and opening it for writing in the ordinary way would follow a link another local
-     * user placed there and truncate the file it names. The mode is the one fopen gives, less the
-     * umask, so whoever could read the file before can read it after the rename. */
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666);
-    if (fd < 0 && errno == EEXIST) {
-        /* A crash can leave this name behind and a later process can have the same pid. The
-         * name is removed, never written through, and the second create is exclusive as well:
-         * it fails if the name could not be removed or was created again in between. */
-        ::unlink(tmp.c_str());
-        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666);
-    }
-    if (fd < 0) {
-        RAD_WARN("cannot create %s: %s", tmp.c_str(), std::strerror(errno));
-        return RAD_E_IO;
-    }
-    FILE* f = ::fdopen(fd, "w");
-    if (!f) {
-        const int err = errno;
-        ::close(fd);
-        ::unlink(tmp.c_str());
-        RAD_WARN("cannot open %s: %s", tmp.c_str(), std::strerror(err));
-        return RAD_E_IO;
-    }
-    const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size() &&
-                       std::fflush(f) == 0 && fsync(fileno(f)) == 0;
-    const int err = errno;
-    if (std::fclose(f) != 0 || !wrote) {
-        RAD_WARN("writing %s failed: %s", tmp.c_str(), std::strerror(wrote ? errno : err));
-        ::unlink(tmp.c_str());
-        return RAD_E_IO;
-    }
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-        RAD_WARN("renaming %s to %s failed: %s", tmp.c_str(), path.c_str(), std::strerror(errno));
-        ::unlink(tmp.c_str());
-        return RAD_E_IO;
-    }
-    return RAD_OK;
-#endif
 }
 
 /* ------------------------------------------------------------------ the engine's side */
@@ -398,61 +303,73 @@ int xs_write_atomic(const std::string& path, const std::string& text) {
 int ExpertStats::init(const std::string& path, const XsMap& map, XsSnapshot info,
                       double interval_s) {
     if (path.empty() || map.n_rank <= 0) return RAD_E_INVAL;
+    stop();
+    {
+        std::lock_guard<std::mutex> lk(g_xs_mu);
+        for (const auto& t : tallies_) {
+            auto it = g_tally_rust.find(t.get());
+            if (it != g_tally_rust.end()) {
+                if (it->second.owned && it->second.ptr) rad_rust_xs_tally_free(it->second.ptr);
+                g_tally_rust.erase(it);
+            }
+        }
+        auto it = g_stats_rust.find(this);
+        if (it != g_stats_rust.end()) {
+            if (it->second) rad_rust_xs_stats_free(it->second);
+            g_stats_rust.erase(it);
+        }
+    }
     path_ = path;
     map_ = map;
     info_ = std::move(info);
     interval_s_ = interval_s > 0.0 ? interval_s : 30.0;
-    t0_ns_ = rad_mono_ns();
 
-    const size_t R = (size_t)map_.n_rank, L = (size_t)map_.n_layer;
+    void* rmap = make_rust_map(map_);
+    int32_t err = RAD_OK;
+    void* rxs = rad_rust_xs_stats_new(path_.c_str(), rmap, info_.model.c_str(),
+                                      info_.arch.c_str(), info_.container.c_str(),
+                                      interval_s_, &err);
+    rad_rust_xs_map_free(rmap);
+    if (!rxs) return err;
+
+    const size_t R = (size_t)map_.n_rank;
     tallies_.clear();
     counts_on_.assign(R, 0);
-    token_rank_.assign(L, -1);
-    for (size_t r = 0; r < R; ++r) {
-        tallies_.push_back(std::make_unique<XsTally>());
-        tallies_.back()->init(&map_, (int)r);
-        for (size_t l = 0; l < L; ++l)
-            for (int32_t g : map_.gid[r][l])
-                if (g != XsMap::kElsewhere) {
-                    counts_on_[r] = 1;
-                    if (token_rank_[l] < 0) token_rank_[l] = (int32_t)r;
-                    break;
-                }
+    {
+        std::lock_guard<std::mutex> lk(g_xs_mu);
+        g_stats_rust[this] = rxs;
+        for (size_t r = 0; r < R; ++r) {
+            tallies_.push_back(std::make_unique<XsTally>());
+            const void* rt = rad_rust_xs_stats_tally(rxs, (int32_t)r);
+            if (rt) {
+                counts_on_[r] = 1;
+                g_tally_rust[tallies_.back().get()] = TallyReg{ const_cast<void*>(rt), false };
+            }
+        }
     }
-    issued_rank_ = -1;
-    for (size_t r = 0; r < R; ++r)
-        if (counts_on_[r]) { issued_rank_ = (int32_t)r; break; }
-    /* The file appears at boot, so a path that cannot be written fails here, not 30 s in. */
-    return write(false);
+    return RAD_OK;
 }
 
 XsSnapshot ExpertStats::snapshot() {
     XsSnapshot s = info_;
-    const size_t R = (size_t)map_.n_rank, L = (size_t)map_.n_layer;
-    s.tp = map_.n_rank;
-    s.n_layer = map_.n_layer;
-    s.n_trunk = map_.n_trunk;
-    s.n_expert = 0;
-    for (int32_t n : map_.n_expert) s.n_expert = std::max(s.n_expert, n);
-    s.layer_experts = map_.n_expert;
-    s.how = map_.how;
-    s.top_k.assign(L, 0);
-    for (int k = 0; k < kXsKinds; ++k) {
-        s.histograms[k].assign(L, 0);
-        s.passes[k].assign(L, 0);
-        s.obs_tokens[k].assign(L, 0);
-        s.selections[k].assign(L, 0);
-        s.counts[k].assign(L, {});
-        for (size_t l = 0; l < L; ++l) s.counts[k][l].assign((size_t)map_.n_expert[l], 0);
+    void* rxs = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_xs_mu);
+        auto it = g_stats_rust.find(this);
+        if (it != g_stats_rust.end()) rxs = it->second;
     }
-    s.rank_credited.assign(R, 0);
-    s.rank_unmapped.assign(R, 0);
-    s.rank_unclassified.assign(R, 0);
-    s.rank_dropped.assign(R, 0);
-    for (size_t r = 0; r < R; ++r)
-        if (counts_on_[r]) tallies_[r]->snapshot_into(&s, token_rank_, (int32_t)r == issued_rank_);
-    s.uptime_s = (double)(rad_mono_ns() - t0_ns_) * 1e-9;
-    s.written_unix = (int64_t)std::time(nullptr);
+    if (!rxs) return s;
+    for (size_t r = 0; r < tallies_.size(); ++r) {
+        if (counts_on_[r]) {
+            XsSnapshot sync;
+            sync.n_layer = -1;
+            tallies_[r]->snapshot_into(&sync, {}, false);
+        }
+    }
+    auto cb = [](void* ctx, const RadRustXsSnapWire* w) {
+        unpack_wire(w, static_cast<XsSnapshot*>(ctx));
+    };
+    rad_rust_xs_stats_snapshot_wire(rxs, cb, &s);
     return s;
 }
 
@@ -502,7 +419,22 @@ void ExpertStats::stop() {
     if (writer_.joinable()) writer_.join();
 }
 
-ExpertStats::~ExpertStats() { stop(); }
+ExpertStats::~ExpertStats() {
+    stop();
+    std::lock_guard<std::mutex> lk(g_xs_mu);
+    for (const auto& t : tallies_) {
+        auto it = g_tally_rust.find(t.get());
+        if (it != g_tally_rust.end()) {
+            if (it->second.owned && it->second.ptr) rad_rust_xs_tally_free(it->second.ptr);
+            g_tally_rust.erase(it);
+        }
+    }
+    auto it = g_stats_rust.find(this);
+    if (it != g_stats_rust.end()) {
+        if (it->second) rad_rust_xs_stats_free(it->second);
+        g_stats_rust.erase(it);
+    }
+}
 
 /* ------------------------------------------------------------------ --expert-profile */
 

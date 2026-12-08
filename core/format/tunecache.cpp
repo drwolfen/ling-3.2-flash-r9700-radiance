@@ -2,51 +2,57 @@
  * specification.
  */
 #include "tunecache.h"
+#include "format_rust_ffi.h"
 
-#include <cstdlib>
 #include <algorithm>
-#include <cerrno>
-#include <cmath>
-#include <cstdio>
 #include <cstring>
-#include <ctime>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <unistd.h>
 
 namespace rad {
 
 namespace {
-/* Split on spaces and tabs only; split_ws also splits on commas (see the caller). */
-std::vector<std::string_view> split_ws_only(std::string_view s) {
-    std::vector<std::string_view> out;
-    size_t i = 0;
-    while (i < s.size()) {
-        while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
-        size_t j = i;
-        while (j < s.size() && s[j] != ' ' && s[j] != '\t') ++j;
-        if (j > i) out.push_back(s.substr(i, j - i));
-        i = j;
-    }
-    return out;
+
+void collect_bytes(void* ctx, const uint8_t* ptr, size_t len) {
+    static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(ptr), len);
 }
+
+void collect_pair(void* ctx, const uint8_t* key, size_t key_len, int64_t val) {
+    static_cast<std::vector<std::pair<std::string, int64_t>>*>(ctx)->emplace_back(
+        std::string(reinterpret_cast<const char*>(key), key_len), val);
+}
+
+void collect_row(void* ctx, const RadRustTuneRow* row) {
+    auto* tc = static_cast<TuneCache*>(ctx);
+    TuneRow r;
+    r.kernel.assign(reinterpret_cast<const char*>(row->kernel), row->kernel_len);
+    r.plugin.assign(reinterpret_cast<const char*>(row->plugin), row->plugin_len);
+    r.choice.assign(reinterpret_cast<const char*>(row->choice), row->choice_len);
+    r.geom.assign(reinterpret_cast<const char*>(row->geom), row->geom_len);
+    r.us = row->us;
+    r.measured.assign(reinterpret_cast<const char*>(row->measured), row->measured_len);
+    tc->put(r);
+}
+
 }  /* namespace */
 
 std::string TuneCache::rel_path(const std::string& machine) {
-    return "tune/" + machine + ".tune";
+    std::string out;
+    rad_rust_tunecache_rel_path(reinterpret_cast<const uint8_t*>(machine.data()), machine.size(),
+                                collect_bytes, &out);
+    return out;
 }
 
 std::string TuneCache::path_for(const std::string& home, const std::string& machine) {
-    return home + "/" + rel_path(machine);
+    std::string out;
+    rad_rust_tunecache_path_for(reinterpret_cast<const uint8_t*>(home.data()), home.size(),
+                                reinterpret_cast<const uint8_t*>(machine.data()), machine.size(),
+                                collect_bytes, &out);
+    return out;
 }
 
 std::string TuneCache::now_iso8601() {
-    time_t t = ::time(nullptr);
-    struct tm g{};
-    ::gmtime_r(&t, &g);
-    char buf[32];
-    ::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &g);
-    return buf;
+    uint8_t buf[32] = {0};
+    const size_t n = rad_rust_tunecache_now_iso8601(buf, sizeof buf);
+    return std::string(reinterpret_cast<const char*>(buf), n);
 }
 
 std::string TuneCache::canon_geometry(const Geometry& g) {
@@ -70,34 +76,27 @@ std::string TuneCache::canon_geometry(const Geometry& g) {
 }
 
 std::string TuneCache::canon_choice(const std::vector<std::pair<std::string, int64_t>>& c) {
-    std::vector<std::string> kv;
-    kv.reserve(c.size());
-    for (const auto& e : c) kv.push_back(fmt("%s=%lld", e.first.c_str(), (long long)e.second));
-    std::sort(kv.begin(), kv.end());
+    std::vector<const uint8_t*> ks;
+    std::vector<size_t> kls;
+    std::vector<int64_t> vs;
+    ks.reserve(c.size());
+    kls.reserve(c.size());
+    vs.reserve(c.size());
+    for (const auto& e : c) {
+        ks.push_back(reinterpret_cast<const uint8_t*>(e.first.data()));
+        kls.push_back(e.first.size());
+        vs.push_back(e.second);
+    }
     std::string out;
-    for (auto& s : kv) { if (!out.empty()) out += ','; out += s; }
+    rad_rust_tunecache_canon_choice(ks.data(), kls.data(), vs.data(), c.size(),
+                                    collect_bytes, &out);
     return out;
 }
 
 std::vector<std::pair<std::string, int64_t>> TuneCache::parse_choice(std::string_view s) {
     std::vector<std::pair<std::string, int64_t>> out;
-    if (s == "-") return out;
-    size_t i = 0;
-    while (i < s.size()) {
-        size_t comma = s.find(',', i);
-        if (comma == std::string_view::npos) comma = s.size();
-        std::string_view tok = s.substr(i, comma - i);
-        const size_t eq = tok.find('=');
-        if (eq != std::string_view::npos && eq > 0) {
-            const std::string key(tok.substr(0, eq));
-            const std::string val(tok.substr(eq + 1));
-            /* strtoll, not stoll: a malformed value drops the pair instead of throwing. */
-            char* end = nullptr;
-            const long long v = std::strtoll(val.c_str(), &end, 10);
-            if (end && *end == '\0' && !val.empty()) out.emplace_back(key, (int64_t)v);
-        }
-        i = comma + 1;
-    }
+    rad_rust_tunecache_parse_choice(reinterpret_cast<const uint8_t*>(s.data()), s.size(),
+                                    collect_pair, &out);
     return out;
 }
 
@@ -129,149 +128,50 @@ int TuneCache::load(const std::string& home, const std::string& machine) {
     machine_ = machine;
 
     const std::string path = path_for(home, machine);
-    FILE* f = ::fopen(path.c_str(), "rb");
-    if (!f) {
-        /* No cache is normal on a fresh install: every axis has a default. */
-        if (errno == ENOENT) return RAD_OK;
-        RAD_WARN("%s: %s", path.c_str(), std::strerror(errno));
-        return RAD_E_IO;
+    size_t bad = 0;
+    uint8_t err[1024] = {0};
+    const int32_t rc = rad_rust_tunecache_load(
+        reinterpret_cast<const uint8_t*>(home.data()), home.size(),
+        reinterpret_cast<const uint8_t*>(machine.data()), machine.size(),
+        collect_row, this, &bad, err, sizeof err);
+    if (rc != RAD_OK) {
+        if (err[0]) RAD_WARN("%s", reinterpret_cast<const char*>(err));
+        return (int)rc;
     }
-
-    /* getline, not a fixed buffer: a row longer than any buffer would otherwise be split, and its
-     * tail read as a row of its own with a truncated geometry. */
-    char* line = nullptr;
-    size_t cap = 0;
-    ssize_t got = 0;
-    int lineno = 0, bad = 0;
-    bool saw_magic = false;
-
-    while ((got = ::getline(&line, &cap, f)) >= 0) {
-        ++lineno;
-        std::string_view s(line, (size_t)got);
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.remove_suffix(1);
-        if (s.empty() || s[0] == '#') continue;
-
-        /* Split on whitespace only: `split_ws` also splits on commas (for constraint sets), but a
-         * choice is comma-separated ("mb=2,npw=4,sk=8"), and splitting it would shift the fields
-         * and silently drop every multi-axis row. */
-        auto tok = split_ws_only(s);
-        /* A whitespace-only line; every branch below reads tok[0]. */
-        if (tok.empty()) continue;
-        if (!saw_magic) {
-            if (tok.size() != 2 || tok[0] != "radtune") {
-                RAD_WARN("%s:%d: not a rad-tune cache (expected 'radtune 2')", path.c_str(), lineno);
-                std::free(line);
-                ::fclose(f);
-                return RAD_E_FORMAT;
-            }
-            if (tok[1] != "2") {
-                RAD_WARN("%s: cache format version %.*s, this build reads 2 -- ignoring the cache",
-                         path.c_str(), (int)tok[1].size(), tok[1].data());
-                std::free(line);
-                ::fclose(f);
-                return RAD_E_FORMAT;
-            }
-            saw_magic = true;
-            continue;
-        }
-        if (tok[0] == "machine") {
-            /* A cache from another card is wrong, not just slow (tunecache.h): a file renamed or
-             * copied to this machine's name is refused, as another format version is. */
-            if (tok.size() >= 2 && std::string(tok[1]) != machine) {
-                RAD_WARN("%s: measured on '%.*s' but this machine is '%s' -- ignoring the cache",
-                         path.c_str(), (int)tok[1].size(), tok[1].data(), machine.c_str());
-                std::free(line);
-                ::fclose(f);
-                return RAD_E_FORMAT;
-            }
-            continue;
-        }
-        if (tok.size() < 5) { ++bad; continue; }
-
-        TuneRow r;
-        r.kernel   = std::string(tok[0]);
-        r.plugin   = std::string(tok[1]);
-        r.choice   = std::string(tok[2]) == "-" ? std::string() : std::string(tok[2]);
-        r.us       = std::strtod(std::string(tok[3]).c_str(), nullptr);
-        /* save() writes an empty date as "-", as it does an empty choice. */
-        r.measured = tok[4] == "-" ? std::string() : std::string(tok[4]);
-        for (size_t i = 5; i < tok.size(); ++i) {
-            if (i > 5) r.geom += ' ';
-            r.geom.append(tok[i]);
-        }
-        /* Not `r.us <= 0`: that holds for neither nan nor inf, and a row timed as either would
-         * win or lose every comparison. */
-        if (!(r.us > 0.0) || !std::isfinite(r.us)) { ++bad; continue; }
-        put(r);
-    }
-    std::free(line);
-    ::fclose(f);
-
-    if (!saw_magic) {
-        RAD_WARN("%s: empty or missing the 'radtune 2' line", path.c_str());
-        return RAD_E_FORMAT;
-    }
-    if (bad)
-        RAD_WARN("%s: %d malformed row(s) ignored. A cache is an optimisation; a typo in it must "
+    if (bad > 0)
+        RAD_WARN("%s: %zu malformed row(s) ignored. A cache is an optimisation; a typo in it must "
                  "not stop a server.", path.c_str(), bad);
     RAD_DEBUG("tune cache %s: %zu row(s)", path.c_str(), rows_.size());
     return RAD_OK;
 }
 
 int TuneCache::save(const std::string& home) const {
-    const std::string dir  = home + "/tune";
-    const std::string path = path_for(home, machine_);
-
-    if (::mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) {
-        RAD_ERR("%s: %s", dir.c_str(), std::strerror(errno));
-        return RAD_E_IO;
-    }
-
-    /* Write then rename, so an interrupted rad-tune leaves the previous cache intact. */
-    const std::string tmp = path + ".tmp";
-    FILE* f = ::fopen(tmp.c_str(), "wb");
-    if (!f) { RAD_ERR("%s: %s", tmp.c_str(), std::strerror(errno)); return RAD_E_IO; }
-
-    ::fprintf(f, "radtune 2\n");
-    ::fprintf(f, "machine %s\n", machine_.c_str());
-    ::fprintf(f, "# kernel plugin choice us measured geometry\n");
-
-    /* Sorted, so the file is stable across runs and diffs show real changes. */
-    std::vector<const TuneRow*> v;
-    v.reserve(rows_.size());
-    for (const auto& r : rows_) v.push_back(&r);
-    std::sort(v.begin(), v.end(), [](const TuneRow* a, const TuneRow* b) {
-        if (a->kernel != b->kernel) return a->kernel < b->kernel;
-        if (a->plugin != b->plugin) return a->plugin < b->plugin;
-        return a->geom < b->geom;
-    });
-
-    for (const TuneRow* r : v) {
-        if (r->kernel.find(' ') != std::string::npos ||
-            r->plugin.find(' ') != std::string::npos ||
-            r->choice.find(' ') != std::string::npos) {
+    std::vector<RadRustTuneRow> r_rows;
+    r_rows.reserve(rows_.size());
+    for (const TuneRow& r : rows_) {
+        if (r.kernel.find(' ') != std::string::npos ||
+            r.plugin.find(' ') != std::string::npos ||
+            r.choice.find(' ') != std::string::npos) {
             RAD_WARN("tune cache: skipping '%s' -- a name with a space in it cannot be written "
-                     "to a whitespace-delimited row", r->kernel.c_str());
+                     "to a whitespace-delimited row", r.kernel.c_str());
             continue;
         }
-        ::fprintf(f, "%s %s %s %.6f %s %s\n", r->kernel.c_str(), r->plugin.c_str(),
-                  r->choice.empty() ? "-" : r->choice.c_str(), r->us,
-                  r->measured.empty() ? "-" : r->measured.c_str(), r->geom.c_str());
+        r_rows.push_back(RadRustTuneRow{
+            reinterpret_cast<const uint8_t*>(r.kernel.data()), r.kernel.size(),
+            reinterpret_cast<const uint8_t*>(r.plugin.data()), r.plugin.size(),
+            reinterpret_cast<const uint8_t*>(r.choice.data()), r.choice.size(),
+            reinterpret_cast<const uint8_t*>(r.geom.data()), r.geom.size(),
+            r.us,
+            reinterpret_cast<const uint8_t*>(r.measured.data()), r.measured.size(),
+        });
     }
-
-    const int flush_rc = ::fflush(f);
-    const int close_rc = ::fclose(f);
-    if (flush_rc != 0 || close_rc != 0) {
-        RAD_ERR("%s: %s", tmp.c_str(), std::strerror(errno));
-        ::unlink(tmp.c_str());
-        return RAD_E_IO;
-    }
-    if (::rename(tmp.c_str(), path.c_str()) != 0) {
-        RAD_ERR("%s -> %s: %s", tmp.c_str(), path.c_str(), std::strerror(errno));
-        ::unlink(tmp.c_str());
-        return RAD_E_IO;
-    }
-    return RAD_OK;
+    uint8_t err[1024] = {0};
+    const int32_t rc = rad_rust_tunecache_save(
+        reinterpret_cast<const uint8_t*>(home.data()), home.size(),
+        reinterpret_cast<const uint8_t*>(machine_.data()), machine_.size(),
+        r_rows.data(), r_rows.size(), err, sizeof err);
+    if (rc != RAD_OK && err[0]) RAD_ERR("%s", reinterpret_cast<const char*>(err));
+    return (int)rc;
 }
 
 }  /* namespace rad */

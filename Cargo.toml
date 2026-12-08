@@ -13,6 +13,7 @@ members = [
     "crates/rad-mm",
     "crates/rad-kld",
     "crates/rad-diag",
+    "crates/rad-tools",
     "crates/rad-ffi",
 ]
 resolver = "2"
@@ -47,6 +48,7 @@ rad-server = { path = "crates/rad-server" }
 rad-mm = { path = "crates/rad-mm" }
 rad-kld = { path = "crates/rad-kld" }
 rad-diag = { path = "crates/rad-diag" }
+rad-tools = { path = "crates/rad-tools" }
 
 [profile.release]
 opt-level = 3

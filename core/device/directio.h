@@ -14,9 +14,7 @@
 #include <atomic>
 #include <cstdint>
 
-#ifdef RAD_WITH_RUST
 #include "rad_rust_ffi.h"
-#endif
 
 namespace rad {
 
@@ -85,14 +83,7 @@ public:
 private:
     int  bounce_ready();
 
-#ifdef RAD_WITH_RUST
     RadRustDirectFile* rust_ = nullptr;
-#else
-    int      fd_      = -1;
-    bool     direct_  = false;
-    uint8_t* bounce_  = nullptr;
-    int64_t  bounce_bytes_ = 0;
-#endif
 };
 
 }  /* namespace rad */

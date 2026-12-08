@@ -1,38 +1,7 @@
-/* rad_gbnf_check.cpp -- the GBNF mask engine's acceptance run, on a real vocabulary.
- *
- *   rad-gbnf-check --tokenizer PATH/tokenizer.json --template PATH/chat_template.jinja
- *                  [--tokenizer-config PATH/tokenizer_config.json]
- *                  [--schema FILE.json]... [--gbnf FILE]...
- *                  [--walks N] [--walk-steps N] [--passes N] [--seed N]
- *                  [--oracle cold|all|off]
- *
- * A tool as well as a test: mask cost, key remainder sizes and key counts depend on the real
- * vocabulary's piece-length and byte distributions. ctest's synthetic vocabulary covers the same
- * code against the same oracle but cannot measure a quarter-million-piece byte-level vocabulary.
- *
- * For each grammar (the chat template's tool-call grammar with parallel tool calls off and on, a
- * set of JSON-schema grammars, and any client GBNF given) it runs:
- *
- *   compile     from a cold program: wall time, plan contents, and resident-set growth;
- *   replay      realistic outputs (four agent tool calls; a document per schema) driven exactly as
- *               Sampler::build_step drives a constrained sequence at depth-3 speculation (push,
- *               accept the drafts, mask every position, roll back, accept), timing each step's
- *               host work cold and then warm;
- *   walks       random walks that draft a window of up to three tokens (mostly admissible), verify
- *               it as the engine does and accept the verified prefix;
- *   oracle      every computed mask (or every mask, with --oracle all) compared bit for bit and by
- *               status with upstream's candidate walk.
- *
- * Timing and oracle are separate passes over separately compiled programs, taking the same walks:
- * the oracle rescans the vocabulary per stack and would evict the caches a timed mask needs.
- *
- * Reports cold (computed) and warm (cached) mask latency as p50/p99/max, with computed masks at a
- * state carrying a split character listed separately (they come from the vocabulary's resume
- * index); plus per-step replay cost, compile time, memory and every mismatch. Exits 1 on any
- * mismatch. With --oracle off it is a latency run only.
- */
+/* rad_gbnf_check.cpp -- the GBNF mask engine's acceptance run, on a real vocabulary. */
 #include "gbnf_oracle.h"
 #include "iface.h"
+#include "tools_rust_ffi.h"
 
 #include "rad_internal.h"
 #include "sample/gbnf.h"
@@ -53,52 +22,51 @@
 #include <string>
 #include <vector>
 
-#include <unistd.h>
-
 using namespace rad;
 using ojson = Json;
 using Clock = std::chrono::steady_clock;
 
 namespace {
 
-/* ================================================================== the vocabulary */
-
-
 double ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
-double rss_mib() {
-    long pages = 0, resident = 0;
-    FILE* f = std::fopen("/proc/self/statm", "r");
-    if (!f) return 0.0;
-    if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0;
-    std::fclose(f);
-    return (double)resident * (double)sysconf(_SC_PAGESIZE) / (1024.0 * 1024.0);
+void collect_str(void* ctx, const uint8_t* ptr, size_t len) {
+    static_cast<std::string*>(ctx)->assign(reinterpret_cast<const char*>(ptr), len);
 }
 
-/* ================================================================== what is measured */
+void collect_vec_str(void* ctx, const uint8_t* ptr, size_t len) {
+    static_cast<std::vector<std::string>*>(ctx)->emplace_back(
+        reinterpret_cast<const char*>(ptr), len);
+}
+
+void token_piece_cb(void* ctx, int32_t t, RadRustToolBytesCb on_bytes, void* out_ctx) {
+    const std::string& p = static_cast<const TokenView*>(ctx)->token_piece(t);
+    on_bytes(out_ctx, reinterpret_cast<const uint8_t*>(p.data()), p.size());
+}
 
 struct Dist {
     std::vector<double> v;
     void add(double x) { v.push_back(x); }
     void merge(const Dist& o) { v.insert(v.end(), o.v.begin(), o.v.end()); }
-    double q(double p) {
-        if (v.empty()) return 0.0;
-        std::sort(v.begin(), v.end());
-        return v[std::min(v.size() - 1, (size_t)(p * (double)v.size()))];
+    double max() const {
+        double m = 0.0;
+        rad_rust_gbnf_dist_stats(v.data(), v.size(), nullptr, nullptr, nullptr, &m, nullptr,
+                                 nullptr);
+        return m;
     }
-    double max() { return v.empty() ? 0.0 : *std::max_element(v.begin(), v.end()); }
     double mean() const {
-        double s = 0.0;
-        for (double x : v) s += x;
-        return v.empty() ? 0.0 : s / (double)v.size();
+        double m = 0.0;
+        rad_rust_gbnf_dist_stats(v.data(), v.size(), &m, nullptr, nullptr, nullptr, nullptr,
+                                 nullptr);
+        return m;
     }
     std::string line() {
-        char b[160];
-        std::snprintf(b, sizeof b, "n=%zu p50 %.3f p99 %.3f max %.3f ms", v.size(), q(0.50),
-                      q(0.99), max());
-        return b;
+        std::string s;
+        rad_rust_gbnf_dist_stats(v.data(), v.size(), nullptr, nullptr, nullptr, nullptr,
+                                 collect_str, &s);
+        return s;
     }
 };
 
@@ -106,14 +74,12 @@ enum class OracleMode { Off, Cold, All };
 
 struct Run {
     const TokenView* view = nullptr;
-    OracleMode      oracle = OracleMode::Cold;
-    int64_t         n_words = 0;
-    Dist            cold, cold_split, warm;
-    int64_t         compared = 0, mismatches = 0;
-    std::vector<int32_t> structural;   /* pieces that carry structure, to steer the walks */
+    OracleMode       oracle = OracleMode::Cold;
+    int64_t          n_words = 0;
+    Dist             cold, cold_split, warm;
+    int64_t          compared = 0, mismatches = 0;
+    std::vector<int32_t> structural;
 
-    /* One mask: timed and classified as computed or cached, or on the oracle pass, compared and
-     * not timed. */
     int mask(const GbnfGrammar& g, uint32_t* m, const char* where, double* engine_ms = nullptr) {
         const uint64_t w0 = g.masks_walked();
         const bool     split = g.partial().n_remain > 0;
@@ -130,200 +96,34 @@ struct Run {
                 ++compared;
                 const bool same = rs == st &&
                     (st < 0 || std::memcmp(ref.data(), m, (size_t)n_words * 4) == 0);
-                if (!same) report(g, m, st, ref.data(), rs, where);
+                if (!same) {
+                    ++mismatches;
+                    if (mismatches <= 8) {
+                        rad_rust_gbnf_report_mismatch(
+                            view->n_tokens(), m, (size_t)n_words, st, ref.data(), rs,
+                            g.stacks().size(), g.partial().value, g.partial().n_remain, where,
+                            token_piece_cb, const_cast<TokenView*>(view));
+                    }
+                }
             }
         }
         return st;
     }
-
-    void report(const GbnfGrammar& g, const uint32_t* m, int st, const uint32_t* ref, int rs,
-                const char* where) {
-        ++mismatches;
-        if (mismatches > 8) return;
-        int64_t only_e = 0, only_o = 0;
-        std::string ex;
-        for (int32_t t = 0; t < view->n_tokens(); ++t) {
-            const bool a = (m[t >> 5] >> (t & 31)) & 1u, b = (ref[t >> 5] >> (t & 31)) & 1u;
-            if (a == b) continue;
-            (a ? only_e : only_o)++;
-            if (only_e + only_o <= 6) {
-                ex += " ";
-                ex += a ? "+" : "-";
-                ex += std::to_string(t) + "'" + escape(view->token_piece(t)) + "'";
-            }
-        }
-        std::printf("  MISMATCH in %s: status %d, oracle %d; %zu stacks, partial {%u,%d}; "
-                    "%lld tokens only the engine admits, %lld only the oracle:%s\n",
-                    where, st, rs, g.stacks().size(), g.partial().value, g.partial().n_remain,
-                    (long long)only_e, (long long)only_o, ex.c_str());
-    }
-
-    static std::string escape(const std::string& s) {
-        std::string o;
-        for (unsigned char c : s) {
-            if (c == '\n')      o += "\\n";
-            else if (c == '\t') o += "\\t";
-            else if (c < 0x20 || c == 0x7f || c == '\'') {
-                char b[8];
-                std::snprintf(b, sizeof b, "\\x%02x", c);
-                o += b;
-            } else {
-                o += (char)c;
-            }
-        }
-        return o;
-    }
 };
 
-/* ================================================================== grammars and texts */
+struct SchemaCase { std::string name, schema; std::vector<std::string> docs; };
 
-const char* kTools = R"([
- {"type":"function","function":{"name":"bash","description":"Run a shell command.",
-  "parameters":{"type":"object","properties":{
-   "command":{"type":"string","description":"The command"},
-   "timeout":{"type":"integer","description":"Timeout in ms"},
-   "description":{"type":"string","description":"What it does"}},"required":["command"]}}},
- {"type":"function","function":{"name":"read_file","description":"Read a file.",
-  "parameters":{"type":"object","properties":{
-   "path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},
-   "required":["path"]}}},
- {"type":"function","function":{"name":"write_file","description":"Write a file.",
-  "parameters":{"type":"object","properties":{
-   "path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
- {"type":"function","function":{"name":"edit_file","description":"Replace a string in a file.",
-  "parameters":{"type":"object","properties":{
-   "path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},
-   "replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},
- {"type":"function","function":{"name":"glob","description":"Find files.",
-  "parameters":{"type":"object","properties":{
-   "pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},
- {"type":"function","function":{"name":"grep","description":"Search file contents.",
-  "parameters":{"type":"object","properties":{
-   "pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"},
-   "case_sensitive":{"type":"boolean"}},"required":["pattern"]}}},
- {"type":"function","function":{"name":"todo_write","description":"Update the todo list.",
-  "parameters":{"type":"object","properties":{
-   "todos":{"type":"array","items":{"type":"object","properties":{
-     "content":{"type":"string"},
-     "status":{"type":"string","enum":["pending","in_progress","completed"]},
-     "id":{"type":"string"}},"required":["content","status","id"]}}},"required":["todos"]}}}
-])";
-
-std::string go_file() {
-    std::string s = "package cache\n\nimport (\n\t\"container/list\"\n\t\"sync\"\n)\n\n";
-    for (int i = 0; i < 12; ++i) {
-        const std::string n = std::to_string(i);
-        s += "// Shard" + n + " holds a fixed-capacity LRU keyed by string.\n"
-             "type Shard" + n + " struct {\n\tmu    sync.Mutex\n\tcap   int\n"
-             "\tll    *list.List\n\titems map[string]*list.Element\n}\n\n"
-             "func (s *Shard" + n + ") Get(key string) (any, bool) {\n"
-             "\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\tif e, ok := s.items[key]; ok {\n"
-             "\t\ts.ll.MoveToFront(e)\n\t\treturn e.Value.(*entry).val, true\n\t}\n"
-             "\treturn nil, false\n}\n\n"
-             "func (s *Shard" + n + ") Put(key string, val any) {\n"
-             "\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\tif e, ok := s.items[key]; ok {\n"
-             "\t\te.Value.(*entry).val = val\n\t\ts.ll.MoveToFront(e)\n\t\treturn\n\t}\n"
-             "\tif s.ll.Len() >= s.cap {\n\t\tlast := s.ll.Back()\n\t\ts.ll.Remove(last)\n"
-             "\t\tdelete(s.items, last.Value.(*entry).key)\n\t}\n"
-             "\ts.items[key] = s.ll.PushFront(&entry{key: key, val: val})\n}\n\n";
-    }
-    return s;
+void collect_case(void* ctx, const uint8_t* name, size_t name_len, const uint8_t* text,
+                  size_t text_len, const uint8_t* const* docs, const size_t* doc_lens,
+                  size_t n_docs) {
+    auto* out = static_cast<std::vector<SchemaCase>*>(ctx);
+    SchemaCase sc;
+    sc.name.assign(reinterpret_cast<const char*>(name), name_len);
+    sc.schema.assign(reinterpret_cast<const char*>(text), text_len);
+    for (size_t i = 0; i < n_docs; ++i)
+        sc.docs.emplace_back(reinterpret_cast<const char*>(docs[i]), doc_lens[i]);
+    out->push_back(std::move(sc));
 }
-
-/* Four agent tool calls in the XML-parameter syntax. Templates with another syntax are exercised
- * by the walks only. */
-std::vector<std::string> tool_call_texts() {
-    return {
-        "<tool_call>\n<function=bash>\n<parameter=command>\n"
-        "cd /repo && go test ./... 2>&1 | head -50\n</parameter>\n"
-        "<parameter=description>\nRun the test suite\n</parameter>\n</function>\n</tool_call>",
-        "<tool_call>\n<function=read_file>\n<parameter=path>\n/repo/cache/lru.go\n</parameter>\n"
-        "<parameter=limit>\n200\n</parameter>\n</function>\n</tool_call>",
-        "<tool_call>\n<function=write_file>\n<parameter=path>\n/repo/cache/shards.go\n"
-        "</parameter>\n"
-        "<parameter=content>\n" + go_file() + "\n</parameter>\n</function>\n</tool_call>",
-        "<tool_call>\n<function=edit_file>\n<parameter=path>\n/repo/cache/lru.go\n</parameter>\n"
-        "<parameter=old_string>\n\tif s.ll.Len() >= s.cap {\n\t\tlast := s.ll.Back()\n"
-        "\t\ts.ll.Remove(last)\n</parameter>\n<parameter=new_string>\n"
-        "\tfor s.ll.Len() >= s.cap && s.cap > 0 {\n\t\tlast := s.ll.Back()\n"
-        "\t\ts.ll.Remove(last)\n\t\tevictions.Add(1)\n</parameter>\n</function>\n</tool_call>",
-    };
-}
-
-/* JSON schemas shaped like response_format and tool arguments, each with an admitted document as a
- * model would write it. The converter puts required properties before optional ones and reads an
- * empty schema as any object; the documents follow suit. */
-struct SchemaCase { const char* name; const char* schema; std::vector<std::string> docs; };
-
-std::vector<SchemaCase> schema_cases() {
-    return {
-        { "tool-arguments",
-          R"({"type":"object","properties":{"command":{"type":"string"},
-              "timeout":{"type":"integer"},
-              "env":{"type":"object","additionalProperties":{"type":"string"}},
-              "background":{"type":"boolean"}},"required":["command"]})",
-          { R"({"command": "grep -rn \"TODO\" src/ | sort | uniq -c | sort -rn | head -20", )"
-            R"("timeout": 120000, "env": {"LANG": "C.UTF-8", "PAGER": "cat"}, )"
-            R"("background": false})" } },
-        { "answer-with-sources",
-          R"({"type":"object","properties":{"answer":{"type":"string"},
-              "confidence":{"type":"number","minimum":0,"maximum":1},
-              "sources":{"type":"array","items":{"type":"object","properties":{
-                  "title":{"type":"string"},"url":{"type":"string"},"year":{"type":"integer"}},
-                  "required":["title","url"]}},
-              "language":{"type":"string","enum":["en","de","ja","zh"]}},
-              "required":["answer","confidence","sources"]})",
-          { "{\"answer\": \"Die Hauptstadt ist Berlin \xe2\x80\x94 seit 1990 wieder, davor Bonn. "
-            "\xe6\x9d\xb1\xe4\xba\xac\xe3\x81\xaf\xe6\x97\xa5\xe6\x9c\xac\xe3\x81\xae\xe9\xa6\x96"
-            "\xe9\x83\xbd\xe3\x81\xa7\xe3\x81\x99\xe3\x80\x82 \\\"quoted\\\" \\u00e9\", "
-            "\"confidence\": 0.93, "
-            "\"sources\": [{\"title\": \"Einigungsvertrag\", \"url\": \"https://example.org/ev\", "
-            "\"year\": 1990}, {\"title\": \"Hauptstadtbeschluss\", "
-            "\"url\": \"https://example.org/hb\"}], "
-            "\"language\": \"de\"}" } },
-        { "records",
-          R"({"type":"array","items":{"type":"object","properties":{
-              "id":{"type":"integer"},"name":{"type":"string","minLength":1,"maxLength":40},
-              "tags":{"type":"array","items":{"type":"string"},"maxItems":5},
-              "score":{"type":["number","null"]},
-              "kind":{"oneOf":[{"const":"user"},{"const":"group"}]}},
-              "required":["id","name","kind"]},"minItems":1})",
-          { R"([{"id": 1, "name": "alice", "kind": "user", "tags": ["admin", "ops"], )"
-            R"("score": 12.5}, {"id": 2, "name": "wheel", "kind": "group", "tags": [], )"
-            R"("score": null}])" } },
-        { "nested-free-form",
-          R"({"type":"object","properties":{"plan":{"type":"array","items":{
-              "type":"object","properties":{"step":{"type":"string"},"detail":{}},
-              "required":["step"]}}},"required":["plan"]})",
-          { R"({"plan": [{"step": "read", "detail": {"files": ["a.go", "b.go"], "depth": 2}}, )"
-            R"({"step": "edit", "detail": {"lines": [1, 2.5e3, true, null, {"k": "v"}]}}, )"
-            R"({"step": "test"}]})" } },
-    };
-}
-
-/* A few client grammars of the kinds /v1/completions sees. */
-struct GbnfCase { std::string name, text; std::vector<std::string> docs; };
-
-std::vector<GbnfCase> gbnf_cases() {
-    return {
-        { "arithmetic",
-          "root ::= expr\nexpr ::= term ([-+*/] term)*\n"
-          "term ::= num | \"(\" ws expr ws \")\"\nnum ::= [0-9]+ (\".\" [0-9]+)?\n"
-          "ws ::= [ \\t\\n]*\n",
-          { "(12.5+3)*4-(7/(2+1.25))" } },
-        { "csv",
-          "root ::= header row+\nheader ::= field (\",\" field)* \"\\n\"\n"
-          "row ::= field (\",\" field)* \"\\n\"\n"
-          "field ::= [^,\\n\"]* | \"\\\"\" ([^\"] | \"\\\"\\\"\")* \"\\\"\"\n",
-          { "name,city,note\nAda,London,\"likes \"\"engines\"\"\"\nLinus,Helsinki,\n" } },
-        { "list-of-words",
-          "root ::= (\"- \" [^\\n]+ \"\\n\"){1,8}\n",
-          { "- buy milk\n- r\xc3\xa9sum\xc3\xa9 \xe2\x9c\x93\n"
-            "- \xe5\x86\x99\xe4\xbd\x9c\xe6\x96\x87\xe4\xbb\xb6\n" } },
-    };
-}
-
-/* ================================================================== driving a grammar */
 
 std::vector<int32_t> admitted(const uint32_t* m, int32_t n_tok, bool with_eog, const VocabView& v) {
     std::vector<int32_t> ids;
@@ -335,28 +135,19 @@ std::vector<int32_t> admitted(const uint32_t* m, int32_t n_tok, bool with_eog, c
 
 bool has(const uint32_t* m, int32_t t) { return (m[t >> 5] >> (t & 31)) & 1u; }
 
-uint64_t xorshift(uint64_t& s) {
-    s ^= s << 13;
-    s ^= s >> 7;
-    s ^= s << 17;
-    return s;
-}
-
-/* A fresh copy of the grammar text: a trailing comment changes the program cache key but not the
- * grammar, so the compile and every mask start cold. */
 std::string fresh(const std::string& text) {
-    static int n = 0;
-    return text + "\n# rad-gbnf-check run " + std::to_string(++n) + "\n";
+    std::string out;
+    rad_rust_gbnf_fresh(reinterpret_cast<const uint8_t*>(text.data()), text.size(),
+                        collect_str, &out);
+    return out;
 }
 
 struct Replay {
     std::vector<double> step_ms;
     uint64_t            walks = 0;
-    int                 refused = 0;     /* tokens of the text the mask did not admit */
+    int                 refused = 0;
 };
 
-/* Sampler::build_step's walk at depth-3 speculation, with the true continuation as the drafts:
- * every draft verifies, so each step masks four positions and accepts three tokens. */
 Replay replay(Run& run, GbnfGrammar& g, const std::vector<int32_t>& toks, const char* where) {
     Replay r;
     std::vector<uint32_t> m((size_t)run.n_words);
@@ -400,8 +191,6 @@ Replay replay(Run& run, GbnfGrammar& g, const std::vector<int32_t>& toks, const 
     return r;
 }
 
-/* Random walks: each step drafts up to three tokens (mostly admissible), masks every position,
- * verifies as the engine does and accepts the verified prefix plus one. Returns the masks taken. */
 int64_t walks(Run& run, const std::string& text, int n_walks, int n_steps, uint64_t seed,
               const char* where) {
     const TokenView& v = *run.view;
@@ -414,18 +203,18 @@ int64_t walks(Run& run, const std::string& text, int n_walks, int n_steps, uint6
         uint64_t rng = (seed + 1) * 0x9e3779b97f4a7c15ull + (uint64_t)w * 0x632be59bd9b4e019ull;
         std::vector<std::vector<uint32_t>> m(4, std::vector<uint32_t>((size_t)run.n_words));
         auto pick = [&](const uint32_t* mask, bool admissible) -> int32_t {
-            if (!admissible) return (int32_t)(xorshift(rng) % (uint64_t)n_tok);
-            if (xorshift(rng) % 100 < 35) {
+            if (!admissible) return (int32_t)(rad_rust_gbnf_xorshift(&rng) % (uint64_t)n_tok);
+            if (rad_rust_gbnf_xorshift(&rng) % 100 < 35) {
                 std::vector<int32_t> s;
                 for (int32_t t : run.structural) if (has(mask, t)) s.push_back(t);
-                if (!s.empty()) return s[xorshift(rng) % s.size()];
+                if (!s.empty()) return s[rad_rust_gbnf_xorshift(&rng) % s.size()];
             }
             const auto ids = admitted(mask, n_tok, false, v);
             if (ids.empty()) return -1;
-            return ids[xorshift(rng) % ids.size()];
+            return ids[rad_rust_gbnf_xorshift(&rng) % ids.size()];
         };
         for (int step = 0; step < n_steps; ++step) {
-            const int n_pos = 1 + (int)(xorshift(rng) % 4);
+            const int n_pos = 1 + (int)(rad_rust_gbnf_xorshift(&rng) % 4);
             std::vector<int32_t> d;
             g->push_state();
             int live = 0;
@@ -434,7 +223,9 @@ int64_t walks(Run& run, const std::string& text, int n_walks, int n_steps, uint6
                 if (run.mask(*g, m[(size_t)k].data(), where) < 0) break;
                 ++masks;
                 ++live;
-                if (k + 1 < n_pos) d.push_back(pick(m[(size_t)k].data(), xorshift(rng) % 100 < 85));
+                if (k + 1 < n_pos)
+                    d.push_back(pick(m[(size_t)k].data(),
+                                     rad_rust_gbnf_xorshift(&rng) % 100 < 85));
                 if (!d.empty() && d.back() < 0) break;
             }
             g->rollback();
@@ -445,14 +236,12 @@ int64_t walks(Run& run, const std::string& text, int n_walks, int n_steps, uint6
             for (size_t k = 0; k < j && ok; ++k) ok = g->accept_token(d[k]) >= 0;
             if (!ok) break;
             const int32_t bonus = pick(m[j].data(), true);
-            if (bonus < 0) break;                              /* only the end is admissible */
+            if (bonus < 0) break;
             if (g->accept_token(bonus) < 0) break;
         }
     }
     return masks;
 }
-
-/* ================================================================== one grammar */
 
 struct Totals {
     int64_t compared = 0, mismatches = 0;
@@ -465,9 +254,8 @@ void run_grammar(Run& base, Totals& tot, const std::string& label, const std::st
     const TokenView& v = *base.view;
     std::printf("\n== %s: %zu bytes of GBNF\n", label.c_str(), text.size());
 
-    /* Compile from nothing. */
     const std::string fresh_text = fresh(text);
-    const double rss0 = rss_mib();
+    const double rss0 = rad_rust_gbnf_rss_mib();
     const auto t0 = Clock::now();
     std::shared_ptr<const GbnfProgram> prog;
     std::string err;
@@ -483,27 +271,25 @@ void run_grammar(Run& base, Totals& tot, const std::string& label, const std::st
                 "resident set +%.1f MiB\n",
                 compile_ms, info.plan_ms, (double)info.plan_work / 1e6, info.rules, info.keys,
                 info.dense_masks, info.max_key_depth, info.rem_nodes, info.max_rem_nodes,
-                (double)info.bytes / (1024.0 * 1024.0), rss_mib() - rss0);
+                (double)info.bytes / (1024.0 * 1024.0), rad_rust_gbnf_rss_mib() - rss0);
 
-    /* The replay texts this grammar admits. */
     std::vector<std::vector<int32_t>> texts;
     for (const std::string& d : docs) {
         std::vector<int32_t> toks;
         v.tok().encode(d, toks, false, true);
         std::unique_ptr<GbnfGrammar> probe;
         if (GbnfGrammar::create(fresh_text, "root", &v, false, {}, {}, &probe, &err) < 0) break;
-        bool admitted = true;
+        bool is_admitted = true;
         for (int32_t t : toks) {
-            if (probe->accept_token(t) < 0) { admitted = false; break; }
+            if (probe->accept_token(t) < 0) { is_admitted = false; break; }
         }
-        if (!admitted) {
+        if (!is_admitted) {
             std::printf("  (a replay text is not admitted by this grammar; walks only)\n");
             continue;
         }
         texts.push_back(std::move(toks));
     }
 
-    /* Timing pass on the program just compiled: the first replay pass is cold, later ones warm. */
     Run run;
     run.view = base.view;
     run.oracle = OracleMode::Off;
@@ -546,8 +332,6 @@ void run_grammar(Run& base, Totals& tot, const std::string& label, const std::st
     tot.cold_split.merge(run.cold_split);
     tot.warm.merge(run.warm);
 
-    /* Oracle pass on a second cold program over the same replays and walks; every mask the
-     * timing pass computed is recomputed and compared. */
     if (base.oracle == OracleMode::Off) return;
     const std::string oracle_text = fresh(text);
     Run orc;
@@ -567,15 +351,6 @@ void run_grammar(Run& base, Totals& tot, const std::string& label, const std::st
     tot.mismatches += orc.mismatches;
 }
 
-void usage() {
-    std::fprintf(stderr,
-        "usage: rad-gbnf-check --tokenizer PATH/tokenizer.json "
-        "--template PATH/chat_template.jinja\n"
-        "                      [--tokenizer-config PATH] [--schema FILE.json]... [--gbnf FILE]...\n"
-        "                      [--walks N] [--walk-steps N] [--passes N] [--seed N]\n"
-        "                      [--oracle cold|all|off]\n");
-}
-
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -587,7 +362,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
-            if (i + 1 >= argc) { usage(); std::exit(2); }
+            if (i + 1 >= argc) { rad_rust_gbnf_usage(); std::exit(2); }
             return argv[++i];
         };
         auto num = [&](const char* flag, int64_t lo, int64_t hi) {
@@ -612,21 +387,18 @@ int main(int argc, char** argv) {
                              m.c_str());
                 return 2;
             }
-        } else { usage(); return 2; }
+        } else { rad_rust_gbnf_usage(); return 2; }
     }
-    if (tok_path.empty() || tpl_path.empty()) { usage(); return 2; }
+    if (tok_path.empty() || tpl_path.empty()) { rad_rust_gbnf_usage(); return 2; }
     if (cfg_path.empty()) {
         const size_t slash = tok_path.find_last_of('/');
         cfg_path = (slash == std::string::npos ? std::string() : tok_path.substr(0, slash + 1)) +
                    "tokenizer_config.json";
     }
 
-    /* The report prints compiles itself, so the engine's per-compile line is suppressed; stdout is
-     * line-buffered so warnings cannot land mid-line. */
     rad::log_set_level(rad::Log::Warn);
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    /* The vocabulary, as the engine builds it. */
     VocabBuild vb;
     if (parse_tokenizer_json(tok_path.c_str(), vb) < 0) {
         std::fprintf(stderr, "rad-gbnf-check: cannot read %s\n", tok_path.c_str());
@@ -636,13 +408,13 @@ int main(int argc, char** argv) {
     if (vocab->load(std::move(vb)) < 0) return 2;
     TokenView view;
     if (view.init(vocab) < 0) return 2;
-    const double rss_vocab = rss_mib();
+    const double rss_vocab = rad_rust_gbnf_rss_mib();
 
     GbnfVocabInfo vi;
     if (gbnf_prepare_vocab(&view, &vi) < 0) return 2;
     std::printf("vocabulary: %d tokens, %zu end-of-generation; index built in %.0f ms, %.1f MiB "
                 "(resident set +%.1f MiB)\n", view.n_tokens(), vocab->eog().size(), vi.build_ms,
-                (double)vi.bytes / (1024.0 * 1024.0), rss_mib() - rss_vocab);
+                (double)vi.bytes / (1024.0 * 1024.0), rad_rust_gbnf_rss_mib() - rss_vocab);
 
     Run base;
     base.view = &view;
@@ -654,7 +426,6 @@ int main(int argc, char** argv) {
             base.structural.push_back(t);
     }
 
-    /* The chat template's tool-call grammar, with parallel tool calls off and on. */
     std::string tpl;
     if (!read_file_bytes(tpl_path, &tpl)) {
         std::fprintf(stderr, "rad-gbnf-check: cannot read %s\n", tpl_path.c_str());
@@ -681,10 +452,14 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    std::string tools_json;
+    rad_rust_gbnf_tools_json(collect_str, &tools_json);
     Totals tot;
     const ojson messages = ojson::array({
         ojson{ { "role", "system" }, { "content", "You are a coding agent." } },
         ojson{ { "role", "user" }, { "content", "Add sharding to the cache." } } });
+    std::vector<std::string> tc_texts;
+    rad_rust_gbnf_tool_call_texts(collect_vec_str, &tc_texts);
     for (int par = 0; par < 2; ++par) {
         std::string grammar;
         for (const char* choice : { "auto", "required" }) {
@@ -692,7 +467,7 @@ int main(int argc, char** argv) {
             opt.parallel_tool_calls = par != 0;
             opt.tool_choice = choice;
             ChatPrompt cp;
-            if (ct.apply(messages, ojson::parse(kTools), opt, &cp) < 0) continue;
+            if (ct.apply(messages, ojson::parse(tools_json), opt, &cp) < 0) continue;
             if (cp.grammar.empty()) continue;
             grammar = cp.grammar;
             break;
@@ -703,10 +478,9 @@ int main(int argc, char** argv) {
             std::printf("\n== %s: the template produces no tool-call grammar\n", label.c_str());
             continue;
         }
-        run_grammar(base, tot, label, grammar, tool_call_texts(), passes, n_walks, n_steps, seed);
+        run_grammar(base, tot, label, grammar, tc_texts, passes, n_walks, n_steps, seed);
     }
 
-    /* JSON schemas: the built-in set, then any given. */
     auto run_schema = [&](const std::string& label, const std::string& schema,
                           const std::vector<std::string>& docs) {
         std::string gbnf, err;
@@ -716,15 +490,20 @@ int main(int argc, char** argv) {
         }
         run_grammar(base, tot, label, gbnf, docs, passes, n_walks, n_steps, seed);
     };
-    for (const SchemaCase& sc : schema_cases())
-        run_schema(std::string("json schema ") + sc.name, sc.schema, sc.docs);
+    std::vector<SchemaCase> schemas;
+    rad_rust_gbnf_schema_cases(collect_case, &schemas);
+    for (const SchemaCase& sc : schemas)
+        run_schema("json schema " + sc.name, sc.schema, sc.docs);
     for (const std::string& f : schema_files) {
         std::string s;
         if (read_file_bytes(f, &s)) run_schema("json schema " + f, s, {});
     }
 
-    for (const GbnfCase& gc : gbnf_cases())
-        run_grammar(base, tot, "gbnf " + gc.name, gc.text, gc.docs, passes, n_walks, n_steps, seed);
+    std::vector<SchemaCase> builtins;
+    rad_rust_gbnf_builtin_cases(collect_case, &builtins);
+    for (const SchemaCase& gc : builtins)
+        run_grammar(base, tot, "gbnf " + gc.name, gc.schema, gc.docs, passes, n_walks, n_steps,
+                    seed);
     for (const std::string& f : gbnf_files) {
         std::string s;
         if (read_file_bytes(f, &s))
@@ -741,6 +520,6 @@ int main(int argc, char** argv) {
     if (oracle != OracleMode::Off)
         std::printf("  oracle: %lld states compared, %lld mismatches\n", (long long)tot.compared,
                     (long long)tot.mismatches);
-    std::printf("  resident set %.1f MiB\n", rss_mib());
+    std::printf("  resident set %.1f MiB\n", rad_rust_gbnf_rss_mib());
     return tot.mismatches ? 1 : 0;
 }

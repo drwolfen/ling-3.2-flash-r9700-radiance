@@ -942,6 +942,7 @@ typedef struct RadOperand {
 #define RAD_N_BATCH ((int64_t)-1)
 
 int rad_issue(RadCtx* c, rad_op op, const RadOperand* opd, int n_opd, int64_t n);
+int rad_op_domain(RadCtx* c, rad_op op);
 
 /* The second lane, for overlapping a collective (or an arm no shard divides) with compute.
  * `rad_lane` selects the stream later issues launch on (0 or 1); `rad_lane_join(c, from, to)`

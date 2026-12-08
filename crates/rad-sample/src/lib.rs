@@ -5,6 +5,7 @@
 pub mod accept;
 pub mod gbnf;
 pub mod gbnf_trie;
+pub mod sampler;
 pub mod word_scan;
 
 pub use accept::{
@@ -28,6 +29,26 @@ pub use gbnf_trie::{
     rad_rust_trie_new, rad_rust_trie_view, GbnfVocabIndex, OwnedVocab, PartialUtf8,
     RadRustGbnfVocabInfo, RadRustGbnfVocabView, RadRustResumeView, RadRustTrieView, ResumeShort,
     ResumeTrie, TokenTrie, TrieEntry, TrieNode, VocabSource, TRIE_NONE,
+};
+pub use sampler::{
+    check_request, dry_delta_for_token, dry_on, force_close, host_argmax, host_dry, host_mask,
+    host_min_p, host_ngram_ban, host_penalties, host_pick, host_softmax, host_temp, host_top_k,
+    host_top_p, host_typical, host_xtc, init_greedy_stage, merge_logprob_rows, mtp_couple_binds,
+    mtp_couple_state_valid, ngram_ban_on, penalties_on, rad_rust_sampler_build_ancestors,
+    rad_rust_sampler_check_request, rad_rust_sampler_couple_bind, rad_rust_sampler_dry_on,
+    rad_rust_sampler_force_close, rad_rust_sampler_init_greedy_stage,
+    rad_rust_sampler_logprobs_for, rad_rust_sampler_merge_logprob_rows,
+    rad_rust_sampler_ngram_ban_on, rad_rust_sampler_penalties_on, rad_rust_sampler_raw_logit,
+    rad_rust_sampler_resolve_triggers, rad_rust_sampler_rows_for, rad_rust_sampler_scan_run_flags,
+    rad_rust_sampler_shard_mask, rad_rust_sampler_stage_row, rad_rust_sampler_suppress, raw_logit,
+    resolve_triggers, rng_uniform, rows_for, scan_run_flags, shard_mask, splitmix64, suppress,
+    uniform01, Candidate, CandidateSet, RadRustMtpCoupleDraw, RadRustMtpCoupleState,
+    RadRustSampleParams, RadRustSamplerAdmitSpec, RadRustSamplerRunFlags,
+    RadRustSamplerStageRowIn, RadRustSamplerStageRowOut, RadRustSamplerTrigger,
+    RadRustTokenLogprobs, K_DRY_MAX_BREAKERS, K_LP_K, RAD_MAX_LOGPROBS, RAD_MTP_COUPLE_MAX_RHEO_M,
+    RAD_MTP_COUPLE_MAX_ROUNDS, RAD_RNG_PICK, RAD_RNG_XTC, RAD_SAMPLE_KEY_PICK, RAD_SAMPLE_KEY_XTC,
+    RAD_SCHED_MAX_SPEC, RAD_SP_DRY, RAD_SP_GREEDY, RAD_SP_LOGPROBS, RAD_SP_MASK, RAD_SP_PENALTY,
+    RAD_SP_XTC,
 };
 pub use word_scan::{
     rad_rust_word_scanner_build, rad_rust_word_scanner_empty, rad_rust_word_scanner_feed,

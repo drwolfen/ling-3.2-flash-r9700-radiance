@@ -20,9 +20,7 @@
 #include <cstdint>
 #include <string>
 
-#ifdef RAD_WITH_RUST
 #include "rad_rust_ffi.h"
-#endif
 
 namespace rad {
 
@@ -45,9 +43,7 @@ struct TableShare {
     std::string path, lock_path;
     bool        ready = false;   /* the table in the file is complete */
     bool        filler = false;  /* this holder fills it, then calls table_share_mark_ready */
-#ifdef RAD_WITH_RUST
     RadRustTableShare* rust_ = nullptr;
-#endif
 };
 
 /* FNV-1a 64 over the container's real path, size and mtime (to the nanosecond), the table's file

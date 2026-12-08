@@ -22,4 +22,5 @@ rad-server = { workspace = true }
 rad-mm = { workspace = true }
 rad-kld = { workspace = true }
 rad-diag = { workspace = true }
+rad-tools = { workspace = true }
 libc = { workspace = true }

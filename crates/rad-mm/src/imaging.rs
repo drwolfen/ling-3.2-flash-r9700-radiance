@@ -305,48 +305,73 @@ pub fn resize_bilinear_rgba(src: &FrameRGBA, w: i32, h: i32) -> FrameRGBA {
     resize_rgba(src, w, h, true)
 }
 
-/// Resizes an RGB [`Frame`] to `w x h` with Pillow's Lanczos filter.
-pub fn resize_lanczos_rgb(src: &Frame, w: i32, h: i32) -> Frame {
-    assert!(src.w >= 0 && src.h >= 0 && w >= 0 && h >= 0);
-    let px_in = src.w as usize * src.h as usize;
-    let mut pre = FrameRGBA {
-        w: src.w,
-        h: src.h,
-        rgba: vec![0u8; px_in * 4],
-    };
-    for (s_px, d_px) in src.rgb.chunks_exact(3).zip(pre.rgba.chunks_exact_mut(4)) {
+/// Resizes packed RGB bytes from `(iw, ih)` to `(w, h)` into `out` using Pillow's Lanczos filter.
+pub fn resize_lanczos_rgb_into(
+    src: &[u8],
+    iw: usize,
+    ih: usize,
+    w: usize,
+    h: usize,
+    out: &mut [u8],
+) {
+    assert_eq!(src.len(), iw * ih * 3);
+    assert_eq!(out.len(), w * h * 3);
+    if iw == 0 || ih == 0 || w == 0 || h == 0 {
+        return;
+    }
+    if w == iw && h == ih {
+        out.copy_from_slice(src);
+        return;
+    }
+    let mut pre = vec![0u8; iw * ih * 4];
+    for (s_px, d_px) in src.chunks_exact(3).zip(pre.chunks_exact_mut(4)) {
         d_px[0] = s_px[0];
         d_px[1] = s_px[1];
         d_px[2] = s_px[2];
         d_px[3] = 255;
     }
-    let post = resize_lanczos_rgba(&pre, w, h);
-    let px_out = post.w as usize * post.h as usize;
-    let mut rgb = vec![0u8; px_out * 3];
-    for (s_px, d_px) in post.rgba.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+    let mut post = vec![0u8; w * h * 4];
+    resize_rgba_into(&pre, iw, ih, w, h, false, &mut post);
+    for (s_px, d_px) in post.chunks_exact(4).zip(out.chunks_exact_mut(3)) {
         d_px[0] = s_px[0];
         d_px[1] = s_px[1];
         d_px[2] = s_px[2];
     }
-    Frame {
-        w: post.w,
-        h: post.h,
-        rgb,
-    }
 }
 
-/// Composites `src` over an opaque white background, matching Pillow's `Image.paste(..., mask=alpha)`.
-pub fn composite_white(src: &FrameRGBA) -> Frame {
-    assert!(src.w >= 0 && src.h >= 0);
-    let px = src.w as usize * src.h as usize;
-    let mut rgb = vec![0u8; px * 3];
-    for (s_px, d_px) in src.rgba.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+/// Resizes an RGB [`Frame`] to `w x h` with Pillow's Lanczos filter.
+pub fn resize_lanczos_rgb(src: &Frame, w: i32, h: i32) -> Frame {
+    assert!(src.w >= 0 && src.h >= 0 && w >= 0 && h >= 0);
+    let mut rgb = vec![0u8; w as usize * h as usize * 3];
+    resize_lanczos_rgb_into(
+        &src.rgb,
+        src.w as usize,
+        src.h as usize,
+        w as usize,
+        h as usize,
+        &mut rgb,
+    );
+    Frame { w, h, rgb }
+}
+
+/// Composites `w x h` packed RGBA bytes over an opaque white background into packed RGB `out`.
+pub fn composite_white_into(src: &[u8], w: usize, h: usize, out: &mut [u8]) {
+    assert_eq!(src.len(), w * h * 4);
+    assert_eq!(out.len(), w * h * 3);
+    for (s_px, d_px) in src.chunks_exact(4).zip(out.chunks_exact_mut(3)) {
         let a = s_px[3] as u32;
         for c in 0..3 {
             let t = s_px[c] as u32 * a + 255 * (255 - a) + 128;
             d_px[c] = (((t >> 8) + t) >> 8) as u8;
         }
     }
+}
+
+/// Composites `src` over an opaque white background, matching Pillow's `Image.paste(..., mask=alpha)`.
+pub fn composite_white(src: &FrameRGBA) -> Frame {
+    assert!(src.w >= 0 && src.h >= 0);
+    let mut rgb = vec![0u8; src.w as usize * src.h as usize * 3];
+    composite_white_into(&src.rgba, src.w as usize, src.h as usize, &mut rgb);
     Frame {
         w: src.w,
         h: src.h,
@@ -354,27 +379,32 @@ pub fn composite_white(src: &FrameRGBA) -> Frame {
     }
 }
 
-/// Composites `src` over an 8-pixel checkerboard of 204 and 153, matching `core/mm/imaging.cpp`.
-pub fn composite_checkerboard(src: &FrameRGBA) -> Frame {
-    assert!(src.w >= 0 && src.h >= 0);
-    let w = src.w as usize;
-    let h = src.h as usize;
-    let mut rgb = vec![0u8; w * h * 3];
+/// Composites `w x h` packed RGBA bytes over an 8-pixel checkerboard of 204 and 153 into packed RGB `out`.
+pub fn composite_checkerboard_into(src: &[u8], w: usize, h: usize, out: &mut [u8]) {
+    assert_eq!(src.len(), w * h * 4);
+    assert_eq!(out.len(), w * h * 3);
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
-            let a = src.rgba[i * 4 + 3] as i32;
+            let a = src[i * 4 + 3] as i32;
             let bg = if ((y / 8 + x / 8) % 2) == 0 {
                 204
             } else {
                 153
             };
             for c in 0..3 {
-                let v = (src.rgba[i * 4 + c] as i32 * a + bg * (255 - a) + 127) / 255;
-                rgb[i * 3 + c] = v as u8;
+                let v = (src[i * 4 + c] as i32 * a + bg * (255 - a) + 127) / 255;
+                out[i * 3 + c] = v as u8;
             }
         }
     }
+}
+
+/// Composites `src` over an 8-pixel checkerboard of 204 and 153, matching `core/mm/imaging.cpp`.
+pub fn composite_checkerboard(src: &FrameRGBA) -> Frame {
+    assert!(src.w >= 0 && src.h >= 0);
+    let mut rgb = vec![0u8; src.w as usize * src.h as usize * 3];
+    composite_checkerboard_into(&src.rgba, src.w as usize, src.h as usize, &mut rgb);
     Frame {
         w: src.w,
         h: src.h,
@@ -422,6 +452,89 @@ pub unsafe extern "C" fn rad_rust_resize_rgba(
         bilinear,
         out_slice,
     );
+}
+
+/// C ABI wrapper for Pillow-exact Lanczos RGB resize.
+///
+/// # Safety
+/// `src` must point to `iw * ih * 3` readable bytes and `out` must point to `w * h * 3` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_resize_lanczos_rgb(
+    src: *const u8,
+    iw: i32,
+    ih: i32,
+    w: i32,
+    h: i32,
+    out: *mut u8,
+) {
+    if src.is_null() || out.is_null() || iw <= 0 || ih <= 0 || w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(src_len) = (iw as usize)
+        .checked_mul(ih as usize)
+        .and_then(|px| px.checked_mul(3))
+    else {
+        return;
+    };
+    let Some(out_len) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(3))
+    else {
+        return;
+    };
+    let src_slice = std::slice::from_raw_parts(src, src_len);
+    let out_slice = std::slice::from_raw_parts_mut(out, out_len);
+    resize_lanczos_rgb_into(src_slice, iw as usize, ih as usize, w as usize, h as usize, out_slice);
+}
+
+/// C ABI wrapper for compositing RGBA onto white (`Frame`).
+///
+/// # Safety
+/// `src` must point to `w * h * 4` readable bytes and `out` must point to `w * h * 3` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_composite_white(
+    src: *const u8,
+    w: i32,
+    h: i32,
+    out: *mut u8,
+) {
+    if src.is_null() || out.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(px) = (w as usize).checked_mul(h as usize) else {
+        return;
+    };
+    let (Some(src_len), Some(out_len)) = (px.checked_mul(4), px.checked_mul(3)) else {
+        return;
+    };
+    let src_slice = std::slice::from_raw_parts(src, src_len);
+    let out_slice = std::slice::from_raw_parts_mut(out, out_len);
+    composite_white_into(src_slice, w as usize, h as usize, out_slice);
+}
+
+/// C ABI wrapper for compositing RGBA onto an 8-pixel checkerboard (`Frame`).
+///
+/// # Safety
+/// `src` must point to `w * h * 4` readable bytes and `out` must point to `w * h * 3` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_composite_checkerboard(
+    src: *const u8,
+    w: i32,
+    h: i32,
+    out: *mut u8,
+) {
+    if src.is_null() || out.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(px) = (w as usize).checked_mul(h as usize) else {
+        return;
+    };
+    let (Some(src_len), Some(out_len)) = (px.checked_mul(4), px.checked_mul(3)) else {
+        return;
+    };
+    let src_slice = std::slice::from_raw_parts(src, src_len);
+    let out_slice = std::slice::from_raw_parts_mut(out, out_len);
+    composite_checkerboard_into(src_slice, w as usize, h as usize, out_slice);
 }
 
 #[cfg(test)]
@@ -561,5 +674,34 @@ mod tests {
         assert_eq!(&cb.rgb[0..3], &[204, 204, 204]);
         // (0*128 + 153*127 + 127) / 255 = (19431 + 127) / 255 = 19558 / 255 = 76.
         assert_eq!(&cb.rgb[8 * 3..8 * 3 + 3], &[76, 76, 76]);
+
+        // Verify C ABI wrappers match Rust APIs bit-for-bit.
+        let mut c_white = vec![0u8; 16 * 3];
+        let mut c_cb = vec![0u8; 16 * 3];
+        unsafe {
+            rad_rust_composite_white(img.rgba.as_ptr(), img.w, img.h, c_white.as_mut_ptr());
+            rad_rust_composite_checkerboard(img.rgba.as_ptr(), img.w, img.h, c_cb.as_mut_ptr());
+        }
+        assert_eq!(c_white, white.rgb);
+        assert_eq!(c_cb, cb.rgb);
+
+        let rgb_src = Frame {
+            w: 16,
+            h: 2,
+            rgb: (0..96).map(|i| (i * 7) as u8).collect(),
+        };
+        let rgb_resized = resize_lanczos_rgb(&rgb_src, 8, 2);
+        let mut c_rgb = vec![0u8; 8 * 2 * 3];
+        unsafe {
+            rad_rust_resize_lanczos_rgb(
+                rgb_src.rgb.as_ptr(),
+                rgb_src.w,
+                rgb_src.h,
+                8,
+                2,
+                c_rgb.as_mut_ptr(),
+            );
+        }
+        assert_eq!(c_rgb, rgb_resized.rgb);
     }
 }

@@ -66,43 +66,112 @@ __device__ __forceinline__ float bf16w_hi(uint32_t w) { return __uint_as_float(w
 typedef __attribute__((address_space(1))) const uint16_t* gen_gu16;
 __device__ __forceinline__ uint32_t ldg_u16(const uint16_t* p) { return *(gen_gu16)p; }
 
+/* gfx1201 (RDNA4, Wave32): LDS-only barrier (avoids __syncthreads global_inv scope:SCOPE_SE) and
+ * single-cycle register-to-register DPP / permlanex16 reductions instead of ds_bpermute. */
+__device__ __forceinline__ void gen_lds_barrier() {
+#if defined(__gfx1201__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+#if defined(__gfx1201__)
+template <int N>
+__device__ __forceinline__ uint32_t gen_dpp_xor_u32(uint32_t v) {
+    static_assert(N >= 1 && N <= 16 && (N & (N - 1)) == 0);
+    if constexpr (N < 16)
+        return (uint32_t)__builtin_amdgcn_update_dpp(0, (int)v, 0x160 | N, 0xf, 0xf, true);
+    else
+        return (uint32_t)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210u, 0xFEDCBA98u,
+                                                      false, false);
+}
+template <int N>
+__device__ __forceinline__ float gen_dpp_xor_f32(float v) {
+    return __uint_as_float(gen_dpp_xor_u32<N>(__float_as_uint(v)));
+}
+#endif
+
 /* 32-lane sub-warp reductions; work on both wave32 (RDNA) and wave64 (CDNA). */
 __device__ __forceinline__ float gen_wave_sum32(float v) {
+#if defined(__gfx1201__)
+    v += gen_dpp_xor_f32<16>(v);
+    v += __uint_as_float((uint32_t)__builtin_amdgcn_update_dpp(0, (int)__float_as_uint(v), 0x168, 0xf, 0xf, true));
+    v += __uint_as_float((uint32_t)__builtin_amdgcn_update_dpp(0, (int)__float_as_uint(v), 0x164, 0xf, 0xf, true));
+    v += __uint_as_float((uint32_t)__builtin_amdgcn_update_dpp(0, (int)__float_as_uint(v), 0x162, 0xf, 0xf, true));
+    v += __uint_as_float((uint32_t)__builtin_amdgcn_update_dpp(0, (int)__float_as_uint(v), 0x161, 0xf, 0xf, true));
+    return v;
+#else
     v += __shfl_xor(v, 16, 32);
     v += __shfl_xor(v, 8, 32);
     v += __shfl_xor(v, 4, 32);
     v += __shfl_xor(v, 2, 32);
     v += __shfl_xor(v, 1, 32);
     return v;
+#endif
 }
 
 __device__ __forceinline__ float gen_wave_max32(float v) {
+#if defined(__gfx1201__)
+    v = fmaxf(v, gen_dpp_xor_f32<16>(v));
+    v = fmaxf(v, gen_dpp_xor_f32<8>(v));
+    v = fmaxf(v, gen_dpp_xor_f32<4>(v));
+    v = fmaxf(v, gen_dpp_xor_f32<2>(v));
+    v = fmaxf(v, gen_dpp_xor_f32<1>(v));
+    return v;
+#else
     v = fmaxf(v, __shfl_xor(v, 16, 32));
     v = fmaxf(v, __shfl_xor(v, 8, 32));
     v = fmaxf(v, __shfl_xor(v, 4, 32));
     v = fmaxf(v, __shfl_xor(v, 2, 32));
     v = fmaxf(v, __shfl_xor(v, 1, 32));
     return v;
+#endif
 }
 
 template <int WIDTH>
 __device__ __forceinline__ float gen_xor_sum32(float v) {
+#if defined(__gfx1201__)
+    if constexpr (WIDTH >= 2)  v += gen_dpp_xor_f32<1>(v);
+    if constexpr (WIDTH >= 4)  v += gen_dpp_xor_f32<2>(v);
+    if constexpr (WIDTH >= 8)  v += gen_dpp_xor_f32<4>(v);
+    if constexpr (WIDTH >= 16) v += gen_dpp_xor_f32<8>(v);
+    if constexpr (WIDTH >= 32) v += gen_dpp_xor_f32<16>(v);
+    return v;
+#else
     if constexpr (WIDTH >= 2)  v += __shfl_xor(v, 1, 32);
     if constexpr (WIDTH >= 4)  v += __shfl_xor(v, 2, 32);
     if constexpr (WIDTH >= 8)  v += __shfl_xor(v, 4, 32);
     if constexpr (WIDTH >= 16) v += __shfl_xor(v, 8, 32);
     if constexpr (WIDTH >= 32) v += __shfl_xor(v, 16, 32);
     return v;
+#endif
 }
 
 template <int N>
 __device__ __forceinline__ unsigned long long gen_xor_lane_u64(unsigned long long v) {
+#if defined(__gfx1201__)
+    const uint32_t lo = gen_dpp_xor_u32<N>((uint32_t)v);
+    const uint32_t hi = gen_dpp_xor_u32<N>((uint32_t)(v >> 32));
+    return ((unsigned long long)hi << 32) | lo;
+#else
     const uint32_t lo = (uint32_t)__shfl_xor((int)(uint32_t)v, N, 32);
     const uint32_t hi = (uint32_t)__shfl_xor((int)(uint32_t)(v >> 32), N, 32);
     return ((unsigned long long)hi << 32) | lo;
+#endif
 }
 
 __device__ __forceinline__ uint32_t gen_wave_prefix_u32(uint32_t x, int lane) {
+#if defined(__gfx1201__)
+    x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x111, 0xf, 0xf, true);
+    x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x112, 0xf, 0xf, true);
+    x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x114, 0xf, 0xf, true);
+    x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x118, 0xf, 0xf, true);
+    const uint32_t lo = (uint32_t)__builtin_amdgcn_readlane((int)x, 15);
+    return lane >= 16 ? x + lo : x;
+#else
     uint32_t v;
     v = (uint32_t)__shfl_up((int)x, 1, 32);  if (lane >= 1)  x += v;
     v = (uint32_t)__shfl_up((int)x, 2, 32);  if (lane >= 2)  x += v;
@@ -110,9 +179,18 @@ __device__ __forceinline__ uint32_t gen_wave_prefix_u32(uint32_t x, int lane) {
     v = (uint32_t)__shfl_up((int)x, 8, 32);  if (lane >= 8)  x += v;
     v = (uint32_t)__shfl_up((int)x, 16, 32); if (lane >= 16) x += v;
     return x;
+#endif
 }
 
 __device__ __forceinline__ uint32_t gen_wave_suffix_u32(uint32_t x, int lane) {
+#if defined(__gfx1201__)
+    x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x101, 0xf, 0xf, true);
+    x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x102, 0xf, 0xf, true);
+    x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x104, 0xf, 0xf, true);
+    x += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)x, 0x108, 0xf, 0xf, true);
+    const uint32_t hi = (uint32_t)__builtin_amdgcn_readlane((int)x, 16);
+    return lane < 16 ? x + hi : x;
+#else
     uint32_t v;
     v = (uint32_t)__shfl_down((int)x, 1, 32);  if (lane + 1 < 32)  x += v;
     v = (uint32_t)__shfl_down((int)x, 2, 32);  if (lane + 2 < 32)  x += v;
@@ -120,6 +198,7 @@ __device__ __forceinline__ uint32_t gen_wave_suffix_u32(uint32_t x, int lane) {
     v = (uint32_t)__shfl_down((int)x, 8, 32);  if (lane + 8 < 32)  x += v;
     v = (uint32_t)__shfl_down((int)x, 16, 32); if (lane + 16 < 32) x += v;
     return x;
+#endif
 }
 
 __host__ __device__ __forceinline__ int gen_act_threads(int M, int K) {

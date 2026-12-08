@@ -14,6 +14,7 @@ pub use rad_server;
 pub use rad_mm;
 pub use rad_kld;
 pub use rad_diag;
+pub use rad_tools;
 
 #[no_mangle]
 pub extern "C" fn rad_rust_abi_version() -> u32 {

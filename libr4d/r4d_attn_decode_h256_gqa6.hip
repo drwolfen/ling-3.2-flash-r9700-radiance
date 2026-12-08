@@ -319,6 +319,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     // scale, widened with packed f16 into one dword a dim), fetched in the tile: no prefetch.
     constexpr int NP4 = (TILE / 2) * (HEAD_DIM / 8);
     constexpr int U4  = V4 ? (NP4 + NTHR - 1) / NTHR : 1;
+    constexpr int GPREV4 = (I8 && (OPT & O_GPREV) && U4 <= 2) ? 1 : 0;
     // The pair's two scales stay apart until storeV4 packs them: packed here, the fetch is waited on
     // right after it is issued. fp8_v4 packs here, as the prefill kernel does.
     constexpr int OLDV4 = V4 && !K6;
@@ -348,7 +349,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                         const uint2 cw = *(const uint2*)(base + VOFF + o * 8);
                         v4c[r][2 * j]     = cw.x;
                         v4c[r][2 * j + 1] = cw.y;
-                        sc[j]             = *(const uint16_t*)(base + VSOFF);
+                        sc[j]             = ldg_u16((const uint16_t*)(base + VSOFF));
                     } else {
                         // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
@@ -502,6 +503,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     int blk[NB];
     if (BTS) load_bt(t_lo * NB, blk);
     if (GPREV) fetchV(t_lo * TILE, blk);
+    if constexpr (GPREV4) fetchV4(t_lo * TILE, blk);
 
     for (int ti = t_lo; ti < t_hi; ++ti) {
         const int k0 = ti * TILE;
@@ -533,10 +535,11 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                 *(uint2*)(kd + ch * 8 + 4) = make_uint2(w4[2], w4[3]);
             }
         }
-        if constexpr (V4) { fetchV4(k0, blk); storeV4(); }
+        if constexpr (V4) { if constexpr (!GPREV4) fetchV4(k0, blk); storeV4(); }
         else { if (!GPREV) fetchV(k0, blk); storeV(); }
         if (LDSB) lds_barrier(); else __syncthreads();
         if (GPREV && ti + 1 < t_hi) fetchV(k0 + TILE, blkn);
+        if constexpr (GPREV4) { if (ti + 1 < t_hi) fetchV4(k0 + TILE, blkn); }
 
         #pragma unroll 1
         for (int mt = 0; mt < MT; ++mt) {
@@ -550,7 +553,7 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                      * (KVP ? 2 : 1);
             }
             // i8 and i4r: the key's one K scale, read once an m-tile.
-            const uint32_t ksb = (I8 || I4R) ? (uint32_t)*(const uint16_t*)(grow + KSOFF) : 0u;
+            const uint32_t ksb = (I8 || I4R) ? ldg_u16((const uint16_t*)(grow + KSOFF)) : 0u;
             // A fragment's raw K: 8 elements of 1 byte (fp8) or 2 (bf16).
             typedef typename std::conditional<KVP != 0, uint4, uint2>::type kraw_t;
             kraw_t kraw[KRAW ? NKS : 1];

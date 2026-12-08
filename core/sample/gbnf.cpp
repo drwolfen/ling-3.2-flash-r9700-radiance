@@ -4,6 +4,7 @@
  */
 #include "gbnf.h"
 #include "gbnf_internal.h"
+#include "sample_rust_ffi.h"
 
 #include <algorithm>
 #include <atomic>
@@ -67,48 +68,14 @@ void SetBuild::insert(GbnfStacks& out, GbnfStack s) {
 
 /* ================================================================== UTF-8 */
 
-/* Called after consuming one continuation byte into `value`, leaving `n_remain_after` bytes
- * still needed. A valid lead (C2..DF, E0..EF, F0..F4) has already been checked, so:
- *   n_remain_after == 2: byte 2 of a 4-byte sequence (F0..F4); must yield 0x10..0x10F.
- *   n_remain_after == 1: byte 2 of a 3-byte sequence (E0..EF) or byte 3 of a 4-byte sequence;
- *                        must be >= 0x20 (not E0 80..9F) and not 0x360..0x37F (not ED A0..BF).
- *   n_remain_after == 0: final continuation byte of an already-validated prefix. */
-static inline bool utf8_step_ok(uint32_t value, int n_remain_after) {
-    if (n_remain_after == 2) return value >= 0x10u && value <= 0x10Fu;
-    if (n_remain_after == 1) return value >= 0x20u && (value < 0x360u || value > 0x37Fu);
-    return true;
-}
-
 std::pair<uint32_t, const char*> decode_utf8(const char* src) {
-    const uint8_t first_byte = (uint8_t)*src;
-    int           n_remain   = 0;
-    uint32_t      value      = 0;
-    if (first_byte < 0x80) {
-        return { first_byte, src + 1 };
-    } else if (first_byte >= 0xC2 && first_byte <= 0xDF) {
-        n_remain = 1;
-        value    = first_byte & 0x1Fu;
-    } else if (first_byte >= 0xE0 && first_byte <= 0xEF) {
-        n_remain = 2;
-        value    = first_byte & 0x0Fu;
-    } else if (first_byte >= 0xF0 && first_byte <= 0xF4) {
-        n_remain = 3;
-        value    = first_byte & 0x07u;
-    } else {
-        throw std::runtime_error("invalid UTF-8 lead byte in grammar");
-    }
-    const char* pos = src + 1;
-    while (n_remain > 0) {
-        const uint8_t next_byte = (uint8_t)*pos;
-        if ((next_byte >> 6) != 2)
-            throw std::runtime_error("invalid UTF-8 continuation byte in grammar");
-        value = (value << 6) + (next_byte & 0x3Fu);
-        ++pos;
-        --n_remain;
-        if (!utf8_step_ok(value, n_remain))
-            throw std::runtime_error("invalid UTF-8 code point in grammar");
-    }
-    return { value, pos };
+    uint32_t cp = 0;
+    size_t used = 0;
+    char err_buf[128] = "";
+    const int32_t rc = rad_rust_decode_utf8_one(
+        src, &cp, &used, reinterpret_cast<uint8_t*>(err_buf), sizeof(err_buf));
+    if (rc < 0) throw std::runtime_error(err_buf[0] ? err_buf : "invalid UTF-8 in grammar");
+    return { cp, src + used };
 }
 
 std::pair<std::vector<uint32_t>, PartialUtf8> decode_utf8(const std::string& src,
@@ -120,75 +87,15 @@ std::pair<std::vector<uint32_t>, PartialUtf8> decode_utf8(const std::string& src
 
 PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
                         std::vector<uint32_t>* out) {
-    const char* pos = src.c_str();
-    std::vector<uint32_t>& cps = *out;
-    cps.clear();
-    cps.reserve(src.size() + 1);
-
-    uint32_t value    = partial_start.value;
-    int      n_remain = partial_start.n_remain;
-
-    if (n_remain < 0) {
-        cps.push_back(0);
-        return PartialUtf8{ 0, -1 };
-    }
-
-    while (*pos != 0 && n_remain > 0) {
-        const uint8_t next_byte = (uint8_t)*pos;
-        if ((next_byte >> 6) != 2) {
-            cps.push_back(0);
-            return PartialUtf8{ 0, -1 };
-        }
-        value = (value << 6) + (next_byte & 0x3F);
-        ++pos;
-        --n_remain;
-        if (!utf8_step_ok(value, n_remain)) {
-            cps.push_back(0);
-            return PartialUtf8{ 0, -1 };
-        }
-    }
-    if (partial_start.n_remain > 0 && n_remain == 0) cps.push_back(value);
-
-    while (*pos != 0) {
-        const uint8_t first_byte = (uint8_t)*pos;
-        if (first_byte < 0x80) {
-            n_remain = 0;
-            value    = first_byte;
-        } else if (first_byte >= 0xC2 && first_byte <= 0xDF) {
-            n_remain = 1;
-            value    = first_byte & 0x1Fu;
-        } else if (first_byte >= 0xE0 && first_byte <= 0xEF) {
-            n_remain = 2;
-            value    = first_byte & 0x0Fu;
-        } else if (first_byte >= 0xF0 && first_byte <= 0xF4) {
-            n_remain = 3;
-            value    = first_byte & 0x07u;
-        } else {
-            cps.clear();
-            cps.push_back(0);
-            return PartialUtf8{ 0, -1 };
-        }
-        ++pos;
-        while (*pos != 0 && n_remain > 0) {
-            const uint8_t next_byte = (uint8_t)*pos;
-            if ((next_byte >> 6) != 2) {
-                cps.clear();
-                cps.push_back(0);
-                return PartialUtf8{ 0, -1 };
-            }
-            value = (value << 6) + (next_byte & 0x3F);
-            ++pos;
-            --n_remain;
-            if (!utf8_step_ok(value, n_remain)) {
-                cps.clear();
-                cps.push_back(0);
-                return PartialUtf8{ 0, -1 };
-            }
-        }
-        if (n_remain == 0) cps.push_back(value);
-    }
-    cps.push_back(0);
-    return PartialUtf8{ value, n_remain };
+    out->resize(src.size() + 1);
+    size_t out_len = 0;
+    RadRustGbnfPartialUtf8 rp_out{};
+    rad_rust_decode_utf8(
+        reinterpret_cast<const uint8_t*>(src.data()), src.size(),
+        RadRustGbnfPartialUtf8{ partial_start.value, partial_start.n_remain },
+        out->data(), out->size(), &out_len, &rp_out);
+    out->resize(out_len);
+    return PartialUtf8{ rp_out.value, rp_out.n_remain };
 }
 
 }  /* namespace gbnf */
@@ -257,432 +164,58 @@ int gbnf_prepare_vocab(const VocabView* vocab, GbnfVocabInfo* info) {
     return RAD_OK;
 }
 
-/* ================================================================== lexing helpers */
-
-/* Where a parse error is, for its message: the rest of the line, at most 40 bytes. Not the rest
- * of the grammar, which can be megabytes for a generated one. The cut backs up to a character
- * boundary: the message reaches a JSON error body, whose encoder refuses broken UTF-8. */
-static std::string where(const char* p) {
-    size_t n = 0;
-    while (p[n] && p[n] != '\n' && p[n] != '\r' && n < 40) ++n;
-    const bool cut = p[n] && p[n] != '\n' && p[n] != '\r';
-    if (cut)
-        while (n > 0 && ((unsigned char)p[n] & 0xC0u) == 0x80u) --n;
-    std::string s(p, n);
-    if (cut) s += "...";
-    return s;
-}
-
-static bool is_digit_char(char c) { return '0' <= c && c <= '9'; }
-static bool is_word_char(char c) {
-    return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '-' || is_digit_char(c);
-}
-
-static std::pair<uint32_t, const char*> parse_hex(const char* src, int size) {
-    const char* pos = src;
-    const char* end = src + size;
-    uint32_t value = 0;
-    for (; pos < end && *pos; pos++) {
-        value <<= 4;
-        const char c = *pos;
-        if      ('a' <= c && c <= 'f') value += (uint32_t)(c - 'a' + 10);
-        else if ('A' <= c && c <= 'F') value += (uint32_t)(c - 'A' + 10);
-        else if ('0' <= c && c <= '9') value += (uint32_t)(c - '0');
-        else break;
-    }
-    if (pos != end)
-        throw std::runtime_error("expecting " + std::to_string(size) + " hex chars at " + where(src));
-    return { value, pos };
-}
-
-static const char* parse_space(const char* src, bool newline_ok) {
-    const char* pos = src;
-    while (*pos == ' ' || *pos == '\t' || *pos == '#' ||
-           (newline_ok && (*pos == '\r' || *pos == '\n'))) {
-        if (*pos == '#') { while (*pos && *pos != '\r' && *pos != '\n') pos++; }
-        else pos++;
-    }
-    return pos;
-}
-
-static const char* parse_name(const char* src) {
-    const char* pos = src;
-    while (is_word_char(*pos)) pos++;
-    if (pos == src) throw std::runtime_error(std::string("expecting name at ") + where(src));
-    return pos;
-}
-
-static const char* parse_int(const char* src) {
-    const char* pos = src;
-    while (is_digit_char(*pos)) pos++;
-    if (pos == src) throw std::runtime_error(std::string("expecting integer at ") + where(src));
-    return pos;
-}
-
-/* The repetition count in [src, end), already checked to be digits. A count past 2^64 - 2 is
- * refused here (UINT64_MAX means "no maximum"); smaller ones are judged by the compile budget in
- * handle_repetitions. */
-static uint64_t parse_count(const char* src, const char* end) {
-    uint64_t v = 0;
-    for (const char* p = src; p < end; ++p)
-        if (__builtin_mul_overflow(v, 10u, &v) ||
-            __builtin_add_overflow(v, (uint64_t)(*p - '0'), &v) || v == UINT64_MAX)
-            throw std::runtime_error("repetition count " + std::string(src, (size_t)(end - src)) +
-                                     " is past what any grammar can expand to");
-    return v;
-}
-
-static std::pair<uint32_t, const char*> parse_char(const char* src) {
-    if (*src == '\\') {
-        switch (src[1]) {
-            case 'x': return parse_hex(src + 2, 2);
-            case 'u': return parse_hex(src + 2, 4);
-            case 'U': return parse_hex(src + 2, 8);
-            case 't': return { (uint32_t)'\t', src + 2 };
-            case 'r': return { (uint32_t)'\r', src + 2 };
-            case 'n': return { (uint32_t)'\n', src + 2 };
-            case '\\': case '"': case '[': case ']':
-                return { (uint32_t)(uint8_t)src[1], src + 2 };
-            default:
-                throw std::runtime_error(std::string("unknown escape at ") + where(src));
-        }
-    } else if (*src) {
-        return decode_utf8(src);
-    }
-    throw std::runtime_error("unexpected end of input");
-}
-
-/* `<[id]>` is a literal token id; `<text>` resolves through the vocabulary and must tokenise to
- * exactly one token, since a rule element is one terminal. */
-static std::pair<uint32_t, const char*> parse_token(const VocabView* vocab, const char* src) {
-    const char* pos = src;
-    if (*pos != '<') throw std::runtime_error(std::string("expecting '<' at ") + where(pos));
-    pos++;
-
-    if (*pos == '[') {
-        pos++;
-        const char* int_end = parse_int(pos);
-        const uint32_t id = (uint32_t)std::stoul(std::string(pos, (size_t)(int_end - pos)));
-        pos = int_end;
-        if (*pos != ']') throw std::runtime_error(std::string("expecting ']' at ") + where(pos));
-        pos++;
-        if (*pos != '>') throw std::runtime_error(std::string("expecting '>' at ") + where(pos));
-        pos++;
-        return { id, pos };
-    }
-
-    if (!vocab) throw std::runtime_error(std::string("no vocabulary to parse token at ") + where(src));
-
-    while (*pos != 0 && *pos != '>') pos++;
-    if (*pos != '>') throw std::runtime_error(std::string("expecting '>' at ") + where(pos));
-    pos++;
-
-    std::vector<int32_t> toks;
-    const std::string text(src, (size_t)(pos - src));
-    if (vocab->tokenize(text, &toks) < 0 || toks.size() != 1)
-        throw std::runtime_error("invalid token '" + text + "' (must be exactly one token)");
-    return { (uint32_t)toks[0], pos };
-}
-
 /* ================================================================== the parser */
-
-/* Bytes a symbol costs beyond its name: its map node and its rule slot. */
-static constexpr uint64_t kSymbolOverhead = 64 + sizeof(GbnfRule);
-
-/* Written as a subtraction so a huge `bytes` (a client count times a size) cannot wrap the sum;
- * budget_used_ never exceeds the budget, so the subtraction cannot underflow. */
-void GbnfParser::charge(uint64_t bytes) {
-    if (bytes > kMaxCompileBytes - budget_used_)
-        throw std::runtime_error("the grammar expands past " +
-                                 std::to_string(kMaxCompileBytes >> 20) + " MiB when compiled; "
-                                 "reduce its repetition counts or the size of what they repeat");
-    budget_used_ += bytes;
-}
-
-uint32_t GbnfParser::get_symbol_id(const char* src, size_t len) {
-    const uint32_t next_id = (uint32_t)symbol_ids_.size();
-    auto r = symbol_ids_.emplace(std::string(src, len), next_id);
-    if (r.second) charge(len + kSymbolOverhead);
-    return r.first->second;
-}
-
-/* A generated name repeats its base, so many generated rules under a long name amplify the text;
- * charged accordingly. */
-uint32_t GbnfParser::generate_symbol_id(const std::string& base) {
-    charge(base.size() + 12 + kSymbolOverhead);
-    const uint32_t next_id = (uint32_t)symbol_ids_.size();
-    symbol_ids_[base + '_' + std::to_string(next_id)] = next_id;
-    return next_id;
-}
-
-void GbnfParser::add_rule(uint32_t id, const GbnfRule& rule) {
-    if (rules_.size() <= id) rules_.resize(id + 1);
-    rules_[id] = rule;
-}
-
-const char* GbnfParser::parse_alternates(const char* src, const std::string& rule_name,
-                                         uint32_t rule_id, bool is_nested) {
-    GbnfRule rule;
-    const char* pos = parse_sequence(src, rule_name, rule, is_nested);
-    while (*pos == '|') {
-        rule.push_back({ GRE_ALT, 0 });
-        pos = parse_space(pos + 1, true);
-        pos = parse_sequence(pos, rule_name, rule, is_nested);
-    }
-    rule.push_back({ GRE_END, 0 });
-    add_rule(rule_id, rule);
-    return pos;
-}
-
-const char* GbnfParser::parse_sequence(const char* src, const std::string& rule_name,
-                                       GbnfRule& rule, bool is_nested) {
-    size_t last_sym_start = rule.size();
-    const char* pos = src;
-
-    /* S{m,n} is rewritten into rules rather than counted at match time, so the machine stays a
-     * pushdown automaton without counters:
-     *   S{m,n} -> S S ... (m times) S'(n-m),  S'(x) ::= S S'(x-1) |
-     *   S{m,}  -> S S ... (m times) S',       S'    ::= S S' |
-     *   S*     -> S{0,}     S+ -> S{1,}       S? -> S{0,1}
-     *
-     * The expansion is bounded by its size, charged to the compile budget before it is built, not
-     * by a repetition count (upstream's cap of 2000 rejects ordinary schemas such as
-     * `maxLength: 8000`). It is linear in the count, and nothing after the parse is worse than
-     * linear in the rules; the mask plan gives every link past the longest token one class. So
-     * `[^"]{0,8000}` costs about a megabyte and yields the same plan as `[^"]{0,1999}`.
-     *
-     * S'(x) depends only on S and x, so the links are shared: every bounded repetition of the same
-     * operand points into one chain (rep_links_), and S{0,2000} after S{0,4000} builds nothing. */
-    auto handle_repetitions = [&](uint64_t min_times, uint64_t max_times) {
-        const bool no_max = max_times == UINT64_MAX;
-        if (last_sym_start == rule.size())
-            throw std::runtime_error(std::string("expecting preceding item to */+/?/{ at ") + where(pos));
-
-        /* `n_opt` below is max - min, which a reversed range would wrap to ~1.8e19 rules. */
-        if (!no_max && max_times < min_times)
-            throw std::runtime_error("repetition {" + std::to_string(min_times) + "," +
-                                     std::to_string(max_times) + "} has its minimum above its "
-                                     "maximum");
-
-        const GbnfRule prev_rule(rule.begin() + (std::ptrdiff_t)last_sym_start, rule.end());
-
-        /* A refusal names the repetition the client wrote. */
-        try {
-            const uint64_t n_opt = no_max ? 1 : max_times - min_times;
-
-            /* A bounded repetition's chain of links for this operand, shared with every earlier
-             * bounded repetition of it; only the links it lacks are built. */
-            std::vector<uint32_t>* links = nullptr;
-            uint64_t n_new = n_opt;
-            if (!no_max && n_opt > 0) {
-                std::vector<std::pair<uint32_t, uint32_t>> key;
-                key.reserve(prev_rule.size());
-                for (const auto& e : prev_rule) key.emplace_back((uint32_t)e.type, e.value);
-                links = &rep_links_[std::move(key)];
-                n_new = n_opt > links->size() ? n_opt - links->size() : 0;
-            }
-
-            /* Charge the copies up front: the operand once per required count beyond the first,
-             * and once per optional rule built plus its reference, ALT and END. Counts reach
-             * 2^64 - 2, so overflow saturates and is refused before the loops run. Each generated
-             * rule's name and slot are charged again in generate_symbol_id. */
-            {
-                const uint64_t w      = prev_rule.size();
-                uint64_t req = 0, opt = 0, copies = 0, bytes = 0;
-                const bool wraps =
-                    __builtin_mul_overflow(min_times > 1 ? min_times - 1 : 0, w, &req) ||
-                    __builtin_mul_overflow(n_new, w + 3, &opt) ||
-                    __builtin_add_overflow(req, opt, &copies) ||
-                    __builtin_mul_overflow(copies, (uint64_t)sizeof(GbnfElement), &bytes);
-                charge(wraps ? UINT64_MAX : bytes);
-            }
-
-            if (min_times == 0) {
-                rule.resize(last_sym_start);
-            } else {
-                for (uint64_t i = 1; i < min_times; i++)
-                    rule.insert(rule.end(), prev_rule.begin(), prev_rule.end());
-            }
-
-            GbnfRule rec_rule(prev_rule);
-            if (no_max) {
-                const uint32_t rec_rule_id = generate_symbol_id(rule_name);
-                rec_rule.push_back({ GRE_RULE_REF, rec_rule_id });
-                rec_rule.push_back({ GRE_ALT, 0 });
-                rec_rule.push_back({ GRE_END, 0 });
-                add_rule(rec_rule_id, rec_rule);
-                rule.push_back({ GRE_RULE_REF, rec_rule_id });
-            } else if (n_opt > 0) {
-                while (links->size() < n_opt) {
-                    rec_rule.resize(prev_rule.size());
-                    const uint32_t rec_rule_id = generate_symbol_id(rule_name);
-                    if (!links->empty()) rec_rule.push_back({ GRE_RULE_REF, links->back() });
-                    rec_rule.push_back({ GRE_ALT, 0 });
-                    rec_rule.push_back({ GRE_END, 0 });
-                    add_rule(rec_rule_id, rec_rule);
-                    links->push_back(rec_rule_id);
-                }
-                rule.push_back({ GRE_RULE_REF, (*links)[n_opt - 1] });
-            }
-        } catch (const std::runtime_error& ex) {
-            throw std::runtime_error("the repetition {" + std::to_string(min_times) + "," +
-                                     (no_max ? std::string() : std::to_string(max_times)) + "}: " +
-                                     ex.what());
-        }
-    };
-
-    while (*pos) {
-        if (*pos == '"') {                                   /* literal string */
-            pos++;
-            last_sym_start = rule.size();
-            while (*pos != '"') {
-                if (!*pos) throw std::runtime_error("unexpected end of input");
-                auto cp = parse_char(pos);
-                pos = cp.second;
-                rule.push_back({ GRE_CHAR, cp.first });
-            }
-            pos = parse_space(pos + 1, is_nested);
-        } else if (*pos == '[') {                            /* char range(s) */
-            pos++;
-            GreType start_type = GRE_CHAR;
-            if (*pos == '^') { pos++; start_type = GRE_CHAR_NOT; }
-            last_sym_start = rule.size();
-            while (*pos != ']') {
-                if (!*pos) throw std::runtime_error("unexpected end of input");
-                auto cp = parse_char(pos);
-                pos = cp.second;
-                const GreType type = last_sym_start < rule.size() ? GRE_CHAR_ALT : start_type;
-                rule.push_back({ type, cp.first });
-                if (pos[0] == '-' && pos[1] != ']') {
-                    if (!pos[1]) throw std::runtime_error("unexpected end of input");
-                    auto hi = parse_char(pos + 1);
-                    pos = hi.second;
-                    rule.push_back({ GRE_CHAR_RNG_UPPER, hi.first });
-                }
-            }
-            pos = parse_space(pos + 1, is_nested);
-        } else if (*pos == '<' || *pos == '!') {             /* token terminal */
-            GreType type = GRE_TOKEN;
-            if (*pos == '!') { type = GRE_TOKEN_NOT; pos++; }
-            auto tp = parse_token(vocab_, pos);
-            last_sym_start = rule.size();
-            rule.push_back({ type, tp.first });
-            pos = parse_space(tp.second, is_nested);
-        } else if (is_word_char(*pos)) {                     /* rule reference */
-            const char* name_end = parse_name(pos);
-            const uint32_t ref = get_symbol_id(pos, (size_t)(name_end - pos));
-            pos = parse_space(name_end, is_nested);
-            last_sym_start = rule.size();
-            rule.push_back({ GRE_RULE_REF, ref });
-        } else if (*pos == '(') {                            /* grouping */
-            if (++depth_ > kMaxNesting)
-                throw std::runtime_error("parentheses nest more than " +
-                                         std::to_string(kMaxNesting) + " deep");
-            pos = parse_space(pos + 1, true);
-            const uint32_t sub_rule_id = generate_symbol_id(rule_name);
-            pos = parse_alternates(pos, rule_name, sub_rule_id, true);
-            --depth_;
-            last_sym_start = rule.size();
-            rule.push_back({ GRE_RULE_REF, sub_rule_id });
-            if (*pos != ')') throw std::runtime_error(std::string("expecting ')' at ") + where(pos));
-            pos = parse_space(pos + 1, is_nested);
-        } else if (*pos == '.') {                            /* any char */
-            last_sym_start = rule.size();
-            rule.push_back({ GRE_CHAR_ANY, 0 });
-            pos = parse_space(pos + 1, is_nested);
-        } else if (*pos == '*') {
-            pos = parse_space(pos + 1, is_nested);
-            handle_repetitions(0, UINT64_MAX);
-        } else if (*pos == '+') {
-            pos = parse_space(pos + 1, is_nested);
-            handle_repetitions(1, UINT64_MAX);
-        } else if (*pos == '?') {
-            pos = parse_space(pos + 1, is_nested);
-            handle_repetitions(0, 1);
-        } else if (*pos == '{') {
-            pos = parse_space(pos + 1, is_nested);
-            if (!is_digit_char(*pos))
-                throw std::runtime_error(std::string("expecting an int at ") + where(pos));
-            const char* int_end = parse_int(pos);
-            const uint64_t min_times = parse_count(pos, int_end);
-            pos = parse_space(int_end, is_nested);
-
-            uint64_t max_times = UINT64_MAX;
-            if (*pos == '}') {
-                max_times = min_times;
-                pos = parse_space(pos + 1, is_nested);
-            } else if (*pos == ',') {
-                pos = parse_space(pos + 1, is_nested);
-                if (is_digit_char(*pos)) {
-                    const char* e = parse_int(pos);
-                    max_times = parse_count(pos, e);
-                    pos = parse_space(e, is_nested);
-                }
-                if (*pos != '}') throw std::runtime_error(std::string("expecting '}' at ") + where(pos));
-                pos = parse_space(pos + 1, is_nested);
-            } else {
-                throw std::runtime_error(std::string("expecting ',' at ") + where(pos));
-            }
-            handle_repetitions(min_times, max_times);
-        } else {
-            break;
-        }
-    }
-    return pos;
-}
-
-const char* GbnfParser::parse_rule(const char* src) {
-    const char* name_end = parse_name(src);
-    const char* pos      = parse_space(name_end, false);
-    const size_t name_len = (size_t)(name_end - src);
-    const uint32_t rule_id = get_symbol_id(src, name_len);
-    const std::string name(src, name_len);
-
-    if (!(pos[0] == ':' && pos[1] == ':' && pos[2] == '='))
-        throw std::runtime_error(std::string("expecting ::= at ") + where(pos));
-    pos = parse_space(pos + 3, true);
-
-    /* An error inside a rule names the rule. Grammars generated from a schema or tool list name
-     * rules after the tool and property, so this points the client at the failing part. */
-    try {
-        pos = parse_alternates(pos, name, rule_id, false);
-    } catch (const std::runtime_error& ex) {
-        throw std::runtime_error("rule '" + name + "': " + ex.what());
-    }
-
-    if (*pos == '\r')      pos += pos[1] == '\n' ? 2 : 1;
-    else if (*pos == '\n') pos++;
-    else if (*pos)         throw std::runtime_error(std::string("expecting newline or end at ") + where(pos));
-    return parse_space(pos, true);
-}
 
 int GbnfParser::parse(const char* src, std::string* err) {
     if (!src) return RAD_E_INVAL;
+    symbol_ids_.clear();
+    rules_.clear();
     budget_used_ = 0;
     rep_links_.clear();
     depth_       = 0;
-    try {
-        const char* pos = parse_space(src, true);
-        while (*pos) pos = parse_rule(pos);
 
-        /* Every referenced rule must exist; report the missing rule by name, as upstream does. */
-        for (const auto& rule : rules_) {
-            if (rule.empty()) throw std::runtime_error("undefined rule");
-            for (const auto& e : rule) {
-                if (e.type != GRE_RULE_REF) continue;
-                if (e.value < rules_.size() && !rules_[e.value].empty()) continue;
-                for (const auto& kv : symbol_ids_)
-                    if (kv.second == e.value)
-                        throw std::runtime_error("undefined rule identifier '" + kv.first + "'");
-                throw std::runtime_error("undefined rule " + std::to_string(e.value));
-            }
-        }
-    } catch (const std::exception& ex) {
-        /* The parser throws internally, as upstream's does; a failure leaves as a status and
-         * message. */
-        if (err) *err = ex.what();
+    struct ParseCtx {
+        const VocabView*                 vocab;
+        std::map<std::string, uint32_t>* symbol_ids;
+        GbnfRules*                       rules;
+        std::vector<int32_t>             toks;
+    } ctx{ vocab_, &symbol_ids_, &rules_, {} };
+
+    auto tokenize_cb = +[](void* raw, const uint8_t* text, size_t text_len,
+                           int32_t* out_id) -> int32_t {
+        auto* c = static_cast<ParseCtx*>(raw);
+        if (!c->vocab) return RAD_E_INVAL;
+        c->toks.clear();
+        const int rc = c->vocab->tokenize(
+            std::string(reinterpret_cast<const char*>(text), text_len), &c->toks);
+        if (rc < 0 || c->toks.size() != 1) return RAD_E_FORMAT;
+        *out_id = c->toks[0];
+        return RAD_OK;
+    };
+
+    auto sym_cb = +[](void* raw, const uint8_t* name, size_t name_len, uint32_t id) {
+        auto* c = static_cast<ParseCtx*>(raw);
+        c->symbol_ids->emplace(std::string(reinterpret_cast<const char*>(name), name_len), id);
+    };
+
+    auto rule_cb = +[](void* raw, uint32_t rule_id, const RadRustGbnfElement* elems,
+                       size_t n_elems) {
+        static_assert(sizeof(GbnfElement) == sizeof(RadRustGbnfElement),
+                      "GbnfElement size mismatch");
+        auto* c = static_cast<ParseCtx*>(raw);
+        if (c->rules->size() <= rule_id) c->rules->resize(rule_id + 1);
+        const auto* p = reinterpret_cast<const GbnfElement*>(elems);
+        (*c->rules)[rule_id].assign(p, p + n_elems);
+    };
+
+    char err_buf[512] = "";
+    const int32_t rc = rad_rust_gbnf_parse(
+        src, vocab_ ? tokenize_cb : nullptr, sym_cb, rule_cb, &ctx,
+        reinterpret_cast<uint8_t*>(err_buf), sizeof(err_buf));
+    if (rc < 0) {
+        if (err && err_buf[0]) *err = err_buf;
         rules_.clear();
-        return RAD_E_FORMAT;
+        return (int)rc;
     }
     return RAD_OK;
 }
@@ -764,114 +297,18 @@ void advance_stack(const GbnfRuleSet& rules, const GbnfStack& stack, GbnfStacks&
  * an iterative SCC pass, so both are linear and non-recursive (a 100,000-rule chain would
  * otherwise recurse 100,000 frames deep). */
 static int64_t find_left_recursion(const GbnfRules& rules) {
-    const size_t n = rules.size();
-
-    /* 1. Which rules can match the empty string. An alternative with a terminal never can; one of
-     *    only rule references can once all of them can, tracked by a pending count. */
-    std::vector<char>     nullable(n, 0);
-    std::vector<uint32_t> alt_owner, alt_pending, work;
-    std::vector<std::vector<uint32_t>> waiting(n);     /* rule -> alternatives it holds up */
-    for (size_t r = 0; r < n; ++r) {
-        const GbnfRule& rule = rules[r];
-        for (size_t i = 0; i < rule.size(); ) {
-            bool     terminal = false;
-            uint32_t refs     = 0;
-            size_t   j        = i;
-            for (; !is_end_of_sequence(&rule[j]); ++j) {
-                if (rule[j].type == GRE_RULE_REF) ++refs;
-                else                              terminal = true;
-            }
-            if (!terminal) {
-                if (refs == 0) {
-                    if (!nullable[r]) { nullable[r] = 1; work.push_back((uint32_t)r); }
-                } else {
-                    const uint32_t a = (uint32_t)alt_owner.size();
-                    alt_owner.push_back((uint32_t)r);
-                    alt_pending.push_back(refs);
-                    for (size_t k = i; k < j; ++k) waiting[rule[k].value].push_back(a);
-                }
-            }
-            i = j + 1;
-            if (rule[j].type == GRE_END) break;
-        }
+    static_assert(sizeof(GbnfElement) == sizeof(RadRustGbnfElement),
+                  "GbnfElement size mismatch");
+    std::vector<GbnfElement> elems;
+    std::vector<uint32_t>    starts;
+    starts.reserve(rules.size());
+    for (const GbnfRule& r : rules) {
+        starts.push_back((uint32_t)elems.size());
+        elems.insert(elems.end(), r.begin(), r.end());
     }
-    while (!work.empty()) {
-        const uint32_t s = work.back();
-        work.pop_back();
-        for (uint32_t a : waiting[s]) {
-            if (--alt_pending[a] != 0) continue;
-            const uint32_t r = alt_owner[a];
-            if (!nullable[r]) { nullable[r] = 1; work.push_back(r); }
-        }
-    }
-    waiting = {};
-
-    /* 2. The left-corner graph: one edge per reference that can come first, marked `grows` when
-     *    not in tail position. */
-    struct Edge { uint32_t to; bool grows; };
-    std::vector<size_t> edge_off(n + 1, 0);
-    std::vector<Edge>   edges;
-    for (size_t r = 0; r < n; ++r) {
-        const GbnfRule& rule = rules[r];
-        bool open = true;
-        for (size_t i = 0; i < rule.size(); ++i) {
-            const GbnfElement& e = rule[i];
-            if (is_end_of_sequence(&e)) { open = true; continue; }
-            if (!open) continue;
-            if (e.type != GRE_RULE_REF) { open = false; continue; }
-            edges.push_back({ e.value, !is_end_of_sequence(&rule[i + 1]) });
-            if (!nullable[e.value]) open = false;
-        }
-        edge_off[r + 1] = edges.size();
-    }
-
-    /* 3. Strongly connected components (Tarjan's, explicit call stack). A growing edge within one
-     *    component, self-loops included, is the cycle. */
-    std::vector<int32_t>  idx(n, -1), low(n, 0), comp(n, -1);
-    std::vector<char>     on_stack(n, 0);
-    std::vector<uint32_t> scc;
-    struct Frame { uint32_t v; size_t e; };
-    std::vector<Frame> call;
-    int32_t counter = 0, n_comp = 0;
-    for (size_t root = 0; root < n; ++root) {
-        if (idx[root] >= 0) continue;
-        idx[root] = low[root] = counter++;
-        scc.push_back((uint32_t)root);
-        on_stack[root] = 1;
-        call.push_back({ (uint32_t)root, edge_off[root] });
-        while (!call.empty()) {
-            const uint32_t v = call.back().v;
-            if (call.back().e < edge_off[v + 1]) {
-                const uint32_t w = edges[call.back().e++].to;
-                if (idx[w] < 0) {
-                    idx[w] = low[w] = counter++;
-                    scc.push_back(w);
-                    on_stack[w] = 1;
-                    call.push_back({ w, edge_off[w] });
-                } else if (on_stack[w]) {
-                    low[v] = std::min(low[v], idx[w]);
-                }
-                continue;
-            }
-            call.pop_back();
-            if (!call.empty()) low[call.back().v] = std::min(low[call.back().v], low[v]);
-            if (low[v] == idx[v]) {
-                uint32_t w;
-                do {
-                    w = scc.back();
-                    scc.pop_back();
-                    on_stack[w] = 0;
-                    comp[w] = n_comp;
-                } while (w != v);
-                ++n_comp;
-            }
-        }
-    }
-
-    for (size_t r = 0; r < n; ++r)
-        for (size_t k = edge_off[r]; k < edge_off[r + 1]; ++k)
-            if (edges[k].grows && comp[edges[k].to] == comp[r]) return (int64_t)r;
-    return -1;
+    return rad_rust_gbnf_find_left_recursion(
+        reinterpret_cast<const RadRustGbnfElement*>(elems.data()), elems.size(),
+        starts.data(), starts.size());
 }
 
 /* ================================================================== the compiled program */

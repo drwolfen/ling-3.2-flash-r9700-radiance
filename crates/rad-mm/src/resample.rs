@@ -320,6 +320,32 @@ pub unsafe extern "C" fn rad_rust_resampler_push(
     count
 }
 
+/// Returns whether `rate` is one of the standard rates supported by [`Resampler`].
+#[no_mangle]
+pub extern "C" fn rad_rust_resampler_takes(rate: i32) -> bool {
+    Resampler::takes(rate)
+}
+
+/// Formats the comma-separated supported sample rates into `out` (up to `cap - 1` bytes plus NUL)
+/// and returns the untruncated byte length.
+///
+/// # Safety
+/// `out` must be null (when `cap == 0`) or writable for `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_resampler_rates(
+    out: *mut std::os::raw::c_char,
+    cap: usize,
+) -> usize {
+    let text = Resampler::rates();
+    if !out.is_null() && cap > 0 {
+        let bytes = text.as_bytes();
+        let copy_len = bytes.len().min(cap - 1);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, copy_len);
+        *out.add(copy_len) = 0;
+    }
+    text.len()
+}
+
 /// Flushes remaining output samples from `r` into `out` (up to `out_cap`) and resets `r`.
 ///
 /// Returns the number of samples written to `out`.
@@ -357,10 +383,17 @@ mod tests {
     fn supported_rates() {
         for &r in &RATES {
             assert!(Resampler::takes(r));
+            assert!(rad_rust_resampler_takes(r));
         }
         assert!(!Resampler::takes(44101));
+        assert!(!rad_rust_resampler_takes(44101));
         assert!(Resampler::rates().contains("16000"));
         assert!(Resampler::rates().contains("48000"));
+        let mut buf = [0 as std::os::raw::c_char; 128];
+        let n = unsafe { rad_rust_resampler_rates(buf.as_mut_ptr(), buf.len()) };
+        let cstr = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+        assert_eq!(n, Resampler::rates().len());
+        assert_eq!(cstr.to_str().unwrap(), Resampler::rates());
     }
 
     #[test]

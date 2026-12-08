@@ -2,12 +2,14 @@
 //! (`core/format/imatrix.{h,cpp}`).
 
 use std::collections::HashMap;
+use std::ffi::{c_void, CStr};
 use std::fs::File;
+use std::os::raw::c_char;
 use std::path::Path;
 use std::sync::Arc;
 
 use memmap2::Mmap;
-use rad_core::{RAD_E_FORMAT, RAD_E_IO};
+use rad_core::{RAD_E_FORMAT, RAD_E_INVAL, RAD_E_IO, RAD_OK};
 
 const GGML_TYPE_F32: u32 = 0;
 
@@ -110,6 +112,16 @@ impl FloatStorage {
                 let byte_off = offset + idx * 4;
                 let s = &backing.as_slice()[byte_off..byte_off + 4];
                 f32::from_le_bytes([s[0], s[1], s[2], s[3]])
+            }
+        }
+    }
+
+    fn as_ptr(&self) -> *const f32 {
+        match self {
+            FloatStorage::Owned(v) => v.as_ptr(),
+            FloatStorage::Mapped { backing, offset, .. } => {
+                // SAFETY: `offset` was bounds-checked against `backing.as_slice().len()` at parse.
+                unsafe { backing.as_slice().as_ptr().add(*offset) as *const f32 }
             }
         }
     }
@@ -226,6 +238,18 @@ pub struct ImatrixEntry {
     pub ncall: i64,
     sum2: FloatStorage,
     counts: Option<FloatStorage>,
+}
+
+impl ImatrixEntry {
+    pub fn sum2_ptr(&self) -> *const f32 {
+        self.sum2.as_ptr()
+    }
+
+    pub fn counts_ptr(&self) -> *const f32 {
+        self.counts
+            .as_ref()
+            .map_or(std::ptr::null(), FloatStorage::as_ptr)
+    }
 }
 
 /// Parsed imatrix container (legacy or GGUF v3).
@@ -587,7 +611,13 @@ impl ImatrixFile {
         }
 
         let pos = c.pos() as u64;
-        let mut data_off = (pos + alignment - 1) & !(alignment - 1);
+        let mut data_off = pos
+            .checked_add(alignment - 1)
+            .map(|v| v & !(alignment - 1))
+            .ok_or((
+                RAD_E_FORMAT,
+                format!("{path}: GGUF data offset overflow"),
+            ))?;
         if data_off > raw.len() as u64 && tensors.is_empty() {
             data_off = raw.len() as u64;
         }
@@ -814,6 +844,238 @@ impl ImatrixFile {
         }
         counts.read_f32(expert as usize) as f64
     }
+}
+
+/// C ABI borrowed view of one [`ImatrixEntry`].
+#[repr(C)]
+pub struct RadRustImatrixEntry {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub sum2: *const f32,
+    pub counts: *const f32,
+    pub cols: i64,
+    pub n_expert: i64,
+    pub ncall: i64,
+}
+
+pub type RadRustImatrixFloatsCb =
+    unsafe extern "C" fn(ctx: *mut c_void, ptr: *const f32, len: usize);
+
+unsafe fn write_err_buf(err: *mut u8, cap: usize, msg: &str) {
+    if err.is_null() || cap == 0 {
+        return;
+    }
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), err, n);
+    *err.add(n) = 0;
+}
+
+/// C ABI wrapper for [`ImatrixFile::open`].
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_open(
+    path: *const c_char,
+    out: *mut *mut ImatrixFile,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if path.is_null() || out.is_null() {
+        return RAD_E_INVAL;
+    }
+    *out = std::ptr::null_mut();
+    let Ok(p) = CStr::from_ptr(path).to_str() else {
+        write_err_buf(err, err_cap, "invalid UTF-8 path");
+        return RAD_E_INVAL;
+    };
+    match ImatrixFile::open(Path::new(p)) {
+        Ok(im) => {
+            *out = Box::into_raw(Box::new(im));
+            RAD_OK
+        }
+        Err((code, msg)) => {
+            write_err_buf(err, err_cap, &msg);
+            code
+        }
+    }
+}
+
+/// C ABI wrapper to close and free an [`ImatrixFile`].
+///
+/// # Safety
+/// `im` must be null or a pointer returned by [`rad_rust_imatrix_open`] not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_close(im: *mut ImatrixFile) {
+    if !im.is_null() {
+        drop(Box::from_raw(im));
+    }
+}
+
+/// # Safety
+/// `im` must be null or a valid [`ImatrixFile`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_is_gguf(im: *const ImatrixFile) -> bool {
+    !im.is_null() && (*im).is_gguf()
+}
+
+/// # Safety
+/// `im` must be null or a valid [`ImatrixFile`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_chunk_count(im: *const ImatrixFile) -> i64 {
+    if im.is_null() { 0 } else { (*im).chunk_count() }
+}
+
+/// # Safety
+/// `im` must be null or a valid [`ImatrixFile`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_chunk_size(im: *const ImatrixFile) -> i64 {
+    if im.is_null() { 0 } else { (*im).chunk_size() }
+}
+
+/// # Safety
+/// `im` must be null or a valid [`ImatrixFile`] handle; `out_len` must be writable if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_dataset(
+    im: *const ImatrixFile,
+    out_len: *mut usize,
+) -> *const u8 {
+    if im.is_null() {
+        if !out_len.is_null() {
+            *out_len = 0;
+        }
+        return std::ptr::null();
+    }
+    let ds = (*im).dataset();
+    if !out_len.is_null() {
+        *out_len = ds.len();
+    }
+    ds.as_ptr()
+}
+
+/// # Safety
+/// `im` must be null or a valid [`ImatrixFile`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_entry_count(im: *const ImatrixFile) -> usize {
+    if im.is_null() { 0 } else { (*im).entries().len() }
+}
+
+/// # Safety
+/// `im` must be a valid [`ImatrixFile`] handle; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_entry_get(
+    im: *const ImatrixFile,
+    idx: usize,
+    out: *mut RadRustImatrixEntry,
+) -> bool {
+    if im.is_null() || out.is_null() {
+        return false;
+    }
+    let Some(e) = (*im).entries().get(idx) else {
+        return false;
+    };
+    *out = RadRustImatrixEntry {
+        name: e.name.as_ptr(),
+        name_len: e.name.len(),
+        sum2: e.sum2_ptr(),
+        counts: e.counts_ptr(),
+        cols: e.cols,
+        n_expert: e.n_expert,
+        ncall: e.ncall,
+    };
+    true
+}
+
+/// C ABI wrapper for [`ImatrixFile::importance`]. If `on_floats` is null, only checks availability.
+///
+/// # Safety
+/// `im` must be a valid [`ImatrixFile`] handle; `name` must be valid for `name_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_importance(
+    im: *const ImatrixFile,
+    name: *const u8,
+    name_len: usize,
+    expert: i64,
+    on_floats: Option<RadRustImatrixFloatsCb>,
+    ctx: *mut c_void,
+) -> bool {
+    if im.is_null() || (name_len > 0 && name.is_null()) {
+        return false;
+    }
+    let name_bytes = if name_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(name, name_len)
+    };
+    let Ok(name_str) = std::str::from_utf8(name_bytes) else {
+        return false;
+    };
+    let Some(vals) = (*im).importance(name_str, expert) else {
+        return false;
+    };
+    if let Some(cb) = on_floats {
+        cb(ctx, vals.as_ptr(), vals.len());
+    }
+    true
+}
+
+/// C ABI wrapper for [`ImatrixFile::importance_for`]. If `on_floats` is null, only checks.
+///
+/// # Safety
+/// `im` must be a valid [`ImatrixFile`] handle; `weight` must be valid for `weight_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_importance_for(
+    im: *const ImatrixFile,
+    weight: *const u8,
+    weight_len: usize,
+    cols: i64,
+    on_floats: Option<RadRustImatrixFloatsCb>,
+    ctx: *mut c_void,
+) -> bool {
+    if im.is_null() || (weight_len > 0 && weight.is_null()) {
+        return false;
+    }
+    let w_bytes = if weight_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(weight, weight_len)
+    };
+    let Ok(w_str) = std::str::from_utf8(w_bytes) else {
+        return false;
+    };
+    let Some(vals) = (*im).importance_for(w_str, cols) else {
+        return false;
+    };
+    if let Some(cb) = on_floats {
+        cb(ctx, vals.as_ptr(), vals.len());
+    }
+    true
+}
+
+/// C ABI wrapper for [`ImatrixFile::count`].
+///
+/// # Safety
+/// `im` must be null or valid; `name` must be valid for `name_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_imatrix_count(
+    im: *const ImatrixFile,
+    name: *const u8,
+    name_len: usize,
+    expert: i64,
+) -> f64 {
+    if im.is_null() || (name_len > 0 && name.is_null()) {
+        return 0.0;
+    }
+    let name_bytes = if name_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(name, name_len)
+    };
+    let Ok(name_str) = std::str::from_utf8(name_bytes) else {
+        return 0.0;
+    };
+    (*im).count(name_str, expert)
 }
 
 fn gguf_scalar_bytes(t: u32) -> usize {

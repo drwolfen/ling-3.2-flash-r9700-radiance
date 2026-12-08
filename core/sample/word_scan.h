@@ -18,9 +18,7 @@
  */
 #pragma once
 #include "../rad_internal.h"
-#ifdef RAD_WITH_RUST
 #include "rad_rust_ffi.h"
-#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -40,7 +38,6 @@ public:
         uint64_t off = 0;
     };
 
-#ifdef RAD_WITH_RUST
     WordScanner() = default;
     ~WordScanner();
     WordScanner(const WordScanner&) = delete;
@@ -67,38 +64,5 @@ private:
     RadRustWordScanner* rust_    = nullptr;
     uint32_t            max_len_ = 0;
 };
-#else
-    /* Compile `words`. Every word must be non-empty; RAD_E_INVAL names the first that is not.
-     * An empty set builds a scanner that never matches. */
-    int build(const std::vector<std::string>& words, std::string* err);
-
-    bool     empty()   const { return max_len_ == 0; }
-    uint32_t max_len() const { return max_len_; }
-
-    /* Advance over `n` bytes. Returns the stream offset at which the leftmost occurrence that
-     * completes within these bytes begins, or npos when none completes. */
-    uint64_t feed(State& st, const char* p, size_t n) const {
-        uint64_t best = npos;
-        uint32_t s    = st.s;
-        uint64_t off  = st.off;
-        for (size_t i = 0; i < n; ++i) {
-            s = next_[(size_t)s * ncls_ + cls_[(uint8_t)p[i]]];
-            ++off;
-            const uint32_t len = out_len_[s];
-            if (len && off - len < best) best = off - len;
-        }
-        st.s   = s;
-        st.off = off;
-        return best;
-    }
-
-private:
-    uint8_t               cls_[256] = {};
-    uint32_t              ncls_     = 1;
-    uint32_t              max_len_  = 0;
-    std::vector<uint32_t> next_{ 0u };      /* [state * ncls_ + class] -> state */
-    std::vector<uint32_t> out_len_{ 0u };   /* longest word ending in the state, 0 for none */
-};
-#endif
 
 }  /* namespace rad */

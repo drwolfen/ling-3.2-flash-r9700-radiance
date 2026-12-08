@@ -1,22 +1,40 @@
-# qwen4-35b-a3b-r9700-radiance (v2.0.0)
+# qwen4-35b-a3b-r9700-radiance (v3.0.0)
 
-Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (`v2.6.0`) tuned for **Qwen4-35B-A3B Uncensored** ([`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`bf16/`)](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main/bf16)) on **dual AMD Radeon AI PRO R9700 (`gfx1201`, 64 GiB VRAM)** + dual Xeon Platinum 8160 AVX-512 hosts over PCIe 3.0 x16, with **host CPU subsystems rewritten in Rust (`crates/`, 13 crates + `rad-ffi`)** while keeping HIP device kernels in C++/HIP (`libr4d.so`).
+Custom fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (`v2.6.0`) tuned for **Qwen4-35B-A3B Uncensored** ([`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`bf16/`)](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main/bf16)) on **dual AMD Radeon AI PRO R9700 (`gfx1201`, 64 GiB VRAM)** + dual Xeon Platinum 8160 AVX-512 hosts over PCIe 3.0 x16, with **host CPU & CLI tool subsystems rewritten in Rust (`crates/`, 14 domain crates + `rad-ffi`: `90,925` LOC / `2.94 MB` = `25.5%` of authored host bytes / `34.0%` of host LOC)** while keeping RDNA4 HIP device kernels tuned for `gfx1201` (`libr4d.so`).
 
 - **Pre-built model weights (Hugging Face):** [`Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ) ([`qwen4-35b-a3b-uncensored-iq8r-df2.rad`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ/resolve/main/qwen4-35b-a3b-uncensored-iq8r-df2.rad) DFlash2 & [`qwen4-35b-a3b-uncensored-iq8r-mtp.rad`](https://huggingface.co/Muoniolalusta/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R-HQ/resolve/main/qwen4-35b-a3b-uncensored-iq8r-mtp.rad) MTP)
-- **Pre-built Docker image (GHCR):** `ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v2.0.0` (`:latest`)
+- **Pre-built Docker image (GHCR):** `ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v3.0.0` (`:latest`)
 - **Quantization recipe:** [`data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe`](data/recipes/qwen4-35b-a3b-uncensored-iq8r-hq.recipe) (`54.22 GiB` with DFlash2 drafter; PLE n-gram `0x3ba8` pinned in NUMA-0 host RAM `19.07 GiB`; trunk + experts 100% VRAM-resident `17.98 GiB/card`; `10.73 GiB/card` `i8` KV = `1,936,388` tokens = `3.7` full `512K` sessions)
 - **Release changelog:** [`CHANGELOG.md`](CHANGELOG.md)
 - **Audits:** [`docs/AFFINITY_PORT_AUDIT.md`](docs/AFFINITY_PORT_AUDIT.md) · [`docs/PEER_ENGINES_AUDIT.md`](docs/PEER_ENGINES_AUDIT.md)
 
+### Rust Rewrite & Language Breakdown (`v3.0.0`)
+
+- **Why repo-wide Linguist % was ~2.7% in `v2.0.0` → why `v3.0.0` expanded Rust across host + tools:**
+  - Radiance contains ~`10.3 MB` of HIP GPU kernels (`libr4d/`, `libr3d/`, `libhalo/`, `libgeneric/`), ~`27 MB` of C++ emulation/unit tests (`tests/`) and generated UCD/dashboard tables, plus `arch/*.cpp` model graphs.
+  - `.gitattributes` marks generated UCD/UI C++ files (`dashboard_page.h`, `unicode_norm_data.cpp`, `tokenizer_ucd.cpp`, `tokenizer_grapheme_ucd.cpp`) as `linguist-generated=true`.
+  - In `v3.0.0`, all dead `RAD_WITH_RUST` C++ fallbacks (`-3,089` LOC across 45 `core/` files) were removed, duplicated host modules were wired unconditionally to Rust (`rad-format`, `rad-sample`, `rad-text`, `rad-kld`, `rad-place`, `rad-mem`, `rad-sched`, `rad-diag`, `rad-server`, `rad-mm`), `config.cpp`/`chatparse.cpp`/`tokenizer_regex.cpp`/`sampler.cpp`/`diagnose.cpp`/`oai.cpp`/`fleet.cpp` were ported, and a new `crates/rad-tools` crate consolidated the CLI utilities (`rad-info`, `rad-kbench`, `rad-gbnf-check`, `rad-chatparse`, `rad-tokcheck`, `rad-sidecar`, `rad-add-vision`, `rad-yaml`, etc.).
+  - **Measured non-generated codebase shares (`git ls-files` + `crates/rad-tools`):** Rust = **`2,942,570` B (`90,925` LOC)** (`5.4%` repo-wide incl. HIP/tests, **`6.7%`** excl. `.hip` kernels, **`25.5%`** of authored host `crates + core + tools` bytes, **`34.0%`** of authored host LOC). Remaining C++ in `libr4d`/model graphs stays C++20/HIP intentionally for `gfx1201` RDNA4 wave32 kernels.
+
 ### Performance Progression Across Releases
 
-> **Reading direction across charts:** Throughput curves and speedups (**`tok/s`** and relative **`x`**) are **higher is better (`↑`)**. Latency and build times (**warm TTFT `s`** and **GBNF vocab index `ms`**) are **lower is better (`↓`)**. Chart generator: [`scripts/gen_perf_charts.py`](scripts/gen_perf_charts.py).
+> **Reading direction across charts:** Throughput curves and speedups (**`tok/s`** and relative **`x`**) are **higher is better (`↑`)**. Latency and build times (**warm TTFT `s`** and **GBNF vocab index `ms`**) are **lower is better (`↓`)**. Chart generator: [`scripts/gen_perf_charts.py`](scripts/gen_perf_charts.py). Marked red dashed vertical line shows the **Reasoning & Anti-Loop Change** (`tp-wire: exact`, `reasoning-effort-map: high=xhigh`, `thinking-token-budget: 12288`, `DRY 0.5@1.75`, `presence-penalty: 0.35`).
 
 ![Decode Throughput Progression (c4 & c1) Across Releases](docs/assets/perf-decode-progression.svg)
 
 ![Prefill Throughput (4K–250K) & Latency Progression](docs/assets/perf-prefill-startup.svg)
 
 ![Host C++ to Rust Rewrite Speedups (v1.2.0 to v2.0.0 Pass 1 & Pass 2)](docs/assets/perf-cpu-rust-rewrite.svg)
+
+### `gfx1201` (RDNA4 / Infinity Cache / Wave32) Kernel Optimizations (`v3.0.0`)
+
+Audited and tuned across `libr4d`, `libgeneric`, `libhalo`, and `arch/common` with **0 real ELF `.hip_fatbin` register-spill regressions** across all 8,644 compiled kernels (`r4d_selftest` + `4/4` `--autodiagnose` `op_oracle 128/128` + `kld-ref` exact parity):
+
+1. **L2 / 64 MB Infinity Cache retention locked (`libr4d/r4d_moe.hip`, `libr4d/r4d_logits_gemm_i8.hip`, `libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip`):** Locked `RADIANCE_MOE_NT_LOAD=0` and `RADIANCE_LOGITS_NT_LOAD=0` (preventing L2/MALL cache thrashing under `TH_LOAD_NT`), kept selective `RADIANCE_GDN_RU_NT_MB=16` on large GDN states (`-0.16 ms` at `c1` and `-0.22 ms` at `c4` on A/B), and restored optimal `r4d_lm_row.h` stride (`(used + 15) & ~15`). Pass 2 also tested `TH_LOAD_NT_HT` (L0 bypass, L2 retain) in `libr4d/r4d_prefetch.hip` via seeded `cardclock.py`, measured `+0.11 ms` slower `c1` step time vs cached `p[i]`, and retained cached `p[i]` so GEMM weights warm both L0 and Infinity Cache.
+2. **Dead HC quantize allocation & store elimination (`arch/common/rad_block_hc.h`, `libr4d/r4d_hc_bf16.hip`, `libhalo/halo_hc_read.hip`):** Dropped dead `.plain.q8`/`.plain.s8` buffer allocations and global writes when `!q`, plus switched `hc_add`/`hc_project`/`wave_dot_{lds,swz}` accumulators to `fmaf`.
+3. **Wave32 coalesced RoPE/norm & attention decode/prefill (`libgeneric/gen_qk_norm_rope_gate.hip`, `libr4d/r4d_attn_{decode,prefill}_h256_gqa6.hip`):** Replaced barrier patterns with `gen_lds_barrier()`, hoisted `inv_k`/`inv_v`, coalesced `uint32_t` stores, enabled `ldg_u16` and `GPREV4` decode paths.
+4. **PLE zero-bounce `b_embd` & vector embed gather (`arch/common/rad_block_ple.h`, `core/runtime/issue.cpp`, `libgeneric/gen_model_bf16.hip`, `libgeneric/gen_rows.cpp`):** Vectorized `embed_lookup_q_bf16` (`V=16`) and marked `b_ids_dev` + `b_embd` as `RAD_BUF_PERSIST` while keeping `--ngram-placement disk/ram` liveness intact (eliminating redundant `op_embd` bounce).
+5. **Prefill MoE 64-row down-projection tile (`libr4d/r4d_moe.hip`):** Enabled `dmt=4` 64-row down prefill tile for `i8a8h` (`W4==0 && I8`), driving `+2.5%` to `+5.1%` faster cold prefill across `16K`–`250K`.
 
 ### Smartest & Anti-Repetition Configuration (`radiance.yaml`)
 
@@ -26,18 +44,17 @@ For maximum intelligence and runaway reasoning-loop suppression on long multi-tu
 - **Highest Qwen4 reasoning tier + soft budget:** `reasoning-effort-map: high=xhigh` (paired with client `reasoning_effort: xhigh`; omitted as an unconditional server default so `enable_thinking: false` requests never trigger a Jinja HTTP 400 conflict) and `thinking-token-budget: 12288` (prevents unbounded `<think>` spirals from exhausting `max_tokens` before emitting tool calls/answers).
 - **DRY + Penalty + Min-P sampling defaults:** `temp: 1.0`, `top-p: 0.95`, `top-k: 20`, `min-p: 0.01`, `presence-penalty: 0.35`, `repeat-last-n: 128`, `dry-multiplier: 0.5`, `dry-base: 1.75`, `dry-allowed-length: 4`, `dry-penalty-last-n: 2048`, `dry-sequence-breakers: ["\n",":","\"","<",">","="]` (retains `\n`, `<`, `>`, `=` XML tag breakers so parallel `<tool_call>` emission stays intact while suppressing repetitive reasoning loops and filler mantras).
 
-### Verified Benchmarks (`v2.0.0` vs `v1.2.0`, Dual R9700 `gfx1201`, 235 W cap)
+### Verified Benchmarks (`v3.0.0` vs `v2.0.0` vs `v1.2.0`, Dual R9700 `gfx1201`, 235 W cap)
 
-| Metric | `v2.0.0` (Rust Host + Pass 2) | `v2.0.0` Smart (`exact` + DRY) | `v1.2.0` (`d=3`, `QSA_NT=0`) | `v1.2.0` Baseline |
+| Metric | `v3.0.0` Final (`exact` + DRY) | `v2.0.0` Smart (`exact` + DRY) | `v2.0.0` (`wht6` prefill) | `v1.2.0` (`d=3`, baseline) |
 |---|---|---|---|---|
-| **Cold model load / 248K GBNF vocab index** | **18.012 s / 78–83 ms** | **17.9 s** | — | 18.651 s / 90–98 ms (`v120_final`) |
-| **Single-stream decode (`c1`)** | 298.24 tok/s (**279.7** `cardclock`) | 292.61 tok/s (**282.4** eng / **278.4** win) | **320.06 tok/s** | 302.65 tok/s (`269.4` `cardclock`) |
-| **4-stream decode (`c4`)** | **661.61 tok/s** (`165.40`/s) | 563.43 tok/s (**593.9** eng / **592.4** win) | **670.26 tok/s** (`167.57`/s) | 662.08 tok/s (`165.52`/s) |
-| **Prefill (`4K / 16K / 64K`)** | **11,207 / 12,273 / 12,173 tok/s** | 10,104 / 11,004 / 10,891 tok/s | — | 11,602 / 12,326 / 12,064 tok/s |
-| **Prefill (`250K` cold / warm)** | **11,324.3 tok/s / 0.229 s** | 10,203.0 tok/s / 0.255 s | 11,302.7 tok/s / 0.248 s | 11,006.2 tok/s / 0.238 s |
-| **KLD vs BF16 (`1,157` pos)** | **0.018040 mean** (`96.456%` top-1) | `exact` wire (**0** `LOSSY` steps) | 0.018040 mean (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) |
-| **CPU host paths (`chain_block_hash` / `lanczos` / BPE no-norm)** | **0.38–0.39 ns/tok / 6.8–7.1 ms / 75.2–77.2 MB/s** | same (`v2.0.0` binary) | — | 0.86 ns/tok / 13.1 ms / 53.1 MB/s |
-| **Checks (`Cargo` / `ISA` / `CTest` / `ELF` / `autodiagnose` / 5-func)** | 176 / 0 / 253 / 0 / 4/4 / PASS | `5/5` + `enable_thinking=false` + NYT parallel XML + Hermes E2E | — | — / — / 253 / 0 / 4/4 / PASS |
+| **Cold model load / 248K GBNF vocab index** | **17.4 s / 64 ms** (`-32%` vs C++) | 17.9 s / 78–83 ms | 18.012 s / 78–83 ms | 18.651 s / 90–98 ms |
+| **Single-stream decode (`c1`, `bench` / `cardclock --seed 42`)** | **313.20 tok/s** (**284** win / **7.70 ms** step) | 292.61 tok/s (278.4 win / 7.82 ms) | 298.24 tok/s (281 win / 7.78 ms `s=42`) | 302.65 tok/s (`269.4` `cardclock`) |
+| **4-stream decode (`c4`, `bench` / `cardclock`)** | **590.44 tok/s** (**14.48 ms** step) | 563.43 tok/s (592.4 win / 14.43 ms) | **661.61 tok/s** (`14.50 ms` `s=42`) | 662.08–670.26 tok/s |
+| **Prefill (`4K / 16K / 64K` exact wire)** | **10,070 / 11,276 / 11,407 tok/s** | 10,104 / 11,004 / 10,891 tok/s | 11,207 / 12,273 / 12,173 tok/s | 11,602 / 12,326 / 12,064 tok/s |
+| **Prefill (`250K` cold / warm TTFT, needle PASS)** | **10,719.5 tok/s / 0.180 s** (`+5.1%` vs `v2.0.0` Smart) | 10,203.0 tok/s / 0.255 s | **11,324.3 tok/s** / 0.229 s | 11,006.2 tok/s / 0.238 s |
+| **KLD vs BF16 (`1,157` pos)** | **0.018040 mean** (`96.456%` top-1, PPL `3.7042`) | **0.018040 mean** (`0` `LOSSY` steps) | 0.018040 mean (`96.456%` top-1) | 0.018040 mean (`96.456%` top-1) |
+| **Verification (`Cargo` / `ISA` / `CTest` / `ELF` / `autodiagnose`)** | All 15 crates PASS / 0 / 239/239 / 0 / 4/4 | 176 / 0 / 253 / 0 / 4/4 | 176 / 0 / 253 / 0 / 4/4 | — / — / 253 / 0 / 4/4 |
 
 ### Model Format & Quality vs BF16
 
@@ -78,7 +95,7 @@ Per-domain breakdown (`IQ8R-HQ` + `i8` KV, exact wire):
 | `json_tool` | 162 | 0.02944 | 0.007574 | 94.44% |
 | `systems_rocm` | 126 | 0.03389 | 0.011421 | 92.86% |
 
-### Quick Start (`v2.0.0`)
+### Quick Start (`v3.0.0`)
 
 #### 1. Download the pre-quantized `.rad` container & config from Hugging Face
 
@@ -110,7 +127,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 Check your `video` and `render` group GIDs (`getent group video render | cut -d: -f3` — `44` and `992` on Ubuntu 24.04) and verify no other container holds `/dev/kfd` (`ls -A /sys/class/kfd/kfd/proc/` should be empty):
 
 ```sh
-docker pull ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v2.0.0
+docker pull ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v3.0.0
 
 docker run -d --name qwen4-radiance \
   --device=/dev/kfd --device=/dev/dri \
@@ -123,7 +140,7 @@ docker run -d --name qwen4-radiance \
   -e RADIANCE_QSA_SCORE_NT=0 \
   -p 8000:8000 \
   -v /mnt/fast-storage/Qwen4-35B-A3B-Uncensored-rad:/models \
-  ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v2.0.0 \
+  ghcr.io/drwolfen/qwen4-35b-a3b-r9700-radiance:v3.0.0 \
   --config /models/radiance.yaml
 ```
 

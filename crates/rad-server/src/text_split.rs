@@ -418,6 +418,35 @@ pub unsafe extern "C" fn rad_rust_text_splitter_push(
     units.len()
 }
 
+/// Scans `ptr[..len]` without persistent splitter state, invoking `cb(ctx, unit_ptr, unit_len)`
+/// for each completed unit, and returns the number of leading bytes consumed.
+///
+/// # Safety
+/// `ptr` must be null (when `len == 0`) or readable for `len` bytes; `cb` must be safe to invoke
+/// synchronously with each unit slice.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_text_split_take(
+    ptr: *const u8,
+    len: usize,
+    mode: i32,
+    is_final: bool,
+    cb: Option<extern "C" fn(*mut c_void, *const u8, usize)>,
+    ctx: *mut c_void,
+) -> usize {
+    let input = if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ptr, len)
+    };
+    let (units, consumed) = scan_units(input, TextSplit::from_i32(mode), is_final);
+    if let Some(f) = cb {
+        for u in units {
+            f(ctx, u.as_ptr(), u.len());
+        }
+    }
+    consumed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,6 +570,20 @@ mod tests {
             assert_eq!(got, vec!["First,", "second"]);
             rad_rust_text_splitter_reset(sp, TextSplit::Sentence as i32);
             rad_rust_text_splitter_free(sp);
+
+            let mut stateless: Vec<String> = Vec::new();
+            let sctx = (&mut stateless as *mut Vec<String>) as *mut c_void;
+            let raw = b"Hello world. How are";
+            let consumed = rad_rust_text_split_take(
+                raw.as_ptr(),
+                raw.len(),
+                TextSplit::Sentence as i32,
+                false,
+                Some(collect),
+                sctx,
+            );
+            assert_eq!(stateless, vec!["Hello world."]);
+            assert_eq!(&raw[consumed..], b"How are");
         }
     }
 }

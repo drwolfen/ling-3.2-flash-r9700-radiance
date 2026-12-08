@@ -3,10 +3,12 @@
 #![allow(non_camel_case_types)]
 
 pub mod bpe;
+pub mod chatparse;
 pub mod gguf;
 pub mod grapheme;
 mod grapheme_ucd;
 pub mod norm;
+pub mod regex;
 
 pub use bpe::{
     bpe_merge, bpe_merge_simple, bpe_merge_slice, tok_hash, BpeMergeScratch, BpeSym, MergeTable,

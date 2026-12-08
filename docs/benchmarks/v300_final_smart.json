@@ -1,0 +1,114 @@
+{
+  "url": "http://127.0.0.1:8000",
+  "model": "qwen4-35b-a3b-uncensored",
+  "models": {
+    "object": "list",
+    "data": [
+      {
+        "id": "qwen4-35b-a3b-uncensored",
+        "object": "model",
+        "created": 1796769957,
+        "owned_by": "radiance",
+        "max_model_len": 524288,
+        "capabilities": {
+          "chat": true,
+          "tools": true,
+          "reasoning": true,
+          "grammar": true,
+          "embedding": false,
+          "image": true,
+          "video": true,
+          "audio": false,
+          "logprobs": true,
+          "image_generation": false,
+          "image_edit": false,
+          "audio_generation": false,
+          "video_generation": false,
+          "shape_generation": false,
+          "decision": null,
+          "reasoning_efforts": [
+            "none",
+            "minimal",
+            "low",
+            "high",
+            "xhigh"
+          ]
+        },
+        "state": "resident",
+        "priority": 0,
+        "pinned": false,
+        "tp": 2,
+        "cards": [
+          0,
+          1
+        ],
+        "vram_bytes_per_card": 32353881120,
+        "flex_bytes_per_card": 0,
+        "expert_flex_bytes_per_card": 0,
+        "vram_bytes_by_card": {
+          "0": 32353881120,
+          "1": 32353881120
+        },
+        "parks": 0,
+        "restores": 0,
+        "loads": 1,
+        "unloads": 0,
+        "load_seconds": 16.582501358
+      }
+    ]
+  },
+  "decode_c1": {
+    "conc": 1,
+    "wall_s": 1.226,
+    "prompt_tokens": 40,
+    "completion_tokens": 384,
+    "agg_tok_s": 313.2,
+    "per_stream_tok_s": 313.2
+  },
+  "decode_c4": {
+    "conc": 4,
+    "wall_s": 1.734,
+    "prompt_tokens": 152,
+    "completion_tokens": 1024,
+    "agg_tok_s": 590.44,
+    "per_stream_tok_s": 147.61
+  },
+  "prefill": [
+    {
+      "target_tok": 4096,
+      "actual_prompt_tok": 4252,
+      "cold_wall_s": 0.422,
+      "cold_eff_pp_tok_s": 10070.0,
+      "needle_ok": true,
+      "warm_wall_s": 0.099,
+      "warm_cached_tokens": 4096
+    },
+    {
+      "target_tok": 16384,
+      "actual_prompt_tok": 16853,
+      "cold_wall_s": 1.495,
+      "cold_eff_pp_tok_s": 11275.9,
+      "needle_ok": true,
+      "warm_wall_s": 0.118,
+      "warm_cached_tokens": 16384
+    },
+    {
+      "target_tok": 65536,
+      "actual_prompt_tok": 67281,
+      "cold_wall_s": 5.898,
+      "cold_eff_pp_tok_s": 11406.7,
+      "needle_ok": true,
+      "warm_wall_s": 0.218,
+      "warm_cached_tokens": 65536
+    },
+    {
+      "target_tok": 250000,
+      "actual_prompt_tok": 256534,
+      "cold_wall_s": 23.932,
+      "cold_eff_pp_tok_s": 10719.5,
+      "needle_ok": true,
+      "warm_wall_s": 0.18,
+      "warm_cached_tokens": 256000
+    }
+  ]
+}

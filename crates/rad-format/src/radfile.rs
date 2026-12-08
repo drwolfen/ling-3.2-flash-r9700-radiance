@@ -2,13 +2,15 @@
 //! `core/format/radfile.{h,cpp}`).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{c_void, CStr};
 use std::fs::File;
+use std::os::raw::c_char;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
 
 use memmap2::Mmap;
-use rad_core::{RAD_E_FORMAT, RAD_E_INVAL, RAD_E_IO};
+use rad_core::{RAD_E_FORMAT, RAD_E_INVAL, RAD_E_IO, RAD_OK};
 
 use crate::dtype::{rad_dtype_bits, RAD_KV_F64, RAD_MAX_RANK, RAD_P_INT, RAD_P_STR};
 use crate::encoding::{RadEncPlane, RadEncoding, RAD_ENC_MAX_PLANES, RAD_ENC_STR, RAD_PLANE_TABLE};
@@ -420,7 +422,31 @@ impl RadFileReader {
         // SAFETY: Read-only mapping of an immutable `.rad` container.
         let mmap = unsafe { Mmap::map(&file) }
             .map_err(|e| (RAD_E_IO, format!("{}: mmap: {e}", path.display())))?;
-        Self::from_backing(path.display().to_string(), Arc::new(Backing::Mmap { mmap, file }))
+        let rf = Self::from_backing(path.display().to_string(), Arc::new(Backing::Mmap { mmap, file }))?;
+        if let Backing::Mmap { mmap, .. } = &*rf.backing {
+            let base = mmap.as_ptr() as *mut libc::c_void;
+            let size = mmap.len() as i64;
+            let tables = (rf.hdr.data_off as i64).min(size);
+            if tables > 0 {
+                // SAFETY: `[base, base + tables)` lies inside the mmap.
+                unsafe {
+                    libc::madvise(base, tables as usize, libc::MADV_WILLNEED);
+                }
+            }
+            let blob_end = (rf.hdr.data_off + rf.hdr.data_bytes) as i64;
+            if (rf.hdr.str_off as i64) >= blob_end && blob_end < size {
+                let tail_off = blob_end & !(RAD_ALIGN_UNIT as i64 - 1);
+                // SAFETY: `[base + tail_off, base + size)` lies inside the mmap.
+                unsafe {
+                    libc::madvise(
+                        base.add(tail_off as usize),
+                        (size - tail_off) as usize,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+            }
+        }
+        Ok(rf)
     }
 
     /// Validates and opens a `.rad` container from an in-memory buffer (useful for tests).
@@ -452,7 +478,10 @@ impl RadFileReader {
         if hdr.version != RAD_FORMAT_VER {
             return Err((
                 RAD_E_FORMAT,
-                format!("{path}: .rad version {}, expected {RAD_FORMAT_VER}", hdr.version),
+                format!(
+                    "{path}: .rad version {}, expected {RAD_FORMAT_VER} (convert with rad-convert)",
+                    hdr.version
+                ),
             ));
         }
         if hdr.file_bytes > n {
@@ -631,21 +660,21 @@ impl RadFileReader {
             if e.rank == 0 || e.rank as usize > RAD_MAX_RANK {
                 return Err((
                     RAD_E_FORMAT,
-                    format!("{path}: entry {i} has invalid rank {}", e.rank),
+                    format!("{path}: entry {i} has rank {}; the ABI allows 1..{RAD_MAX_RANK}", e.rank),
                 ));
             }
             for d in 0..e.rank as usize {
                 if e.shape[d] <= 0 {
                     return Err((
                         RAD_E_FORMAT,
-                        format!("{path}: entry {i} has non-positive extent in dim {d}"),
+                        format!("{path}: entry {i} has extent {} in dim {d}", e.shape[d]),
                     ));
                 }
             }
             if !span_ok(e.offset, e.bytes) {
                 return Err((
                     RAD_E_FORMAT,
-                    format!("{path}: entry {i} spans outside the file"),
+                    format!("{path}: entry {i} spans outside the file -- truncated"),
                 ));
             }
             if e.bytes != 0 && (e.offset % RAD_ALIGN_UNIT) != 0 {
@@ -676,7 +705,7 @@ impl RadFileReader {
             for d in 0..(e.rank as usize - 1) {
                 rows = rows.checked_mul(e.shape[d]).ok_or((
                     RAD_E_FORMAT,
-                    format!("{path}: entry {i} shape overflows i64"),
+                    format!("{path}: entry {i} shape overflows int64"),
                 ))?;
             }
             if rows <= 0 || cols <= 0 {
@@ -699,28 +728,37 @@ impl RadFileReader {
                         1
                     } else {
                         rows.checked_add(b0 - 1)
-                            .ok_or((RAD_E_FORMAT, format!("{path}: plane row overflow")))?
+                            .ok_or((
+                                RAD_E_FORMAT,
+                                format!("{path}: entry {i} plane {k} its encoding over [{rows}, {cols}] overflows"),
+                            ))?
                             / b0
                     };
                     let pc = if b1 == 0 {
                         1
                     } else {
                         cols.checked_add(b1 - 1)
-                            .ok_or((RAD_E_FORMAT, format!("{path}: plane col overflow")))?
+                            .ok_or((
+                                RAD_E_FORMAT,
+                                format!("{path}: entry {i} plane {k} its encoding over [{rows}, {cols}] overflows"),
+                            ))?
                             / b1
                     };
                     (pr, pc)
                 };
                 let bits = rad_dtype_bits(ep.dtype) as i64;
-                let rbits = bits
-                    .checked_mul(pc)
-                    .ok_or((RAD_E_FORMAT, format!("{path}: plane bits overflow")))?;
-                let rbits7 = rbits
-                    .checked_add(7)
-                    .ok_or((RAD_E_FORMAT, format!("{path}: plane bits overflow")))?;
-                let want = pr
-                    .checked_mul(rbits7 / 8)
-                    .ok_or((RAD_E_FORMAT, format!("{path}: plane bytes overflow")))?;
+                let rbits = bits.checked_mul(pc).ok_or((
+                    RAD_E_FORMAT,
+                    format!("{path}: entry {i} plane {k} its encoding over [{rows}, {cols}] overflows"),
+                ))?;
+                let rbits7 = rbits.checked_add(7).ok_or((
+                    RAD_E_FORMAT,
+                    format!("{path}: entry {i} plane {k} its encoding over [{rows}, {cols}] overflows"),
+                ))?;
+                let want = pr.checked_mul(rbits7 / 8).ok_or((
+                    RAD_E_FORMAT,
+                    format!("{path}: entry {i} plane {k} its encoding over [{rows}, {cols}] overflows"),
+                ))?;
                 if pr < 0
                     || pc < 0
                     || bits <= 0
@@ -732,7 +770,7 @@ impl RadFileReader {
                 {
                     return Err((
                         RAD_E_FORMAT,
-                        format!("{path}: entry {i} plane {k} geometry/alignment mismatch"),
+                        format!("{path}: entry {i} plane {k} its encoding over [{rows}, {cols}] mismatch"),
                     ));
                 }
             }
@@ -746,13 +784,13 @@ impl RadFileReader {
             if vbytes < RadVocabHeader::SIZE as u64 {
                 return Err((
                     RAD_E_FORMAT,
-                    format!("{path}: {what} section too short ({vbytes} bytes)"),
+                    format!("{path}: the {what} section is {vbytes} bytes, shorter than its own header"),
                 ));
             }
             if voff % RadVocabHeader::ALIGN != 0 {
                 return Err((
                     RAD_E_FORMAT,
-                    format!("{path}: {what} section at {voff} not 8-aligned"),
+                    format!("{path}: the {what} section starts at {voff}, which is not 8-aligned"),
                 ));
             }
             let vh = parse_vocab_header(&raw[voff as usize..voff as usize + RadVocabHeader::SIZE]);
@@ -812,7 +850,7 @@ impl RadFileReader {
                     if tok as u64 >= nt {
                         return Err((
                             RAD_E_FORMAT,
-                            format!("{path}: {what} merge references token {tok} of {nt}"),
+                            format!("{path}: {what} merge {} names token {tok} of {nt}", i / 2),
                         ));
                     }
                 }
@@ -820,7 +858,7 @@ impl RadFileReader {
             if !str_ok(vh.chat_template) {
                 return Err((
                     RAD_E_FORMAT,
-                    format!("{path}: {what} chat_template points outside string blob"),
+                    format!("{path}: the {what} section's chat template offset is outside the string blob"),
                 ));
             }
             Ok(Some(vh))
@@ -914,6 +952,21 @@ impl RadFileReader {
             .iter()
             .find(|kv| kv.kv_type == RAD_P_STR && self.str_at(kv.key) == key)
             .map(|kv| self.str_at(kv.as_stroff()))
+    }
+
+    pub fn get_s_cptr(&self, key: &str) -> *const c_char {
+        let Some(kv) = self
+            .meta
+            .iter()
+            .find(|kv| kv.kv_type == RAD_P_STR && self.str_at(kv.key) == key)
+        else {
+            return std::ptr::null();
+        };
+        let off = kv.as_stroff();
+        let rel = if off < self.hdr.str_bytes { off } else { 0 };
+        let idx = (self.hdr.str_off + rel) as usize;
+        // SAFETY: `idx < raw.len()` and string blob is NUL-terminated at its end.
+        unsafe { self.backing.as_slice().as_ptr().add(idx) as *const c_char }
     }
 
     pub fn entries(&self) -> &[RadFileEntry] {
@@ -1029,6 +1082,301 @@ pub fn rad_open(path: &Path) -> Result<RadFileReader, (i32, String)> {
     RadFileReader::open(path)
 }
 
+/// C ABI representation of [`ExpertGroup`] matching `RadFile::ExpertGroup`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RadRustExpertGroup {
+    pub layer: i32,
+    pub n_expert: i32,
+    pub n_slot: i32,
+    pub _pad: i32,
+    pub first_index: i64,
+    pub base: u64,
+    pub stride: u64,
+    pub unit_bytes: u64,
+    pub slot_off: [u64; 8],
+    pub slot_bytes: [u64; 8],
+}
+
+pub type RadRustKeepRangeCb = unsafe extern "C" fn(ctx: *mut c_void, off: i64, len: i64);
+
+unsafe fn write_err_buf(err: *mut u8, cap: usize, msg: &str) {
+    if err.is_null() || cap == 0 {
+        return;
+    }
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), err, n);
+    *err.add(n) = 0;
+}
+
+/// C ABI wrapper for [`rad_blob_range`].
+///
+/// # Safety
+/// `out_off` and `out_len` must be writable when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_rad_blob_range(
+    base: *const u8,
+    size: i64,
+    p: *const u8,
+    n: i64,
+    out_off: *mut i64,
+    out_len: *mut i64,
+) -> bool {
+    match rad_blob_range(base, size, p, n) {
+        Some((off, len)) => {
+            if !out_off.is_null() {
+                *out_off = off;
+            }
+            if !out_len.is_null() {
+                *out_len = len;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// C ABI wrapper for [`rad_keep_complement`].
+///
+/// # Safety
+/// `keep_offs` and `keep_lens` must hold `n_keep` elements when `n_keep > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_rad_keep_complement(
+    tables: i64,
+    size: i64,
+    keep_offs: *const i64,
+    keep_lens: *const i64,
+    n_keep: usize,
+    on_range: Option<RadRustKeepRangeCb>,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = on_range else {
+        return;
+    };
+    let mut keep = Vec::with_capacity(n_keep);
+    if n_keep > 0 && !keep_offs.is_null() && !keep_lens.is_null() {
+        let offs = std::slice::from_raw_parts(keep_offs, n_keep);
+        let lens = std::slice::from_raw_parts(keep_lens, n_keep);
+        for i in 0..n_keep {
+            keep.push((offs[i], lens[i]));
+        }
+    }
+    for (off, len) in rad_keep_complement(tables, size, &keep) {
+        cb(ctx, off, len);
+    }
+}
+
+/// C ABI wrapper for [`rad_open`].
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated C string; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_open(
+    path: *const c_char,
+    out: *mut *mut RadFileReader,
+    err: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if out.is_null() {
+        return RAD_E_INVAL;
+    }
+    *out = std::ptr::null_mut();
+    if path.is_null() {
+        return RAD_E_INVAL;
+    }
+    let Ok(s) = CStr::from_ptr(path).to_str() else {
+        write_err_buf(err, err_cap, "invalid UTF-8 path");
+        return RAD_E_INVAL;
+    };
+    if s.is_empty() {
+        return RAD_E_INVAL;
+    }
+    match rad_open(Path::new(s)) {
+        Ok(rf) => {
+            *out = Box::into_raw(Box::new(rf));
+            RAD_OK
+        }
+        Err((code, msg)) => {
+            write_err_buf(err, err_cap, &msg);
+            code
+        }
+    }
+}
+
+/// C ABI wrapper to close and free a [`RadFileReader`].
+///
+/// # Safety
+/// `rf` must be null or a pointer returned by [`rad_rust_radfile_open`] not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_close(rf: *mut RadFileReader) {
+    if !rf.is_null() {
+        drop(Box::from_raw(rf));
+    }
+}
+
+/// # Safety
+/// `rf` must be null or a valid [`RadFileReader`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_base(rf: *const RadFileReader) -> *const u8 {
+    if rf.is_null() {
+        std::ptr::null()
+    } else {
+        (*rf).bytes().as_ptr()
+    }
+}
+
+/// # Safety
+/// `rf` must be null or a valid [`RadFileReader`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_size(rf: *const RadFileReader) -> i64 {
+    if rf.is_null() { 0 } else { (*rf).size() as i64 }
+}
+
+/// # Safety
+/// `rf` must be null or a valid [`RadFileReader`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_fd(rf: *const RadFileReader) -> i32 {
+    if rf.is_null() {
+        return -1;
+    }
+    match &*(*rf).backing {
+        Backing::Mmap { file, .. } => file.as_raw_fd(),
+        Backing::Owned(_) => -1,
+    }
+}
+
+/// # Safety
+/// `rf` must be null or a valid [`RadFileReader`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_group_count(rf: *const RadFileReader) -> usize {
+    if rf.is_null() { 0 } else { (*rf).groups().len() }
+}
+
+/// # Safety
+/// `rf` must be a valid [`RadFileReader`] handle; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_group_get(
+    rf: *const RadFileReader,
+    idx: usize,
+    out: *mut RadRustExpertGroup,
+) -> bool {
+    if rf.is_null() || out.is_null() {
+        return false;
+    }
+    let Some(g) = (*rf).groups().get(idx) else {
+        return false;
+    };
+    *out = RadRustExpertGroup {
+        layer: g.layer,
+        n_expert: g.n_expert,
+        n_slot: g.n_slot,
+        _pad: 0,
+        first_index: g.first_index as i64,
+        base: g.base,
+        stride: g.stride,
+        unit_bytes: g.unit_bytes,
+        slot_off: g.slot_off,
+        slot_bytes: g.slot_bytes,
+    };
+    true
+}
+
+/// # Safety
+/// `rf` must be a valid [`RadFileReader`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_keep_cached(
+    rf: *mut RadFileReader,
+    p: *const u8,
+    n: i64,
+) -> i64 {
+    if rf.is_null() { 0 } else { (*rf).keep_cached(p, n) }
+}
+
+/// # Safety
+/// `rf` must be a valid [`RadFileReader`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_drop_blob_cache(rf: *const RadFileReader) {
+    if !rf.is_null() {
+        (*rf).drop_blob_cache();
+    }
+}
+
+/// # Safety
+/// `rf` must be a valid [`RadFileReader`] handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_drop_range(
+    rf: *const RadFileReader,
+    off: i64,
+    bytes: i64,
+) {
+    if !rf.is_null() {
+        (*rf).drop_range(off, bytes);
+    }
+}
+
+/// # Safety
+/// `rf` and `key` must be valid; `out` must be writable if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_get_i(
+    rf: *const RadFileReader,
+    key: *const c_char,
+    out: *mut i64,
+) -> bool {
+    if rf.is_null() || key.is_null() {
+        return false;
+    }
+    let Ok(k) = CStr::from_ptr(key).to_str() else {
+        return false;
+    };
+    let Some(v) = (*rf).get_i(k) else {
+        return false;
+    };
+    if !out.is_null() {
+        *out = v;
+    }
+    true
+}
+
+/// # Safety
+/// `rf` and `key` must be valid; `out` must be writable if non-null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_get_f(
+    rf: *const RadFileReader,
+    key: *const c_char,
+    out: *mut f64,
+) -> bool {
+    if rf.is_null() || key.is_null() {
+        return false;
+    }
+    let Ok(k) = CStr::from_ptr(key).to_str() else {
+        return false;
+    };
+    let Some(v) = (*rf).get_f(k) else {
+        return false;
+    };
+    if !out.is_null() {
+        *out = v;
+    }
+    true
+}
+
+/// # Safety
+/// `rf` and `key` must be valid. Returns NUL-terminated pointer into mapped string blob or null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_radfile_get_s(
+    rf: *const RadFileReader,
+    key: *const c_char,
+) -> *const c_char {
+    if rf.is_null() || key.is_null() {
+        return std::ptr::null();
+    }
+    let Ok(k) = CStr::from_ptr(key).to_str() else {
+        return std::ptr::null();
+    };
+    (*rf).get_s_cptr(k)
+}
+
 fn read_str(raw: &[u8], str_off: u64, str_bytes: u64, off: u64) -> &str {
     let rel = if off < str_bytes { off } else { 0 };
     let start = (str_off + rel) as usize;
@@ -1078,13 +1426,13 @@ fn index_experts(path: &str, dir: &[RadFileEntry]) -> Result<Vec<ExpertGroup>, (
             if e.slot != s as i32 {
                 return Err((
                     RAD_E_FORMAT,
-                    format!("{path}: layer {layer} expert 0 slot {s} out of order (got {})", e.slot),
+                    format!("{path}: layer {layer} expert 0's slots are {} at position {s}", e.slot),
                 ));
             }
             if e.offset < base {
                 return Err((
                     RAD_E_FORMAT,
-                    format!("{path}: layer {layer} expert 0 slot {s} before expert base"),
+                    format!("{path}: layer {layer} expert 0 slot {s} is before the expert's base"),
                 ));
             }
             slot_off[s] = e.offset - base;
@@ -1100,7 +1448,7 @@ fn index_experts(path: &str, dir: &[RadFileEntry]) -> Result<Vec<ExpertGroup>, (
                 return Err((
                     RAD_E_FORMAT,
                     format!(
-                        "{path}: layer {layer}'s experts out of order (expected {e_id}, found {})",
+                        "{path}: layer {layer}'s experts are listed out of order (expected {e_id}, found {})",
                         dir[j].expert
                     ),
                 ));
@@ -1125,7 +1473,7 @@ fn index_experts(path: &str, dir: &[RadFileEntry]) -> Result<Vec<ExpertGroup>, (
                 if j + s >= n || dir[j + s].expert != e_id || dir[j + s].slot != s as i32 {
                     return Err((
                         RAD_E_FORMAT,
-                        format!("{path}: layer {layer} expert {e_id} slot count mismatch"),
+                        format!("{path}: layer {layer} expert {e_id} does not have the same {n_slot} slots"),
                     ));
                 }
                 let e = &dir[j + s];
@@ -1133,7 +1481,7 @@ fn index_experts(path: &str, dir: &[RadFileEntry]) -> Result<Vec<ExpertGroup>, (
                     return Err((
                         RAD_E_FORMAT,
                         format!(
-                            "{path}: layer {layer} expert {e_id} slot {s} layout differs from expert 0"
+                            "{path}: layer {layer} expert {e_id} slot {s} differs -- experts in a layer must share a shape and format"
                         ),
                     ));
                 }

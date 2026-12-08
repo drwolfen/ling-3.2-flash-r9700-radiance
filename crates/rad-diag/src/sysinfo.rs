@@ -4,7 +4,7 @@
 //! trees in tests are parsed identically without shelling out to external tools.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CStr;
+use std::ffi::{c_void, CStr};
 use std::fs;
 use std::os::raw::c_char;
 use std::path::{Component, Path};
@@ -1184,6 +1184,452 @@ pub unsafe extern "C" fn rad_rust_diag_collect_json(
     write_c_buf(&json, out, cap)
 }
 
+/// Borrowed UTF-8 byte slice for C ABI marshaling (not necessarily NUL-terminated).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RadRustDiagStr {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl RadRustDiagStr {
+    #[inline]
+    pub fn from_str(s: &str) -> Self {
+        Self {
+            ptr: s.as_ptr(),
+            len: s.len(),
+        }
+    }
+
+    #[inline]
+    pub unsafe fn to_string_lossy(self) -> String {
+        if self.ptr.is_null() || self.len == 0 {
+            return String::new();
+        }
+        let bytes = std::slice::from_raw_parts(self.ptr, self.len);
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RadRustDiagPciHop {
+    pub bdf: RadRustDiagStr,
+    pub cur_speed: RadRustDiagStr,
+    pub max_speed: RadRustDiagStr,
+    pub cur_width: i32,
+    pub max_width: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RadRustDiagCardFacts {
+    pub bdf: RadRustDiagStr,
+    pub vendor: RadRustDiagStr,
+    pub pci_device: RadRustDiagStr,
+    pub driver: RadRustDiagStr,
+    pub drm: RadRustDiagStr,
+    pub gfx: RadRustDiagStr,
+    pub simd: i32,
+    pub numa_node: i32,
+    pub vram_total: i64,
+    pub vram_visible: i64,
+    pub busy_percent: i32,
+    pub runtime_status: RadRustDiagStr,
+    pub runtime_control: RadRustDiagStr,
+    pub iommu_type: RadRustDiagStr,
+    pub chain: *const RadRustDiagPciHop,
+    pub chain_len: usize,
+    pub dpm_pcie: *const RadRustDiagStr,
+    pub dpm_pcie_len: usize,
+    pub dpm_pcie_cur: i32,
+    pub sclk: RadRustDiagStr,
+    pub mclk: RadRustDiagStr,
+    pub power_cap_uw: i64,
+    pub power_cap_default_uw: i64,
+    pub power_cap_max_uw: i64,
+    pub vddgfx_offset: RadRustDiagStr,
+    pub integrated: bool,
+    pub name: RadRustDiagStr,
+    pub rank: i32,
+    pub device: i32,
+    pub dma: RadRustDiagStr,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RadRustDiagHostFacts {
+    pub cpu_model: RadRustDiagStr,
+    pub cores: i32,
+    pub threads: i32,
+    pub mem_total: i64,
+    pub mem_available: i64,
+    pub swap_total: i64,
+    pub swap_free: i64,
+    pub kernel: RadRustDiagStr,
+    pub distro: RadRustDiagStr,
+    pub container: RadRustDiagStr,
+    pub cgroup_mem_limit: i64,
+    pub memlock_soft: i64,
+    pub thp_enabled: RadRustDiagStr,
+    pub thp_defrag: RadRustDiagStr,
+    pub thp_shmem: RadRustDiagStr,
+    pub iommu: RadRustDiagStr,
+    pub iommu_why: RadRustDiagStr,
+    pub cmdline: RadRustDiagStr,
+    pub ttm_pages_limit: i64,
+    pub page_size: i64,
+    pub cwsr_enable: i32,
+    pub io_uring: RadRustDiagStr,
+    pub cpu_governor: RadRustDiagStr,
+    pub cpu_epp: RadRustDiagStr,
+    pub cpu_driver: RadRustDiagStr,
+    pub runtime: RadRustDiagStr,
+    pub media: RadRustDiagStr,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RadRustDiagFacts {
+    pub host: RadRustDiagHostFacts,
+    pub cards: *const RadRustDiagCardFacts,
+    pub cards_len: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RadRustDiagCardSample {
+    pub bdf: RadRustDiagStr,
+    pub edge_mc: i64,
+    pub junction_mc: i64,
+    pub mem_mc: i64,
+    pub power_uw: i64,
+    pub perf_level: RadRustDiagStr,
+    pub sclk_cur: RadRustDiagStr,
+    pub mclk_cur: RadRustDiagStr,
+    pub busy_percent: i32,
+}
+
+pub(crate) unsafe fn facts_from_c(f: &RadRustDiagFacts) -> Facts {
+    let h = &f.host;
+    let host = HostFacts {
+        cpu_model: h.cpu_model.to_string_lossy(),
+        cores: h.cores,
+        threads: h.threads,
+        mem_total: h.mem_total,
+        mem_available: h.mem_available,
+        swap_total: h.swap_total,
+        swap_free: h.swap_free,
+        kernel: h.kernel.to_string_lossy(),
+        distro: h.distro.to_string_lossy(),
+        container: h.container.to_string_lossy(),
+        cgroup_mem_limit: h.cgroup_mem_limit,
+        memlock_soft: h.memlock_soft,
+        thp_enabled: h.thp_enabled.to_string_lossy(),
+        thp_defrag: h.thp_defrag.to_string_lossy(),
+        thp_shmem: h.thp_shmem.to_string_lossy(),
+        iommu: h.iommu.to_string_lossy(),
+        iommu_why: h.iommu_why.to_string_lossy(),
+        cmdline: h.cmdline.to_string_lossy(),
+        ttm_pages_limit: h.ttm_pages_limit,
+        page_size: h.page_size,
+        cwsr_enable: h.cwsr_enable,
+        io_uring: h.io_uring.to_string_lossy(),
+        cpu_governor: h.cpu_governor.to_string_lossy(),
+        cpu_epp: h.cpu_epp.to_string_lossy(),
+        cpu_driver: h.cpu_driver.to_string_lossy(),
+        runtime: h.runtime.to_string_lossy(),
+        media: h.media.to_string_lossy(),
+    };
+    let card_views = if f.cards.is_null() || f.cards_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(f.cards, f.cards_len)
+    };
+    let mut cards = Vec::with_capacity(card_views.len());
+    for c in card_views {
+        let hops = if c.chain.is_null() || c.chain_len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(c.chain, c.chain_len)
+        };
+        let chain = hops
+            .iter()
+            .map(|hp| PciHop {
+                bdf: hp.bdf.to_string_lossy(),
+                cur_speed: hp.cur_speed.to_string_lossy(),
+                max_speed: hp.max_speed.to_string_lossy(),
+                cur_width: hp.cur_width,
+                max_width: hp.max_width,
+            })
+            .collect();
+        let dpm_slice = if c.dpm_pcie.is_null() || c.dpm_pcie_len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(c.dpm_pcie, c.dpm_pcie_len)
+        };
+        let dpm_pcie = dpm_slice.iter().map(|s| s.to_string_lossy()).collect();
+        cards.push(CardFacts {
+            bdf: c.bdf.to_string_lossy(),
+            vendor: c.vendor.to_string_lossy(),
+            pci_device: c.pci_device.to_string_lossy(),
+            driver: c.driver.to_string_lossy(),
+            drm: c.drm.to_string_lossy(),
+            gfx: c.gfx.to_string_lossy(),
+            simd: c.simd,
+            numa_node: c.numa_node,
+            vram_total: c.vram_total,
+            vram_visible: c.vram_visible,
+            busy_percent: c.busy_percent,
+            runtime_status: c.runtime_status.to_string_lossy(),
+            runtime_control: c.runtime_control.to_string_lossy(),
+            iommu_type: c.iommu_type.to_string_lossy(),
+            chain,
+            dpm_pcie,
+            dpm_pcie_cur: c.dpm_pcie_cur,
+            sclk: c.sclk.to_string_lossy(),
+            mclk: c.mclk.to_string_lossy(),
+            power_cap_uw: c.power_cap_uw,
+            power_cap_default_uw: c.power_cap_default_uw,
+            power_cap_max_uw: c.power_cap_max_uw,
+            vddgfx_offset: c.vddgfx_offset.to_string_lossy(),
+            integrated: c.integrated,
+            name: c.name.to_string_lossy(),
+            rank: c.rank,
+            device: c.device,
+            dma: c.dma.to_string_lossy(),
+        });
+    }
+    Facts { host, cards }
+}
+
+/// C ABI wrapper for [`link_text`], writing into `out` (up to `cap - 1` bytes plus NUL) and
+/// returning the untruncated byte length.
+///
+/// # Safety
+/// `speed.ptr` must be valid for `speed.len` reads when non-null; `out` must be writable for
+/// `cap` bytes when non-null and `cap > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_diag_link_text(
+    speed: RadRustDiagStr,
+    width: i32,
+    out: *mut c_char,
+    cap: usize,
+) -> usize {
+    let s = speed.to_string_lossy();
+    let text = link_text(&s, width);
+    write_c_buf(&text, out, cap)
+}
+
+/// C ABI wrapper for [`watts_text`], writing into `out` (up to `cap - 1` bytes plus NUL) and
+/// returning the untruncated byte length.
+///
+/// # Safety
+/// `out` must be writable for `cap` bytes when non-null and `cap > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_diag_watts_text(
+    uw: i64,
+    out: *mut c_char,
+    cap: usize,
+) -> usize {
+    write_c_buf(&watts_text(uw), out, cap)
+}
+
+/// Collects hardware and host facts under `root` (`managed_len < 0` reads PM for all cards;
+/// `managed_len >= 0` reads PM only for `managed[..managed_len]`) and passes a borrowed
+/// [`RadRustDiagFacts`] view synchronously to `cb(ctx, facts)`.
+///
+/// # Safety
+/// `root.ptr` and `managed` entries must be valid for their declared byte lengths; `cb` must not
+/// retain pointers from `facts` past return.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_diag_collect(
+    root: RadRustDiagStr,
+    managed: *const RadRustDiagStr,
+    managed_len: isize,
+    cb: Option<extern "C" fn(*mut c_void, *const RadRustDiagFacts)>,
+    ctx: *mut c_void,
+) {
+    let root_str = root.to_string_lossy();
+    let managed_owned: Vec<String>;
+    let managed_refs: Vec<&str>;
+    let managed_arg = if managed_len < 0 {
+        None
+    } else if managed.is_null() || managed_len == 0 {
+        Some(&[][..])
+    } else {
+        let s = std::slice::from_raw_parts(managed, managed_len as usize);
+        managed_owned = s.iter().map(|m| m.to_string_lossy()).collect();
+        managed_refs = managed_owned.iter().map(String::as_str).collect();
+        Some(managed_refs.as_slice())
+    };
+    let facts = collect(&root_str, managed_arg);
+    let Some(f) = cb else {
+        return;
+    };
+
+    let hops_vecs: Vec<Vec<RadRustDiagPciHop>> = facts
+        .cards
+        .iter()
+        .map(|c| {
+            c.chain
+                .iter()
+                .map(|hp| RadRustDiagPciHop {
+                    bdf: RadRustDiagStr::from_str(&hp.bdf),
+                    cur_speed: RadRustDiagStr::from_str(&hp.cur_speed),
+                    max_speed: RadRustDiagStr::from_str(&hp.max_speed),
+                    cur_width: hp.cur_width,
+                    max_width: hp.max_width,
+                })
+                .collect()
+        })
+        .collect();
+    let dpm_vecs: Vec<Vec<RadRustDiagStr>> = facts
+        .cards
+        .iter()
+        .map(|c| {
+            c.dpm_pcie
+                .iter()
+                .map(|s| RadRustDiagStr::from_str(s))
+                .collect()
+        })
+        .collect();
+    let card_views: Vec<RadRustDiagCardFacts> = facts
+        .cards
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| RadRustDiagCardFacts {
+            bdf: RadRustDiagStr::from_str(&c.bdf),
+            vendor: RadRustDiagStr::from_str(&c.vendor),
+            pci_device: RadRustDiagStr::from_str(&c.pci_device),
+            driver: RadRustDiagStr::from_str(&c.driver),
+            drm: RadRustDiagStr::from_str(&c.drm),
+            gfx: RadRustDiagStr::from_str(&c.gfx),
+            simd: c.simd,
+            numa_node: c.numa_node,
+            vram_total: c.vram_total,
+            vram_visible: c.vram_visible,
+            busy_percent: c.busy_percent,
+            runtime_status: RadRustDiagStr::from_str(&c.runtime_status),
+            runtime_control: RadRustDiagStr::from_str(&c.runtime_control),
+            iommu_type: RadRustDiagStr::from_str(&c.iommu_type),
+            chain: hops_vecs[idx].as_ptr(),
+            chain_len: hops_vecs[idx].len(),
+            dpm_pcie: dpm_vecs[idx].as_ptr(),
+            dpm_pcie_len: dpm_vecs[idx].len(),
+            dpm_pcie_cur: c.dpm_pcie_cur,
+            sclk: RadRustDiagStr::from_str(&c.sclk),
+            mclk: RadRustDiagStr::from_str(&c.mclk),
+            power_cap_uw: c.power_cap_uw,
+            power_cap_default_uw: c.power_cap_default_uw,
+            power_cap_max_uw: c.power_cap_max_uw,
+            vddgfx_offset: RadRustDiagStr::from_str(&c.vddgfx_offset),
+            integrated: c.integrated,
+            name: RadRustDiagStr::from_str(&c.name),
+            rank: c.rank,
+            device: c.device,
+            dma: RadRustDiagStr::from_str(&c.dma),
+        })
+        .collect();
+    let h = &facts.host;
+    let view = RadRustDiagFacts {
+        host: RadRustDiagHostFacts {
+            cpu_model: RadRustDiagStr::from_str(&h.cpu_model),
+            cores: h.cores,
+            threads: h.threads,
+            mem_total: h.mem_total,
+            mem_available: h.mem_available,
+            swap_total: h.swap_total,
+            swap_free: h.swap_free,
+            kernel: RadRustDiagStr::from_str(&h.kernel),
+            distro: RadRustDiagStr::from_str(&h.distro),
+            container: RadRustDiagStr::from_str(&h.container),
+            cgroup_mem_limit: h.cgroup_mem_limit,
+            memlock_soft: h.memlock_soft,
+            thp_enabled: RadRustDiagStr::from_str(&h.thp_enabled),
+            thp_defrag: RadRustDiagStr::from_str(&h.thp_defrag),
+            thp_shmem: RadRustDiagStr::from_str(&h.thp_shmem),
+            iommu: RadRustDiagStr::from_str(&h.iommu),
+            iommu_why: RadRustDiagStr::from_str(&h.iommu_why),
+            cmdline: RadRustDiagStr::from_str(&h.cmdline),
+            ttm_pages_limit: h.ttm_pages_limit,
+            page_size: h.page_size,
+            cwsr_enable: h.cwsr_enable,
+            io_uring: RadRustDiagStr::from_str(&h.io_uring),
+            cpu_governor: RadRustDiagStr::from_str(&h.cpu_governor),
+            cpu_epp: RadRustDiagStr::from_str(&h.cpu_epp),
+            cpu_driver: RadRustDiagStr::from_str(&h.cpu_driver),
+            runtime: RadRustDiagStr::from_str(&h.runtime),
+            media: RadRustDiagStr::from_str(&h.media),
+        },
+        cards: card_views.as_ptr(),
+        cards_len: card_views.len(),
+    };
+    f(ctx, &view);
+}
+
+/// Samples point-in-time telemetry for `bdfs[..bdfs_len]` under `root` and passes the slice of
+/// [`RadRustDiagCardSample`] synchronously to `cb(ctx, samples, len)`.
+///
+/// # Safety
+/// `root` and `bdfs` entries must be valid for their declared byte lengths; `cb` must not retain
+/// pointers from `samples` past return.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_diag_sample_cards(
+    root: RadRustDiagStr,
+    bdfs: *const RadRustDiagStr,
+    bdfs_len: usize,
+    cb: Option<extern "C" fn(*mut c_void, *const RadRustDiagCardSample, usize)>,
+    ctx: *mut c_void,
+) {
+    let root_str = root.to_string_lossy();
+    let bdf_owned: Vec<String> = if bdfs.is_null() || bdfs_len == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(bdfs, bdfs_len)
+            .iter()
+            .map(|b| b.to_string_lossy())
+            .collect()
+    };
+    let bdf_refs: Vec<&str> = bdf_owned.iter().map(String::as_str).collect();
+    let samples = sample_cards(&root_str, &bdf_refs);
+    let Some(f) = cb else {
+        return;
+    };
+    let views: Vec<RadRustDiagCardSample> = samples
+        .iter()
+        .map(|s| RadRustDiagCardSample {
+            bdf: RadRustDiagStr::from_str(&s.bdf),
+            edge_mc: s.edge_mc,
+            junction_mc: s.junction_mc,
+            mem_mc: s.mem_mc,
+            power_uw: s.power_uw,
+            perf_level: RadRustDiagStr::from_str(&s.perf_level),
+            sclk_cur: RadRustDiagStr::from_str(&s.sclk_cur),
+            mclk_cur: RadRustDiagStr::from_str(&s.mclk_cur),
+            busy_percent: s.busy_percent,
+        })
+        .collect();
+    f(ctx, views.as_ptr(), views.len());
+}
+
+/// Probes process memlock limit and `io_uring_setup` availability, passing
+/// `(memlock_soft, io_uring)` synchronously to `cb`.
+///
+/// # Safety
+/// `cb` must not retain the `io_uring` slice past return.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_diag_probe_process(
+    cb: Option<extern "C" fn(*mut c_void, i64, RadRustDiagStr)>,
+    ctx: *mut c_void,
+) {
+    let mut h = HostFacts::default();
+    probe_process(&mut h);
+    if let Some(f) = cb {
+        f(ctx, h.memlock_soft, RadRustDiagStr::from_str(&h.io_uring));
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1694,5 +2140,61 @@ pub(crate) mod tests {
         assert!(json.contains("\"bdf\":\"0000:03:00.0\""));
         assert!(json.contains("\"gfx\":\"gfx1201\""));
         assert!(json.contains("\"thp\":{\"enabled\":\"always\""));
+
+        let mut lt_buf = [0 as c_char; 64];
+        let lt_n = unsafe {
+            rad_rust_diag_link_text(
+                RadRustDiagStr::from_str("32.0 GT/s PCIe"),
+                16,
+                lt_buf.as_mut_ptr(),
+                lt_buf.len(),
+            )
+        };
+        assert_eq!(lt_n, "32.0 GT/s x16".len());
+        assert_eq!(
+            unsafe { CStr::from_ptr(lt_buf.as_ptr()) }.to_str().unwrap(),
+            "32.0 GT/s x16"
+        );
+
+        let mut wt_buf = [0 as c_char; 32];
+        let wt_n = unsafe { rad_rust_diag_watts_text(300_000_000, wt_buf.as_mut_ptr(), wt_buf.len()) };
+        assert_eq!(wt_n, "300 W".len());
+        assert_eq!(
+            unsafe { CStr::from_ptr(wt_buf.as_ptr()) }.to_str().unwrap(),
+            "300 W"
+        );
+
+        extern "C" fn collect_cb(ctx: *mut c_void, f: *const RadRustDiagFacts) {
+            let out = unsafe { &mut *(ctx as *mut Option<Facts>) };
+            *out = Some(unsafe { facts_from_c(&*f) });
+        }
+        let mut collected: Option<Facts> = None;
+        let root_str = r.root_str();
+        unsafe {
+            rad_rust_diag_collect(
+                RadRustDiagStr::from_str(&root_str),
+                std::ptr::null(),
+                -1,
+                Some(collect_cb),
+                (&mut collected as *mut Option<Facts>) as *mut c_void,
+            );
+        }
+        let f_c = collected.unwrap();
+        assert_eq!(f_c, collect(&root_str, None));
+
+        extern "C" fn probe_cb(ctx: *mut c_void, memlock: i64, io_uring: RadRustDiagStr) {
+            let out = unsafe { &mut *(ctx as *mut (i64, String)) };
+            out.0 = memlock;
+            out.1 = unsafe { io_uring.to_string_lossy() };
+        }
+        let mut probed = (-1i64, String::new());
+        unsafe {
+            rad_rust_diag_probe_process(
+                Some(probe_cb),
+                (&mut probed as *mut (i64, String)) as *mut c_void,
+            );
+        }
+        assert!(probed.0 == -2 || probed.0 >= 0);
+        assert!(!probed.1.is_empty());
     }
 }

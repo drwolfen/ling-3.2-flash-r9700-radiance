@@ -27,6 +27,16 @@
 #include "r4d_iqr.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+static bool lm_nt_load() {
+    static const bool v = [] {
+        const char* e = std::getenv("RADIANCE_LOGITS_NT_LOAD");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return v;
+}
 
 /* Scale blocks per staging round, by MT = ceil(M / 16) (see lm_wmma_kernel): two at MT <= 2, one
  * from MT = 3, where the wider tile's LDS costs more than the row straddle. */
@@ -90,11 +100,19 @@ __device__ __forceinline__ uint32_t lm_lookup4(uint32_t x, const uint32_t (&tv)[
     return g[0];
 }
 /* Sixteen consecutive codes from column c (a multiple of 16) of a row, as int8 bytes. */
-template <uint32_t TB>
+typedef unsigned lm_u4v_g __attribute__((ext_vector_type(4)));
+typedef __attribute__((address_space(1))) const lm_u4v_g* lm_gu4;
+
+template <uint32_t TB, bool NT = false>
 __device__ __forceinline__ uint4 lm_codes16(const uint8_t* __restrict__ row, uint32_t c,
                                             const uint32_t (&tv)[16]) {
     if constexpr (TB == 0) {
-        return *(const uint4*)(row + c);
+        if constexpr (NT) {
+            const lm_u4v_g v = __builtin_nontemporal_load((lm_gu4)(row + c));
+            return make_uint4(v.x, v.y, v.z, v.w);
+        } else {
+            return *(const uint4*)(row + c);
+        }
     } else {
         /* 2*TB bytes from offset 2*TB*(c/16), read from the dword-aligned window over them */
         constexpr uint32_t ND = (2u * TB + 3u + 3u) / 4u;
@@ -147,7 +165,7 @@ __device__ __forceinline__ float lm_code1(const uint8_t* __restrict__ row, uint3
 //
 // The E4M3 decode is hoisted out of the token loop. The a0/a1 split (even columns, odd columns, per
 // lane, one wave reduction) fixes the summation order; RB changes only which wave owns a row.
-template <uint32_t MT, uint32_t RB, bool SROW, uint32_t TB = 0>
+template <uint32_t MT, uint32_t RB, bool SROW, uint32_t TB = 0, bool NT = false>
 __device__ __forceinline__ void rows_dot_mt(const uint8_t* __restrict__ W,
                                             const uint16_t* __restrict__ S,
                                             const uint16_t* __restrict__ X, uint32_t a_ld,
@@ -190,7 +208,7 @@ __device__ __forceinline__ void rows_dot_mt(const uint8_t* __restrict__ W,
     auto load = [&](uint32_t c) {
 #pragma unroll
         for (uint32_t r = 0; r < RB; ++r) {
-            wn[r] = lm_codes16<TB>(w[r], c, tv);
+            wn[r] = lm_codes16<TB, NT>(w[r], c, tv);
             sn[r] = srow[r][c / kBlock];
         }
         if constexpr (kPre) {
@@ -221,7 +239,7 @@ __device__ __forceinline__ void rows_dot_mt(const uint8_t* __restrict__ W,
         for (uint32_t r = 0; r < RB; ++r) {
             uint4 packed;
             if constexpr (kPre) packed = wc[r];
-            else packed = lm_codes16<TB>(w[r], c, tv);
+            else packed = lm_codes16<TB, NT>(w[r], c, tv);
             const uint32_t* pw = (const uint32_t*)&packed;
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -288,7 +306,7 @@ template <class OT> __device__ __forceinline__ OT mvm_store(float v);
 template <> __device__ __forceinline__ uint16_t mvm_store<uint16_t>(float v) { return f32_to_bf16(v); }
 template <> __device__ __forceinline__ float mvm_store<float>(float v) { return v; }
 
-template <uint32_t MT, bool SROW, class OT, uint32_t RB = 1, uint32_t TB = 0>
+template <uint32_t MT, bool SROW, class OT, uint32_t RB = 1, uint32_t TB = 0, bool NT = false>
 __global__ __launch_bounds__(kDenseThreads) void mvm_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const uint16_t* __restrict__ X, uint32_t a_ld, OT* __restrict__ out, uint32_t c_ld,
@@ -300,7 +318,7 @@ __global__ __launch_bounds__(kDenseThreads) void mvm_kernel(
     for (uint32_t r0 = ((uint32_t)blockIdx.x * kDenseWaves + (uint32_t)wave) * RB; r0 < rows;
          r0 += step) {
         float acc[RB * MT];
-        rows_dot_mt<MT, RB, SROW, TB>(W, S, X, a_ld, r0, rows, cols, w_ld, sc_cols, m_real,
+        rows_dot_mt<MT, RB, SROW, TB, NT>(W, S, X, a_ld, r0, rows, cols, w_ld, sc_cols, m_real,
                                           lane, acc);
         // C is [M][N]: lane 0 writes MT scattered values `c_ld` apart, negligible against the
         // weight read. Rows m >= m_real are padding (M rounded up) and are discarded.
@@ -395,7 +413,7 @@ constexpr uint32_t lm_waves(uint32_t mt, uint32_t fkb) {
 }
 
 // The body; lm_wmma_kernel and its chained form (RadKernelChainFn) wrap it.
-template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0>
+template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0, bool NT = false>
 __device__ __forceinline__ void lm_wmma_body(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ A, uint32_t a_ld,
     float* __restrict__ C, uint32_t c_ld,
@@ -463,7 +481,7 @@ __device__ __forceinline__ void lm_wmma_body(
                 const uint32_t r = u / (kFK / 16u), off = (u % (kFK / 16u)) * 16u;
                 const uint32_t g = base + r;
                 const uint8_t* src = W + (size_t)((g < rows) ? g : (rows - 1u)) * w_ld;
-                *(uint4*)(s_w + (size_t)r * kPitch + off) = lm_codes16<TB>(src, kt + off, tv);
+                *(uint4*)(s_w + (size_t)r * kPitch + off) = lm_codes16<TB, NT>(src, kt + off, tv);
             }
             lds_barrier();
 
@@ -524,16 +542,16 @@ __device__ __forceinline__ void lm_wmma_body(
 #define R4D_LMW_PARAMS const uint8_t* __restrict__ W, const uint16_t* __restrict__ A,           \
     uint32_t a_ld, float* __restrict__ C, uint32_t c_ld, uint32_t rows, uint32_t cols,          \
     uint32_t w_ld, uint32_t m_real
-template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0>
+template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0, bool NT = false>
 __global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB)) void lm_wmma_kernel(
     R4D_LMW_PARAMS) {
-    lm_wmma_body<MT, FKB, MH, TB>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real);
+    lm_wmma_body<MT, FKB, MH, TB, NT>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real);
 }
-template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0>
+template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0, bool NT = false>
 __global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB)) void r4dchain_lm_wmma(
     R4D_LMW_PARAMS) {
     r4d_chain_wait();
-    lm_wmma_body<MT, FKB, MH, TB>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real);
+    lm_wmma_body<MT, FKB, MH, TB, NT>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real);
     r4d_chain_done();
 }
 #undef R4D_LMW_PARAMS
@@ -619,18 +637,23 @@ static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld,
             const uint32_t blocks = std::min<uint32_t>(4096u, (rows + per - 1u) / per);
             const uint16_t* ac = (const uint16_t*)a + (size_t)m0 * a_ld;
             float* cc = (float*)c + (size_t)m0 * c_ld;
-#define R4D_LMW2(MTV, FKV)                                                                  \
-    hipLaunchKernelGGL((chain ? r4dchain_lm_wmma<MTV, FKV, 1, TB>                       \
-                              : lm_wmma_kernel<MTV, FKV, 1, TB>),                        \
-                       dim3(blocks), dim3(kDenseThreads), 0,                                 \
-                       (hipStream_t)stream, (const uint8_t*)wq, ac, (uint32_t)a_ld, cc,      \
+#define R4D_LMW2(MTV, FKV, NTV)                                                             \
+    hipLaunchKernelGGL((chain ? r4dchain_lm_wmma<MTV, FKV, 1, TB, NTV>                      \
+                              : lm_wmma_kernel<MTV, FKV, 1, TB, NTV>),                      \
+                       dim3(blocks), dim3(kDenseThreads), 0,                                \
+                       (hipStream_t)stream, (const uint8_t*)wq, ac, (uint32_t)a_ld, cc,     \
                        (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, (uint32_t)Mc)
-#define R4D_LMW(MTV) do { if (fkb == 2u) R4D_LMW2(MTV, 2); else R4D_LMW2(MTV, 1); } while (0)
+#define R4D_LMW(MTV, NTV)                                                                   \
+    do { if (fkb == 2u) R4D_LMW2(MTV, 2, NTV); else R4D_LMW2(MTV, 1, NTV); } while (0)
+            const bool use_nt_wmma = (TB == 0) && (mt == 1u) && lm_nt_load();
             switch (mt) {
-                case 1:  R4D_LMW(1); break;
-                case 2:  R4D_LMW(2); break;
-                case 3:  R4D_LMW(3); break;
-                default: R4D_LMW(4); break;
+                case 1:
+                    if (use_nt_wmma) R4D_LMW(1, true);
+                    else             R4D_LMW(1, false);
+                    break;
+                case 2:  R4D_LMW(2, false); break;
+                case 3:  R4D_LMW(3, false); break;
+                default: R4D_LMW(4, false); break;
             }
 #undef R4D_LMW
 #undef R4D_LMW2
@@ -640,13 +663,14 @@ static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld,
     }
 
     const uint32_t blocks = std::min<uint32_t>(2048u, (rows + kDenseWaves - 1) / kDenseWaves);
-#define R4D_LGF8(NM)                                                                            \
-    hipLaunchKernelGGL((mvm_kernel<NM, true, float, 1, TB>), dim3(blocks), dim3(kDenseThreads),  \
-                       0, (hipStream_t)stream, (const uint8_t*)wq, (const uint16_t*)nullptr,     \
-                       (const uint16_t*)a, (uint32_t)a_ld, (float*)c, (uint32_t)c_ld,            \
-                       rows, cols, (uint32_t)w_ld, 0u, (uint32_t)M)
-    if (M == 1) R4D_LGF8(1);
-    else        R4D_LGF8(2);
+    const bool use_nt_mvm = (TB == 0) && lm_nt_load();
+#define R4D_LGF8(NM, NTV)                                                                       \
+    hipLaunchKernelGGL((mvm_kernel<NM, true, float, 1, TB, NTV>), dim3(blocks),                 \
+                       dim3(kDenseThreads), 0, (hipStream_t)stream, (const uint8_t*)wq,         \
+                       (const uint16_t*)nullptr, (const uint16_t*)a, (uint32_t)a_ld, (float*)c, \
+                       (uint32_t)c_ld, rows, cols, (uint32_t)w_ld, 0u, (uint32_t)M)
+    if (M == 1) { if (use_nt_mvm) R4D_LGF8(1, true); else R4D_LGF8(1, false); }
+    else        { if (use_nt_mvm) R4D_LGF8(2, true); else R4D_LGF8(2, false); }
 #undef R4D_LGF8
     return hipGetLastError() == hipSuccess ? 0 : -6;
 }

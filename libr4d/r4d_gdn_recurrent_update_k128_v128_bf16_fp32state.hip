@@ -1138,7 +1138,18 @@ static bool ru_anchor() {
 // (6.3 MB at one sequence: ~3% of a step) and loses when nothing survives anyway (50 MB at eight:
 // ~2% slower). The threshold leaves cache room for the streaming weights. Under anchor state the
 // hint nets about -100 us a step; under per-candidate state the flood is ~8x larger.
+// With MoE experts using TH_LOAD_NT, c1's 30 MiB GDN state fits cleanly in gfx1201's 64 MiB
+// MALL; setting RADIANCE_GDN_RU_NT_MB=16 restores the legacy NT cutoff for A/B comparison.
 #define RU_NT_MB 16
+static long ru_nt_bytes() {
+  static const long v = []() -> long {
+    const char* e = std::getenv("RADIANCE_GDN_RU_NT_MB");
+    long mb = RU_NT_MB;
+    if (e && *e) mb = std::atol(e);
+    return mb > 0 ? mb * 1024L * 1024L : -1L;
+  }();
+  return v;
+}
 
 // `oq_i8` picks the folded quantiser's codes: E4M3 (0) or int8 (1); see the kernel's epilogue.
 static int ru_update_launch(
@@ -1202,7 +1213,7 @@ static int ru_update_launch(
   // without it.
   const long slots_written = anc ? 1 : (long)indices_stride;
   const long flood = (long)N * slots_written * state_slot_stride * (sdt ? 2 : 4);
-  const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
+  const bool nt = flood <= ru_nt_bytes();
   // Anchor bounds: six columns are addressed (three anchor, three factor), and the factor block
   // (indices_stride tokens of RU_FSTR) must fit in one head's slice of a slot. Keep these before
   // the staged path, which returns early and is the shipped anchor path.
@@ -1278,7 +1289,7 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
   const int sdt = state_fp16 ? 1 : 0;
   const long slots_written = anc ? 1 : sidx_stride;
   const long flood = (long)N * slots_written * st_slot * (sdt ? 2 : 4);
-  const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
+  const bool nt = flood <= ru_nt_bytes();
   const dim3 grid(N, H, 1), blk(RU_V * 2);
 #define RC_LAUNCH(NTC, ANCC, SDTC, CVC)                                                       \
   do { if (oq_i8 == 3) RC_LAUNCH_NM(4, NTC, ANCC, SDTC, CVC);                                  \
@@ -1328,7 +1339,7 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
   if ((long)RU_TMAX * RU_FSTR > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long flood = (long)N * st_slot * (sdt ? 2 : 4);
-  const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
+  const bool nt = flood <= ru_nt_bytes();
   const dim3 grid(N, H, 1), blk(RU_V * 2);
 #define RT_LAUNCH_CH(NM, NTC, SDTC, CH_)                                                      \
   hipLaunchKernelGGL((r4d_gdn_recurrent_update_kernel<1, NM, 1, NTC, 1, 0, SDTC, 1, CH_, 1>), \

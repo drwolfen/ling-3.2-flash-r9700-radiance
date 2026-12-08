@@ -195,8 +195,10 @@ __global__ void r4d_ar_hc_write_kernel(
     if (drain == 2) __threadfence_system();
     store_sys_rel(&peer_flags[b], s);
     unsigned long long z = 0;
-    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+    while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                               __HIP_MEMORY_SCOPE_SYSTEM), s)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
@@ -282,7 +284,7 @@ __global__ void r4d_ar_gather_hc_write_kernel(
    * barrier, as in moe_gather. */
   if (!INV) {
     for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
-    __syncthreads();
+    r4d_archk_lds_barrier();
     {
       const int lo = row_lo * K, hi = (row_lo + nrow) * K;
       for (int i = tid; i < G.T; i += nt) {
@@ -297,7 +299,7 @@ __global__ void r4d_ar_gather_hc_write_kernel(
         const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
         s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
       }
-    __syncthreads();
+    r4d_archk_lds_barrier();
   }
 
   /* Gather one word per thread per pass; push it and keep it. */
@@ -316,8 +318,10 @@ __global__ void r4d_ar_gather_hc_write_kernel(
     if (drain == 2) __threadfence_system();
     store_sys_rel(&peer_flags[b], s);
     unsigned long long z = 0;
-    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+    while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                               __HIP_MEMORY_SCOPE_SYSTEM), s)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
@@ -630,7 +634,7 @@ __global__ void r4d_ar_hc_write_coded_kernel(
     /* Slot table, as r4d_ar_gather_hc_write_kernel's. */
     const int K = G.top_k;
     for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
-    __syncthreads();
+    r4d_archk_lds_barrier();
     {
       const int lo = row_lo * K, hi = (row_lo + nrow) * K;
       for (int i = tid; i < G.T; i += nt) {
@@ -645,7 +649,7 @@ __global__ void r4d_ar_hc_write_coded_kernel(
         const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
         s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
       }
-    __syncthreads();
+    r4d_archk_lds_barrier();
   }
 
   /* drain 4, tests only (r4d_ar_late_push_pin): the flag ahead of the push and the push ~20 us
@@ -675,8 +679,10 @@ __global__ void r4d_ar_hc_write_coded_kernel(
     if (drain == 2) __threadfence_system();
     if (drain != 4) store_sys_rel(&peer_flags[b], s);
     unsigned long long z = 0;
-    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+    while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                               __HIP_MEMORY_SCOPE_SYSTEM), s)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
@@ -751,7 +757,7 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
   if (MODE == 1) {
     const int K = G.top_k;
     for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
-    __syncthreads();
+    r4d_archk_lds_barrier();
     {
       const int lo = row_lo * K, hi = (row_lo + nrow) * K;
       for (int i = tid; i < G.T; i += nt) {
@@ -766,7 +772,7 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
         const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
         s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
       }
-    __syncthreads();
+    r4d_archk_lds_barrier();
   }
   auto lo_of = [&](int j) { const int x = start + j * ws; return x < end ? x : end; };
 
@@ -940,7 +946,10 @@ __global__ __launch_bounds__(256) void r4d_p2p_copy2d_k(const r4d_u4v* __restric
   for (int r = blockIdx.y; r < height; r += gridDim.y) {
     const r4d_u4v* s = src + (long)r * spitch16;
     r4d_u4v* d = dst + (long)r * dpitch16;
-    for (long c = (long)blockIdx.x * blockDim.x + threadIdx.x; c < wpr; c += cstride) d[c] = s[c];
+    for (long c = (long)blockIdx.x * blockDim.x + threadIdx.x; c < wpr; c += cstride) {
+      const r4d_u4v v = __builtin_nontemporal_load(&s[c]);
+      __builtin_nontemporal_store(v, &d[c]);
+    }
   }
 }
 

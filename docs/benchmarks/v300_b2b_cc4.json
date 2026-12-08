@@ -1,0 +1,322 @@
+{
+ "when": "2026-12-08 20:32:10",
+ "conc": 4,
+ "gen": 1024,
+ "seconds": 45.0,
+ "window": 20,
+ "stalled": false,
+ "seed": null,
+ "t0": 1796758278.9599388,
+ "tok_s_windows": [
+  505.3,
+  523.6
+ ],
+ "engine_windows": [
+  {
+   "tok_s": 495.8,
+   "dec_ms": 16.45,
+   "tok_step": 8.42,
+   "accept": 0.367,
+   "busy": 0.997,
+   "gap_ms": 0.05,
+   "steps_s": 59.5,
+   "mixed": 9
+  },
+  {
+   "tok_s": 532.6,
+   "dec_ms": 16.11,
+   "tok_step": 8.75,
+   "accept": 0.395,
+   "busy": 0.999,
+   "gap_ms": 0.01,
+   "steps_s": 61.3,
+   "mixed": 9
+  }
+ ],
+ "requests": [
+  {
+   "t0": 1796758278.96,
+   "t1": 1796758286.3,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 9
+  },
+  {
+   "t0": 1796758278.97,
+   "t1": 1796758287.12,
+   "tokens": 1024,
+   "err": null,
+   "stream": 1,
+   "topic": 8
+  },
+  {
+   "t0": 1796758278.97,
+   "t1": 1796758287.32,
+   "tokens": 1024,
+   "err": null,
+   "stream": 3,
+   "topic": 4
+  },
+  {
+   "t0": 1796758278.97,
+   "t1": 1796758287.78,
+   "tokens": 1024,
+   "err": null,
+   "stream": 2,
+   "topic": 5
+  },
+  {
+   "t0": 1796758286.3,
+   "t1": 1796758294.36,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 3
+  },
+  {
+   "t0": 1796758287.12,
+   "t1": 1796758295.32,
+   "tokens": 1024,
+   "err": null,
+   "stream": 1,
+   "topic": 7
+  },
+  {
+   "t0": 1796758287.32,
+   "t1": 1796758295.65,
+   "tokens": 1024,
+   "err": null,
+   "stream": 3,
+   "topic": 8
+  },
+  {
+   "t0": 1796758287.78,
+   "t1": 1796758296.72,
+   "tokens": 1024,
+   "err": null,
+   "stream": 2,
+   "topic": 1
+  },
+  {
+   "t0": 1796758294.36,
+   "t1": 1796758301.64,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 6
+  },
+  {
+   "t0": 1796758296.72,
+   "t1": 1796758302.58,
+   "tokens": 1024,
+   "err": null,
+   "stream": 2,
+   "topic": 9
+  },
+  {
+   "t0": 1796758295.32,
+   "t1": 1796758303.16,
+   "tokens": 1024,
+   "err": null,
+   "stream": 1,
+   "topic": 8
+  },
+  {
+   "t0": 1796758295.65,
+   "t1": 1796758304.13,
+   "tokens": 1024,
+   "err": null,
+   "stream": 3,
+   "topic": 5
+  },
+  {
+   "t0": 1796758301.64,
+   "t1": 1796758308.94,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 3
+  },
+  {
+   "t0": 1796758302.58,
+   "t1": 1796758311.01,
+   "tokens": 1024,
+   "err": null,
+   "stream": 2,
+   "topic": 7
+  },
+  {
+   "t0": 1796758303.16,
+   "t1": 1796758311.68,
+   "tokens": 1024,
+   "err": null,
+   "stream": 1,
+   "topic": 4
+  },
+  {
+   "t0": 1796758304.13,
+   "t1": 1796758312.0,
+   "tokens": 1024,
+   "err": null,
+   "stream": 3,
+   "topic": 8
+  },
+  {
+   "t0": 1796758308.94,
+   "t1": 1796758316.61,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 3
+  },
+  {
+   "t0": 1796758311.01,
+   "t1": 1796758318.12,
+   "tokens": 1024,
+   "err": null,
+   "stream": 2,
+   "topic": 9
+  },
+  {
+   "t0": 1796758311.68,
+   "t1": 1796758319.51,
+   "tokens": 1024,
+   "err": null,
+   "stream": 1,
+   "topic": 6
+  },
+  {
+   "t0": 1796758312.0,
+   "t1": 1796758321.08,
+   "tokens": 1024,
+   "err": null,
+   "stream": 3,
+   "topic": 4
+  },
+  {
+   "t0": 1796758316.61,
+   "t1": 1796758324.42,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 8
+  },
+  {
+   "t0": 1796758318.12,
+   "t1": 1796758326.65,
+   "tokens": 1024,
+   "err": null,
+   "stream": 2,
+   "topic": 2
+  },
+  {
+   "t0": 1796758319.51,
+   "t1": 1796758327.88,
+   "tokens": 1024,
+   "err": null,
+   "stream": 1,
+   "topic": 5
+  },
+  {
+   "t0": 1796758321.08,
+   "t1": 1796758328.8,
+   "tokens": 1024,
+   "err": null,
+   "stream": 3,
+   "topic": 5
+  },
+  {
+   "t0": 1796758324.42,
+   "t1": 1796758330.32,
+   "tokens": 1024,
+   "err": null,
+   "stream": 0,
+   "topic": 5
+  }
+ ],
+ "settings": {
+  "0000:1a:00.0": {
+   "cap": 235,
+   "cap_max": 330,
+   "cap_default": 300,
+   "vddgfx_offset_mv": -70,
+   "fan_target": 85,
+   "dev": "/sys/class/drm/card1/device",
+   "hwmon": "/sys/class/drm/card1/device/hwmon/hwmon6"
+  },
+  "0000:3d:00.0": {
+   "cap": 235,
+   "cap_max": 330,
+   "cap_default": 300,
+   "vddgfx_offset_mv": -70,
+   "fan_target": 85,
+   "dev": "/sys/class/drm/card2/device",
+   "hwmon": "/sys/class/drm/card2/device/hwmon/hwmon7"
+  }
+ },
+ "cards": {
+  "0000:1a:00.0": {
+   "samples": 449,
+   "clk_p10": 3329,
+   "clk_p50": 3361,
+   "clk_p90": 3391,
+   "W_p50": 233,
+   "W_max": 260,
+   "hot_max": 93,
+   "mem_max": 74,
+   "vrgfx_max": 62,
+   "fan_max": 3023,
+   "mv_p50": 1060,
+   "flags": {
+    "PPT0": {
+     "share": 0.989,
+     "clk_on": 3361,
+     "clk_off": 3234,
+     "idle_share": 0.0,
+     "status": "binding",
+     "binding": true
+    },
+    "TEMP_HOTSPOT": {
+     "share": 0.998,
+     "clk_on": 3360,
+     "clk_off": 3374,
+     "idle_share": 1.0,
+     "status": "idle",
+     "binding": false
+    }
+   }
+  },
+  "0000:3d:00.0": {
+   "samples": 448,
+   "clk_p10": 3380,
+   "clk_p50": 3418,
+   "clk_p90": 3455,
+   "W_p50": 232,
+   "W_max": 252,
+   "hot_max": 100,
+   "mem_max": 80,
+   "vrgfx_max": 65,
+   "fan_max": 3872,
+   "mv_p50": 1080,
+   "flags": {
+    "PPT0": {
+     "share": 0.969,
+     "clk_on": 3419,
+     "clk_off": 3330,
+     "idle_share": 0.0,
+     "status": "binding",
+     "binding": true
+    },
+    "TEMP_HOTSPOT": {
+     "share": 0.998,
+     "clk_on": 3418,
+     "clk_off": 3522,
+     "idle_share": 0.94,
+     "status": "idle",
+     "binding": false
+    }
+   }
+  }
+ }
+}

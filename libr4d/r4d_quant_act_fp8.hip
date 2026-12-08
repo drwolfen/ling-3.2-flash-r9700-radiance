@@ -144,9 +144,9 @@ __device__ __forceinline__ void quant_act_fp8_g32_body(
             v[j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
             m = fmaxf(m, fabsf(v[j]));
         }
-        m = fmaxf(m, __shfl_xor(m, 4, 32));
-        m = fmaxf(m, __shfl_xor(m, 2, 32));
-        m = fmaxf(m, __shfl_xor(m, 1, 32));
+        m = fmaxf(m, r4d_xor_lane<4>(m));
+        m = fmaxf(m, r4d_xor_lane<2>(m));
+        m = fmaxf(m, r4d_xor_lane<1>(m));
         const float sc = m > 0.0f
             ? (UE8M0 ? ue8m0_ceil(m * (1.0f / 448.0f)) : m * (1.0f / 448.0f))
             : 1.0f;

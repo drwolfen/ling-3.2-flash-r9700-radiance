@@ -539,6 +539,26 @@ pub fn fwht_inplace(v: &mut [f32]) {
     fwht_inplace_scalar(v);
 }
 
+/// C ABI wrapper for [`codes_row`].
+///
+/// # Safety
+/// `row` must point to at least `row_bytes` readable bytes, and `out` must point to `n` writable `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_codes_row(
+    row: *const u8,
+    row_bytes: usize,
+    dtype: u32,
+    n: usize,
+    out: *mut f32,
+) {
+    if row.is_null() || out.is_null() || n == 0 || row_bytes == 0 {
+        return;
+    }
+    let r = std::slice::from_raw_parts(row, row_bytes);
+    let o = std::slice::from_raw_parts_mut(out, n);
+    codes_row(r, dtype, n, o);
+}
+
 /// C ABI wrapper for [`fwht_inplace`].
 ///
 /// # Safety

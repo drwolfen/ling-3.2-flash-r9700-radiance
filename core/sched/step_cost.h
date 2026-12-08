@@ -1,20 +1,11 @@
 /* step_cost.h -- a decode step's wall time as a function of its query rows, measured online.
  *
- * A decode step's cost moves with the rows it carries (each sequence's verified token and its
- * drafts): the routed experts and every other weight read per row. Both speculation policies
- * weigh a draft's expected yield against that cost (lookup.h, draft.h), and both need the cost of
- * row counts they have not run yet. So step times are kept by row count: a timed count is its
- * mean; one between two timed counts lies on the line between them; one outside them is the
- * nearest timed count scaled by a prior shape, 1 + row_cost (R - 1); with nothing timed it is
- * that shape itself, unitless. Only ratios of costs are used.
- *
- * Row counts move by themselves as sequences come and go, so a policy holding one window still
- * times its neighbours' row counts without ever trying them.
+ * Backed by crates/rad-sched/src/step_cost.rs.
  */
 #pragma once
-#include <cmath>
+#include "sched_rust_ffi.h"
+
 #include <cstdint>
-#include <cstdlib>
 
 namespace rad {
 
@@ -33,72 +24,51 @@ public:
     enum { kExact = 128, kBand = 32, kKeys = 160 };
 
     /* `row_cost` is the prior shape's slope: the share of a one-row step each further row adds. */
-    explicit StepCost(double row_cost = 0.0) : row_cost_(row_cost) {}
+    explicit StepCost(double row_cost = 0.0) : rust_(rad_rust_step_cost_new(row_cost)) {}
+    ~StepCost() {
+        if (rust_) rad_rust_step_cost_free(rust_);
+    }
+    StepCost(const StepCost& o) : rust_(o.rust_ ? rad_rust_step_cost_clone(o.rust_) : nullptr) {}
+    StepCost& operator=(const StepCost& o) {
+        if (this != &o) {
+            RadRustStepCost* next = o.rust_ ? rad_rust_step_cost_clone(o.rust_) : nullptr;
+            if (rust_) rad_rust_step_cost_free(rust_);
+            rust_ = next;
+        }
+        return *this;
+    }
+    StepCost(StepCost&& o) noexcept : rust_(o.rust_) { o.rust_ = nullptr; }
+    StepCost& operator=(StepCost&& o) noexcept {
+        if (this != &o) {
+            if (rust_) rad_rust_step_cost_free(rust_);
+            rust_ = o.rust_;
+            o.rust_ = nullptr;
+        }
+        return *this;
+    }
 
     /* Forgets every sample and takes a slope. */
     void reset(double row_cost) {
-        row_cost_ = row_cost;
-        for (int k = 0; k < kKeys; ++k) { r_[k] = 0.0; ms_[k] = 0.0; n_[k] = 0; }
+        if (!rust_) rust_ = rad_rust_step_cost_new(row_cost);
+        else rad_rust_step_cost_reset(rust_, row_cost);
     }
 
     /* A step of `rows` query rows took `ms`. Nonsense is not a sample. */
     void sample(int64_t rows, double ms) {
-        if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
-        static const bool rec_v2 = [] {
-            const char* e = std::getenv("RADIANCE_SPEC_RECOVERY_V2");
-            return e && e[0] == '1';
-        }();
-        const int k = key(rows);
-        double&  m = ms_[k];
-        double&  r = r_[k];
-        int64_t& n = n_[k];
-        if (rec_v2 && n >= 1 && n < kClipAfter && ms > 1.5 * m) ms = 1.5 * m;
-        if (n >= kClipAfter && ms > kOutlier * m) ms = kOutlier * m;
-        double w = std::fmax(1.0 - std::exp2(-1.0 / kHalfLife), 1.0 / (double)(n + 1));
-        if (rec_v2 && n >= kClipAfter && ms < 0.9 * m) w = std::fmax(0.30, w);
-        m = n ? m + w * (ms - m) : ms;
-        r = n ? r + w * ((double)rows - r) : (double)rows;
-        ++n;
+        if (rust_) rad_rust_step_cost_sample(rust_, rows, ms);
     }
 
     /* The expected wall time of a step of `rows` rows: ms once anything is timed, else the
      * unitless prior. */
-    double cost(int64_t rows) const {
-        if (rows < 1) rows = 1;
-        const double R = (double)rows;
-        /* The timed keys either side, by the mean rows of their samples (monotone in the key). */
-        int lo = -1, hi = -1;
-        for (int k = 0; k < kKeys; ++k) {
-            if (n_[k] <= 0) continue;
-            if (r_[k] <= R) lo = k;
-            if (r_[k] >= R && hi < 0) hi = k;
-        }
-        if (lo >= 0 && hi >= 0) {
-            const double r0 = r_[lo], r1 = r_[hi];
-            if (lo == hi || r1 <= r0) return ms_[lo];
-            return ms_[lo] + (ms_[hi] - ms_[lo]) * (R - r0) / (r1 - r0);
-        }
-        if (lo >= 0) return ms_[lo] * prior(R) / prior(r_[lo]);
-        if (hi >= 0) return ms_[hi] * prior(R) / prior(r_[hi]);
-        return prior(R);
-    }
+    double cost(int64_t rows) const { return rust_ ? rad_rust_step_cost_cost(rust_, rows) : 0.0; }
 
     /* Samples behind a row count's key: for tests and logs. */
-    int64_t samples(int64_t rows) const { return n_[key(rows)]; }
+    int64_t samples(int64_t rows) const {
+        return rust_ ? rad_rust_step_cost_samples(rust_, rows) : 0;
+    }
 
 private:
-    double  row_cost_ = 0.0;
-    double  r_[kKeys] = {};     /* mean rows of the samples in each key */
-    double  ms_[kKeys] = {};
-    int64_t n_[kKeys] = {};
-
-    static int key(int64_t rows) {
-        if (rows < 1) rows = 1;
-        if (rows <= kExact) return (int)(rows - 1);
-        const int64_t k = kExact + (rows - kExact - 1) / kBand;
-        return (int)(k < kKeys ? k : kKeys - 1);
-    }
-    double prior(double rows) const { return 1.0 + row_cost_ * (rows - 1.0); }
+    RadRustStepCost* rust_ = nullptr;
 };
 
 }  /* namespace rad */

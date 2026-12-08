@@ -1,10 +1,9 @@
 /* encoding.cpp -- decoding a weight encoding to f32 and cutting its planes. See encoding.h, and
  * abi/rad_encoding.h for what each plane means. */
 #include "encoding.h"
+#include "format_rust_ffi.h"
 #include "rad_plugin.h"
-#ifdef RAD_WITH_RUST
 #include "rad_rust_ffi.h"
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -30,17 +29,7 @@ void enc_view(const RadEncoding& e, int64_t rows, int64_t cols, const void* cons
 }
 
 void fwht_inplace(float* v, int64_t n) {
-#ifdef RAD_WITH_RUST
     rad_rust_fwht_inplace_f32(v, n);
-#else
-    for (int64_t h = 1; h < n; h <<= 1)
-        for (int64_t i = 0; i < n; i += h << 1)
-            for (int64_t j = i; j < i + h; ++j) {
-                const float a = v[j], b = v[j + h];
-                v[j] = a + b;
-                v[j + h] = a - b;
-            }
-#endif
 }
 
 std::string enc_name(const RadEncoding& e) {
@@ -71,33 +60,11 @@ struct Rd {
     }
 };
 
-/* Row `r` of a code plane as f32, its dtype resolved once for the row rather than per element.
- * The values are rad_load_f32's: the same nibble order, the same sign extension. */
+/* Row `r` of a code plane as f32, its dtype resolved once for the row rather than per element. */
 void codes_row(const Rd& p, int64_t r, int64_t n, float* out) {
+    if (n <= 0 || p.v->row_bytes <= 0) return;
     const uint8_t* b = (const uint8_t*)p.v->data + r * p.v->row_bytes;
-    switch (p.d->dtype) {
-        case RAD_I4:
-            for (int64_t i = 0; i < n; ++i) {
-                const int c = (b[i >> 1] >> ((i & 1) * 4)) & 15;
-                out[i] = (float)((c ^ 8) - 8);
-            }
-            return;
-        case RAD_U4:
-            for (int64_t i = 0; i < n; ++i) out[i] = (float)((b[i >> 1] >> ((i & 1) * 4)) & 15);
-            return;
-        case RAD_I8:
-            for (int64_t i = 0; i < n; ++i) out[i] = (float)(int8_t)b[i];
-            return;
-        case RAD_U8:
-            for (int64_t i = 0; i < n; ++i) out[i] = (float)b[i];
-            return;
-        case RAD_F8E4M3:
-            for (int64_t i = 0; i < n; ++i) out[i] = rad_fp8e4m3_to_f32(b[i]);
-            return;
-        default:
-            for (int64_t i = 0; i < n; ++i) out[i] = rad_load_f32(b, p.d->dtype, i);
-            return;
-    }
+    rad_rust_codes_row(b, (size_t)p.v->row_bytes, p.d->dtype, (size_t)n, out);
 }
 
 Rd plane(const EncodedView& v, int idx) {

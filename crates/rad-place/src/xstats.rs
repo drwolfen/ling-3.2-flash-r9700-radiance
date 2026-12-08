@@ -1046,6 +1046,30 @@ pub unsafe extern "C" fn rad_rust_xs_map_build(
     xs_map_build(&ids, nm, n_trunk, map)
 }
 
+/// Returns mapped rank count.
+///
+/// # Safety
+/// `m` must be null or a valid `XsMap` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_xs_map_n_rank(m: *const c_void) -> i32 {
+    if m.is_null() {
+        return 0;
+    }
+    unsafe { &*m.cast::<XsMap>() }.n_rank
+}
+
+/// Returns mapped trunk layer count.
+///
+/// # Safety
+/// `m` must be null or a valid `XsMap` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_xs_map_n_trunk(m: *const c_void) -> i32 {
+    if m.is_null() {
+        return 0;
+    }
+    unsafe { &*m.cast::<XsMap>() }.n_trunk
+}
+
 /// Returns mapped layer count.
 ///
 /// # Safety
@@ -1056,6 +1080,36 @@ pub unsafe extern "C" fn rad_rust_xs_map_n_layer(m: *const c_void) -> i32 {
         return 0;
     }
     unsafe { &*m.cast::<XsMap>() }.n_layer
+}
+
+/// Copies the mapping strategy string for `layer` into `out` (NUL-terminated) and returns its
+/// full byte length (excluding NUL).
+///
+/// # Safety
+/// `m` must be null or a valid `XsMap` pointer; `out` must be valid for `cap` bytes when `cap > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_xs_map_how(
+    m: *const c_void,
+    layer: i32,
+    out: *mut c_char,
+    cap: usize,
+) -> usize {
+    if m.is_null() || layer < 0 {
+        if !out.is_null() && cap > 0 {
+            unsafe { *out = 0 };
+        }
+        return 0;
+    }
+    let map = unsafe { &*m.cast::<XsMap>() };
+    let s = map.how.get(layer as usize).map(String::as_str).unwrap_or("");
+    let bytes = s.as_bytes();
+    if !out.is_null() && cap > 0 {
+        let copy_len = bytes.len().min(cap - 1);
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.cast::<u8>(), cap) };
+        dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        dst[copy_len] = 0;
+    }
+    bytes.len()
 }
 
 /// Returns mapped expert count for `layer`.
@@ -1348,6 +1402,319 @@ pub unsafe extern "C" fn rad_rust_xs_stats_json(
     } else {
         RAD_OK
     }
+}
+
+/// Re-initializes an existing `XsTally` handle in place.
+///
+/// # Safety
+/// `t` must be a valid `XsTally` handle and `map` a valid `XsMap` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_xs_tally_init(t: *const c_void, map: *const c_void, rank: i32) {
+    if t.is_null() || map.is_null() || rank < 0 {
+        return;
+    }
+    let m = unsafe { &*map.cast::<XsMap>() };
+    unsafe { &*t.cast::<XsTally>() }.init(m, rank as usize);
+}
+
+/// Records cumulative route ring drops on an `XsTally` handle.
+///
+/// # Safety
+/// `t` must be a valid `XsTally` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_xs_tally_note_dropped(t: *const c_void, n: u64) {
+    if t.is_null() {
+        return;
+    }
+    unsafe { &*t.cast::<XsTally>() }.note_dropped(n);
+}
+
+/// Returns a borrowed `XsTally` pointer for `rank` from `ExpertStats`, or null if `rank`
+/// counts no experts. The pointer remains valid while `xs` is alive and not re-initialized.
+///
+/// # Safety
+/// `xs` must be a valid `ExpertStats` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_xs_stats_tally(xs: *const c_void, rank: i32) -> *const c_void {
+    if xs.is_null() || rank < 0 {
+        return std::ptr::null();
+    }
+    unsafe { &*xs.cast::<ExpertStats>() }
+        .tally(rank as usize)
+        .map_or(std::ptr::null(), |arc| {
+            std::sync::Arc::as_ptr(arc).cast::<c_void>()
+        })
+}
+
+/// C-ABI flat wire view of `XsSnapshot`.
+#[repr(C)]
+pub struct RadRustXsSnapWire {
+    pub model: *const c_char,
+    pub arch: *const c_char,
+    pub container: *const c_char,
+    pub tp: i32,
+    pub n_layer: i32,
+    pub n_trunk: i32,
+    pub n_expert: i32,
+    pub layer_experts: *const i32,
+    pub top_k: *const i32,
+    pub how: *const *const c_char,
+    pub steps: [u64; XS_KINDS],
+    pub tokens: [u64; XS_KINDS],
+    pub mixed_decode_tokens: u64,
+    pub draft_passes: u64,
+    pub draft_rows: u64,
+    pub histograms: *const u64,
+    pub passes: *const u64,
+    pub obs_tokens: *const u64,
+    pub selections: *const u64,
+    pub counts_flat: *const u64,
+    pub counts_flat_len: usize,
+    pub rank_credited: *const u64,
+    pub rank_unmapped: *const u64,
+    pub rank_unclassified: *const u64,
+    pub rank_dropped: *const u64,
+    pub uptime_s: f64,
+    pub written_unix: i64,
+    pub final_: bool,
+}
+
+unsafe fn wire_to_snapshot(w: &RadRustXsSnapWire) -> XsSnapshot {
+    let mut s = XsSnapshot {
+        model: unsafe { cstr_to_string(w.model) },
+        arch: unsafe { cstr_to_string(w.arch) },
+        container: unsafe { cstr_to_string(w.container) },
+        tp: w.tp,
+        n_layer: w.n_layer,
+        n_trunk: w.n_trunk,
+        n_expert: w.n_expert,
+        steps: w.steps,
+        tokens: w.tokens,
+        mixed_decode_tokens: w.mixed_decode_tokens,
+        draft_passes: w.draft_passes,
+        draft_rows: w.draft_rows,
+        uptime_s: w.uptime_s,
+        written_unix: w.written_unix,
+        final_: w.final_,
+        ..XsSnapshot::default()
+    };
+    let nl = w.n_layer.max(0) as usize;
+    let nr = w.tp.max(0) as usize;
+    s.layer_experts = if nl > 0 && !w.layer_experts.is_null() {
+        unsafe { std::slice::from_raw_parts(w.layer_experts, nl) }.to_vec()
+    } else {
+        vec![0; nl]
+    };
+    s.top_k = if nl > 0 && !w.top_k.is_null() {
+        unsafe { std::slice::from_raw_parts(w.top_k, nl) }.to_vec()
+    } else {
+        vec![0; nl]
+    };
+    s.how = if nl > 0 && !w.how.is_null() {
+        let ptrs = unsafe { std::slice::from_raw_parts(w.how, nl) };
+        ptrs.iter().map(|&p| unsafe { cstr_to_string(p) }).collect()
+    } else {
+        vec![String::new(); nl]
+    };
+    let read_per_layer = |ptr: *const u64| -> [Vec<u64>; XS_KINDS] {
+        if nl == 0 || ptr.is_null() {
+            return std::array::from_fn(|_| vec![0; nl]);
+        }
+        let all = unsafe { std::slice::from_raw_parts(ptr, XS_KINDS * nl) };
+        std::array::from_fn(|k| all[k * nl..(k + 1) * nl].to_vec())
+    };
+    s.histograms = read_per_layer(w.histograms);
+    s.passes = read_per_layer(w.passes);
+    s.obs_tokens = read_per_layer(w.obs_tokens);
+    s.selections = read_per_layer(w.selections);
+
+    let flat = if w.counts_flat_len > 0 && !w.counts_flat.is_null() {
+        unsafe { std::slice::from_raw_parts(w.counts_flat, w.counts_flat_len) }
+    } else {
+        &[]
+    };
+    let mut cur = 0usize;
+    for k in 0..XS_KINDS {
+        s.counts[k] = Vec::with_capacity(nl);
+        for l in 0..nl {
+            let len = s.layer_experts[l].max(0) as usize;
+            let end = cur.saturating_add(len);
+            if end <= flat.len() {
+                s.counts[k].push(flat[cur..end].to_vec());
+            } else {
+                s.counts[k].push(vec![0; len]);
+            }
+            cur = end;
+        }
+    }
+
+    let read_rank = |ptr: *const u64| -> Vec<u64> {
+        if nr > 0 && !ptr.is_null() {
+            unsafe { std::slice::from_raw_parts(ptr, nr) }.to_vec()
+        } else {
+            vec![0; nr]
+        }
+    };
+    s.rank_credited = read_rank(w.rank_credited);
+    s.rank_unmapped = read_rank(w.rank_unmapped);
+    s.rank_unclassified = read_rank(w.rank_unclassified);
+    s.rank_dropped = read_rank(w.rank_dropped);
+    s
+}
+
+unsafe fn export_snapshot_wire(
+    s: &XsSnapshot,
+    cb: extern "C" fn(*mut c_void, *const RadRustXsSnapWire),
+    ctx: *mut c_void,
+) {
+    let nl = s.n_layer.max(0) as usize;
+    let nr = s.tp.max(0) as usize;
+    let c_model = std::ffi::CString::new(s.model.as_str()).unwrap_or_default();
+    let c_arch = std::ffi::CString::new(s.arch.as_str()).unwrap_or_default();
+    let c_cont = std::ffi::CString::new(s.container.as_str()).unwrap_or_default();
+    let c_how: Vec<std::ffi::CString> = s
+        .how
+        .iter()
+        .map(|h| std::ffi::CString::new(h.as_str()).unwrap_or_default())
+        .collect();
+    let c_how_ptrs: Vec<*const c_char> = c_how.iter().map(|c| c.as_ptr()).collect();
+
+    let flatten_per_layer = |arr: &[Vec<u64>; XS_KINDS]| -> Vec<u64> {
+        let mut out = Vec::with_capacity(XS_KINDS * nl);
+        for v in arr {
+            for l in 0..nl {
+                out.push(v.get(l).copied().unwrap_or(0));
+            }
+        }
+        out
+    };
+    let hist = flatten_per_layer(&s.histograms);
+    let pass = flatten_per_layer(&s.passes);
+    let obs = flatten_per_layer(&s.obs_tokens);
+    let sel = flatten_per_layer(&s.selections);
+
+    let mut counts_flat = Vec::new();
+    for k in 0..XS_KINDS {
+        for l in 0..nl {
+            let need = s.layer_experts.get(l).copied().unwrap_or(0).max(0) as usize;
+            if let Some(row) = s.counts[k].get(l) {
+                let copy_n = row.len().min(need);
+                counts_flat.extend_from_slice(&row[..copy_n]);
+                if copy_n < need {
+                    counts_flat.resize(counts_flat.len() + (need - copy_n), 0);
+                }
+            } else {
+                counts_flat.resize(counts_flat.len() + need, 0);
+            }
+        }
+    }
+
+    let mut layer_experts = s.layer_experts.clone();
+    layer_experts.resize(nl, 0);
+    let mut top_k = s.top_k.clone();
+    top_k.resize(nl, 0);
+    let mut rank_credited = s.rank_credited.clone();
+    rank_credited.resize(nr, 0);
+    let mut rank_unmapped = s.rank_unmapped.clone();
+    rank_unmapped.resize(nr, 0);
+    let mut rank_unclassified = s.rank_unclassified.clone();
+    rank_unclassified.resize(nr, 0);
+    let mut rank_dropped = s.rank_dropped.clone();
+    rank_dropped.resize(nr, 0);
+
+    let wire = RadRustXsSnapWire {
+        model: c_model.as_ptr(),
+        arch: c_arch.as_ptr(),
+        container: c_cont.as_ptr(),
+        tp: s.tp,
+        n_layer: s.n_layer,
+        n_trunk: s.n_trunk,
+        n_expert: s.n_expert,
+        layer_experts: layer_experts.as_ptr(),
+        top_k: top_k.as_ptr(),
+        how: c_how_ptrs.as_ptr(),
+        steps: s.steps,
+        tokens: s.tokens,
+        mixed_decode_tokens: s.mixed_decode_tokens,
+        draft_passes: s.draft_passes,
+        draft_rows: s.draft_rows,
+        histograms: hist.as_ptr(),
+        passes: pass.as_ptr(),
+        obs_tokens: obs.as_ptr(),
+        selections: sel.as_ptr(),
+        counts_flat: counts_flat.as_ptr(),
+        counts_flat_len: counts_flat.len(),
+        rank_credited: rank_credited.as_ptr(),
+        rank_unmapped: rank_unmapped.as_ptr(),
+        rank_unclassified: rank_unclassified.as_ptr(),
+        rank_dropped: rank_dropped.as_ptr(),
+        uptime_s: s.uptime_s,
+        written_unix: s.written_unix,
+        final_: s.final_,
+    };
+    cb(ctx, &wire);
+}
+
+/// Renders JSON from a C++ `RadRustXsSnapWire` via `cb(ctx, ptr, len)`.
+///
+/// # Safety
+/// `w` must point to a valid `RadRustXsSnapWire`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_xs_json_from_wire(
+    w: *const RadRustXsSnapWire,
+    cb: extern "C" fn(*mut c_void, *const u8, usize),
+    ctx: *mut c_void,
+) {
+    if w.is_null() {
+        return;
+    }
+    let snap = unsafe { wire_to_snapshot(&*w) };
+    let json = xs_json(&snap);
+    cb(ctx, json.as_ptr(), json.len());
+}
+
+/// Snapshots an `ExpertStats` handle and exports the result via `cb(ctx, wire)`.
+///
+/// # Safety
+/// `xs` must be a valid `ExpertStats` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_xs_stats_snapshot_wire(
+    xs: *const c_void,
+    cb: extern "C" fn(*mut c_void, *const RadRustXsSnapWire),
+    ctx: *mut c_void,
+) {
+    if xs.is_null() {
+        return;
+    }
+    let snap = unsafe { &*xs.cast::<ExpertStats>() }.snapshot();
+    unsafe { export_snapshot_wire(&snap, cb, ctx) };
+}
+
+/// Merges a standalone `XsTally` into a `RadRustXsSnapWire` and returns the updated wire via `cb`.
+///
+/// # Safety
+/// `t` and `w` must be valid; `token_rank` must point to `n_token_rank` elements when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_xs_tally_snapshot_into_wire(
+    t: *const c_void,
+    w: *const RadRustXsSnapWire,
+    token_rank: *const i32,
+    n_token_rank: usize,
+    issued: bool,
+    cb: extern "C" fn(*mut c_void, *const RadRustXsSnapWire),
+    ctx: *mut c_void,
+) {
+    if t.is_null() || w.is_null() {
+        return;
+    }
+    let mut snap = unsafe { wire_to_snapshot(&*w) };
+    let tr = if n_token_rank > 0 && !token_rank.is_null() {
+        unsafe { std::slice::from_raw_parts(token_rank, n_token_rank) }
+    } else {
+        &[]
+    };
+    unsafe { &*t.cast::<XsTally>() }.snapshot_into(&mut snap, tr, issued);
+    unsafe { export_snapshot_wire(&snap, cb, ctx) };
 }
 
 #[cfg(test)]

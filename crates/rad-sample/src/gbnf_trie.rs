@@ -822,16 +822,14 @@ pub unsafe extern "C" fn rad_rust_gbnf_vocab_free(vx: *mut GbnfVocabIndex) {
 /// - `vx` must be a valid mutable pointer to [`GbnfVocabIndex`].
 /// - If `n_tokens > 0`, `pieces` must be valid for `n_tokens` pointers, and each
 ///   `pieces[i]` valid for `piece_lens[i]` bytes (or NUL-terminated if `piece_lens` is null).
-#[no_mangle]
-pub unsafe extern "C" fn rad_rust_gbnf_vocab_build(
-    vx: *mut GbnfVocabIndex,
+pub(crate) unsafe fn build_vocab_index_raw(
     n_tokens: i32,
     pieces: *const *const u8,
     piece_lens: *const usize,
     is_eog: *const u8,
-) -> i32 {
-    if vx.is_null() || n_tokens < 0 || (n_tokens > 0 && pieces.is_null()) {
-        return RAD_E_INVAL;
+) -> Result<GbnfVocabIndex, i32> {
+    if n_tokens < 0 || (n_tokens > 0 && pieces.is_null()) {
+        return Err(RAD_E_INVAL);
     }
     let n = n_tokens as usize;
     let mut slices: Vec<&[u8]> = Vec::with_capacity(n);
@@ -860,8 +858,27 @@ pub unsafe extern "C" fn rad_rust_gbnf_vocab_build(
         pieces: &slices,
         eog: &eog_slice,
     };
-    *vx = GbnfVocabIndex::build(&vocab);
-    RAD_OK
+    Ok(GbnfVocabIndex::build(&vocab))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_gbnf_vocab_build(
+    vx: *mut GbnfVocabIndex,
+    n_tokens: i32,
+    pieces: *const *const u8,
+    piece_lens: *const usize,
+    is_eog: *const u8,
+) -> i32 {
+    if vx.is_null() {
+        return RAD_E_INVAL;
+    }
+    match build_vocab_index_raw(n_tokens, pieces, piece_lens, is_eog) {
+        Ok(built) => {
+            *vx = built;
+            RAD_OK
+        }
+        Err(rc) => rc,
+    }
 }
 
 /// Populates `out` with build timing and size stats for `vx`.
@@ -970,6 +987,41 @@ pub unsafe extern "C" fn rad_rust_decode_utf8(
         std::ptr::copy_nonoverlapping(cps.as_ptr(), out_cps, cps.len());
     }
     RAD_OK
+}
+
+/// Decodes one UTF-8 code point from NUL-terminated `src`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_decode_utf8_one(
+    src: *const c_char,
+    out_cp: *mut u32,
+    out_used: *mut usize,
+    err_buf: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if src.is_null() {
+        return RAD_E_INVAL;
+    }
+    let bytes = CStr::from_ptr(src).to_bytes();
+    match decode_utf8_one(bytes) {
+        Ok((cp, used)) => {
+            if !out_cp.is_null() {
+                *out_cp = cp;
+            }
+            if !out_used.is_null() {
+                *out_used = used;
+            }
+            RAD_OK
+        }
+        Err(msg) => {
+            if !err_buf.is_null() && err_cap > 0 {
+                let b = msg.as_bytes();
+                let n = b.len().min(err_cap - 1);
+                std::ptr::copy_nonoverlapping(b.as_ptr(), err_buf, n);
+                *err_buf.add(n) = 0;
+            }
+            rad_core::RAD_E_FORMAT
+        }
+    }
 }
 
 /// Allocates a standalone [`TokenTrie`].
