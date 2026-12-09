@@ -1,0 +1,22 @@
+name: Bootstrap GHCR Package Link
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push stub image to link package to repo
+        run: |
+          mkdir -p /tmp/stub && echo "bootstrap" > /tmp/stub/id.txt
+          printf 'FROM scratch\nCOPY id.txt /id.txt\nLABEL org.opencontainers.image.source="https://github.com/%s"\n' "${{ github.repository }}" > /tmp/stub/Dockerfile
+          IMAGE=$(echo "ghcr.io/${{ github.repository }}:bootstrap" | tr '[:upper:]' '[:lower:]')
+          docker buildx build --provenance=false --sbom=false --push -t "$IMAGE" /tmp/stub
