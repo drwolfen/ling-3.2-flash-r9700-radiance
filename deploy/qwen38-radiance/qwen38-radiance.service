@@ -1,0 +1,32 @@
+[Unit]
+Description=Radiance Server (Qwen3.8-Flash-Next Uncensored IQR-V4 + MTP-3, 512K ctx (YaRN 2x), Dual R9700 gfx1201 v3.0.0)
+After=network.target
+
+[Service]
+Type=simple
+TimeoutStartSec=300
+TimeoutStopSec=60
+ExecStartPre=-/usr/bin/docker stop qwen38-radiance
+ExecStartPre=-/usr/bin/docker rm qwen38-radiance
+ExecStart=/usr/bin/docker run --name qwen38-radiance \
+    --device=/dev/kfd --device=/dev/dri \
+    --group-add 44 --group-add 992 \
+    --ipc=host --ulimit memlock=-1 \
+    --security-opt seccomp=unconfined \
+    --cpuset-cpus=0-95 \
+    -e GPU_MAX_HW_QUEUES=1 \
+    -e RADIANCE_PLE_NUMA_THP=1 \
+    -e RADIANCE_HOST_WAIT_SPIN_US=150 \
+    -e RADIANCE_SPEC_RECOVERY_V2=1 \
+    -e RADIANCE_QSA_SCORE_NT=0 \
+    -e RADIANCE_KFD_PREFLIGHT=1 \
+    -p 8000:8000 \
+    -v /path/to/radiance-qwen38-next-uncensored-iqr-v4:/models \
+    ghcr.io/drwolfen/qwen3.8-flash-next-r9700-radiance:v3.0.0 \
+    --config /models/radiance.yaml
+ExecStop=/usr/bin/docker stop -t 45 qwen38-radiance
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

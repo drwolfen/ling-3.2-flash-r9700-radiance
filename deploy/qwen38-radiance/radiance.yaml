@@ -1,0 +1,47 @@
+server:
+  host: 0.0.0.0
+  port: 8000
+  max-body-mib: 512
+cards: [0, 1]
+memory:
+  gpu-headroom-mib: 128
+  pinned-numa-node: 0
+  queue-reserve: 4
+models:
+  qwen3.8-flash-next-uncensored:
+    model: /models/qwen3.8-next-flash-uncensored-iqr-v4.rad
+    tp: 2
+    tp-wire: exact
+    reasoning-effort-map: high=xhigh
+    thinking-token-budget: 24576
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    min-p: 0.01
+    presence-penalty: 0.35
+    repeat-last-n: 128
+    dry-multiplier: 0.5
+    dry-base: 1.75
+    dry-allowed-length: 4
+    dry-penalty-last-n: 2048
+    dry-sequence-breakers: ["\n",":","\"","<",">","="]
+    rope-scaling: yarn:2
+    max-model-len: 524288
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    state-cache-dtype: f32
+    placement: expert_tiered
+    host-pool-mib: 65536
+    ngram-placement: ram
+    embedding-placement: ram
+    vision-tower-placement: ram
+    draft-expert-placement: auto
+    prefix-cache-mib: 32768
+    checkpoint-slots: 64
+    checkpoint-interval: 2048
+    checkpoint-draft-window: true
+    prefix-cache-save: /models/pcache-qwen38.bin
+    num-speculative-tokens: 3
+    draft-window: adaptive
+    draft-coupling: on
