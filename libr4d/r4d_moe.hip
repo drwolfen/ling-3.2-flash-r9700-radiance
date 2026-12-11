@@ -560,11 +560,13 @@ __device__ __forceinline__ const P* uw_ptr(const P* p) {
     const uint32_t hi = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)(v >> 32));
     return (const P*)(uintptr_t)(((uint64_t)hi << 32) | lo);
 }
-template <bool UW>
+template <bool UW, bool NT = false>
 __device__ __forceinline__ uint4 w4_load_w(const uint8_t* __restrict__ src, bool live) {
     if constexpr (!UW) return w4_load(src, live);
     if (!live) return make_uint4(0, 0, 0, 0);
-    const r4d_moe_u4v v = *(r4d_moe_gu4)src;
+    r4d_moe_u4v v;
+    if constexpr (NT) v = __builtin_nontemporal_load((r4d_moe_gu4)src);
+    else              v = *(r4d_moe_gu4)src;
     return make_uint4(v.x, v.y, v.z, v.w);
 }
 template <bool UW, bool NT = false>
@@ -589,10 +591,10 @@ __device__ __forceinline__ Stage8 stage8_load_w(const uint8_t* __restrict__ src,
 }
 /* A 32-K row segment from the per-128-scale I4 fragment tiles, for the LDS-staged kernels.
  * Two 64-bit loads gather its four dwords; subgroup-scaled codebooks retain their row loads. */
-template <int W4, bool UW>
+template <int W4, bool UW, bool NT = false>
 __device__ __forceinline__ uint4 moe_w4_load(const uint8_t* base, uint32_t row, uint32_t ld,
                                            uint32_t k, bool live) {
-    if constexpr (W4 != 1) return w4_load_w<UW>(base + (size_t)row * ld + k / 2, live);
+    if constexpr (W4 != 1) return w4_load_w<UW, NT>(base + (size_t)row * ld + k / 2, live);
     if (!live) return make_uint4(0, 0, 0, 0);
     const size_t word = (((size_t)(row / 16) * (ld / 32) + k / 64) * 32 + row % 16) * 4 +
                         (k % 64) / 16;
@@ -1268,8 +1270,8 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                 const uint8_t* wr = Wp + (size_t)(kUL && !ok ? wn0 : wn0 + r) * w_ld;
                 if constexpr (kUL) bok[p] = ok;
                 if constexpr (W4) {
-                    bpre4[p] = moe_w4_load<W4, UW>(Wp, kUL && !ok ? wn0 : wn0 + r,
-                                                  w_ld, cc + sk, kUL || ok);
+                    bpre4[p] = moe_w4_load<W4, UW, NT>(Wp, kUL && !ok ? wn0 : wn0 + r, w_ld,
+                                                       cc + sk, kUL || ok);
                     if constexpr (W4 == 4 || W4 == 5)
                         spre[p] = kUL || ok ? u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
                                                 (W4 == 5 ? (K >> 3) : 0) + ((cc + sk) >> 3))) : 0u;
@@ -1734,7 +1736,7 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
             const bool ok = (j0 + r) < fc;
             if constexpr (W4) {
                 const uint8_t* wr = Wp + (size_t)(wn0 + r) * w_ld;
-                bpre4[p] = moe_w4_load<W4, UW>(Wp, wn0 + r, w_ld, cc + sk, ok);
+                bpre4[p] = moe_w4_load<W4, UW, NT>(Wp, wn0 + r, w_ld, cc + sk, ok);
                 if constexpr (W4 == 4 || W4 == 5)
                     spre[p] = ok ? u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
                                       (W4 == 5 ? (K >> 3) : 0) + ((cc + sk) >> 3))) : 0u;
@@ -3049,7 +3051,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
             const char* e = std::getenv("RADIANCE_MOE_NT_LOAD");
             return e && std::strcmp(e, "1") == 0;
         }();
-        const bool nt_w = (W4 == 0) && nt_env;
+        const bool nt_w = nt_env;
         if (dn_dec && g2 > 0) {
             const unsigned slots  = (unsigned)(std::min(T, n_expert) + (T + 15) / 16);
             const unsigned groups = (unsigned)((N + 64 * g2 - 1) / (64 * g2));
@@ -3090,7 +3092,9 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         if constexpr (W4 >= 2) {
             bool fk2 = r4d_moe_gu_fk256<W4>(T, a_sorted);
             for (int q = 0; q < ncls; ++q) fk2 = fk2 && Kc[q] % (2 * (long long)kBlock) == 0;
-            if (fk2) kern = pick(std::integral_constant<uint32_t, 2 * kFK>{}, std::false_type{});
+            if (fk2)
+                kern = nt_w ? pick(std::integral_constant<uint32_t, 2 * kFK>{}, std::true_type{})
+                            : pick(std::integral_constant<uint32_t, 2 * kFK>{}, std::false_type{});
         }
         emit_rc = R4D_EMIT(stream, kern,
                            dim3(tiles * 16u, ny), dim3(4 * kWave), 0,

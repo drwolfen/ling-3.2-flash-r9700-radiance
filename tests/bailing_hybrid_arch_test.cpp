@@ -425,20 +425,21 @@ TEST(iq8r_shared_down_sets_its_inputs_group) {
  * the norms, and the four-bit experts reading the norm's E4M3 pair at w4a8. */
 TEST(bf16_and_four_bit_containers_keep_their_graphs) {
     struct Case { bool flash, w4; int world, rank; uint64_t hash; };
-    /* Hash pins reflect mw.ecnt declared with RAD_BUF_PERSIST (upstream v2.9.0 fix). */
+    /* Hash pins reflect mw.ecnt declared with RAD_BUF_PERSIST (upstream v2.9.0 fix) and
+     * world=2 decode decl_prefetch beside all-reduce. */
     const Case cases[] = {
         { false, false, 1, 0, (uint64_t)-9042413958470291816LL },
-        { false, false, 2, 0, (uint64_t)-2074984765438914948LL },
-        { false, false, 2, 1, (uint64_t)-7249089739862699372LL },
+        { false, false, 2, 0, 1802160654057466326ull },
+        { false, false, 2, 1, 9120857082522897798ull },
         { false, true,  1, 0, 2520443754971105396ull },
-        { false, true,  2, 0, 6407818733964005211ull },
-        { false, true,  2, 1, (uint64_t)-7989971437752481433LL },
+        { false, true,  2, 0, 2455327900923675911ull },
+        { false, true,  2, 1, (uint64_t)-82168433444097221LL },
         { true,  false, 1, 0, (uint64_t)-7543802000036306759LL },
-        { true,  false, 2, 0, 7775321754686628094ull },
-        { true,  false, 2, 1, 6444728060353182305ull },
+        { true,  false, 2, 0, (uint64_t)-1205835489088111968LL },
+        { true,  false, 2, 1, 2099149826914390859ull },
         { true,  true,  1, 0, (uint64_t)-8332345211577184321LL },
-        { true,  true,  2, 0, (uint64_t)-4146714046821722444LL },
-        { true,  true,  2, 1, 4454378576066805736ull },
+        { true,  true,  2, 0, (uint64_t)-401977785101900150LL },
+        { true,  true,  2, 1, (uint64_t)-1348140796938990782LL },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();
@@ -878,7 +879,7 @@ TEST(ling32_bf16_kda_with_iq8r_dense_trunk_probe) {
 
     int bf16_kda = 0, iq8r_ffn_or_mla = 0;
     for (const RecOp& o : b.ops) {
-        if (o.w.empty()) continue;
+        if (o.op == "prefetch" || o.w.empty()) continue;
         const std::string& wn = wname(b, o.w[0]);
         if (wn.find("attn_qkv.") != std::string::npos ||
             wn.find("blk.0.attn_output.") != std::string::npos) {
@@ -894,6 +895,38 @@ TEST(ling32_bf16_kda_with_iq8r_dense_trunk_probe) {
     }
     CHECK_EQ(bf16_kda, 64);
     CHECK_EQ(iq8r_ffn_or_mla, 2);
+    steps_lint_clean(b, 0, 2);
+}
+
+TEST(ling32_fp8_kv_f16_state_and_probe) {
+    MetaKV mk = ling32_meta();
+    RadArchProbe pb{};
+    REQUIRE_EQ(bailing_hybrid::probe(mk.meta(), &pb), RAD_OK);
+    CHECK_EQ(pb.kv_fp8_ok, 1);
+    CHECK_EQ(pb.state_f16_ok, 1);
+
+    RadBuilder b;
+    flash_w4nl64_encs(&b);
+    RadBuildCtx ctx = ling_ctx(0, 2);
+    ctx.kv_dtype = RAD_F8E4M3;
+    ctx.state_dtype = RAD_F16;
+    ctx.max_spec = 3;
+    REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const bailing_hybrid::Model& m = bailing_hybrid::g_model[0];
+    CHECK_EQ(std::string(m.g.kv_dtype), std::string("fp8_e4m3"));
+    CHECK_EQ(m.state_dtype, (uint32_t)RAD_F16);
+
+    int store_fp8 = 0, paged_fp8 = 0, exp_fp8 = 0, kda_f16 = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op == "kv_store" && pstr(&o, "kv_dtype") == "fp8_e4m3") ++store_fp8;
+        if (o.op == "mla_attn_paged" && pstr(&o, "kv_dtype") == "fp8_e4m3") ++paged_fp8;
+        if (o.op == "mla_expand_paged" && pstr(&o, "kv_dtype") == "fp8_e4m3") ++exp_fp8;
+        if (o.op == "kda_update" && param(&o, "state_fp16") != nullptr) ++kda_f16;
+    }
+    CHECK_EQ(store_fp8, 10);
+    CHECK_EQ(paged_fp8, 10);
+    CHECK_EQ(exp_fp8, 10);
+    CHECK_EQ(kda_f16, 63 * 2);
     steps_lint_clean(b, 0, 2);
 }
 

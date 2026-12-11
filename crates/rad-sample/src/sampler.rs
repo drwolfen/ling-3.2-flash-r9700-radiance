@@ -12,6 +12,44 @@ static DRY_GEN_ONLY: OnceLock<bool> = OnceLock::new();
 static DRY_RESET_THINK: OnceLock<bool> = OnceLock::new();
 static THINK_FREEZE_ON: OnceLock<bool> = OnceLock::new();
 static THINK_FREEZE_DIST: OnceLock<usize> = OnceLock::new();
+static THINK_SOFT_CLOSE_FRAC: OnceLock<f32> = OnceLock::new();
+
+pub fn parse_think_soft_close_frac(raw: Option<&str>) -> f32 {
+    match raw.and_then(|s| s.trim().parse::<f32>().ok()) {
+        Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
+        _ => 0.0,
+    }
+}
+
+/// Returns `RADIANCE_THINK_SOFT_CLOSE_FRAC` clamped to `[0.0, 1.0]` (`0.0` = disabled).
+#[no_mangle]
+pub extern "C" fn rad_rust_sampler_think_soft_close_frac() -> f32 {
+    *THINK_SOFT_CLOSE_FRAC.get_or_init(|| {
+        let v = std::env::var("RADIANCE_THINK_SOFT_CLOSE_FRAC")
+            .ok()
+            .or_else(|| std::env::var("AFF_THINK_SOFT_CLOSE_FRAC").ok());
+        parse_think_soft_close_frac(v.as_deref())
+    })
+}
+
+pub fn is_think_boundary_piece(bytes: &[u8]) -> bool {
+    bytes.contains(&b'\n')
+}
+
+/// Returns whether a vocab token's decoded bytes contain a newline boundary for soft-close.
+///
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_sampler_is_think_boundary_piece(
+    ptr: *const u8,
+    len: usize,
+) -> bool {
+    if ptr.is_null() || len == 0 {
+        return false;
+    }
+    is_think_boundary_piece(slice::from_raw_parts(ptr, len))
+}
 
 #[inline]
 fn env_bool_flag(cell: &OnceLock<bool>, name: &str, alt: &str, default: bool) -> bool {
@@ -2597,5 +2635,19 @@ mod tests {
         }
         assert_eq!(p_out.dry_penalty_last_n, output.len() as i32);
         assert_ne!(p_out.flags & RAD_SP_DRY, 0);
+    }
+
+    #[test]
+    fn think_soft_close_frac_and_boundary_piece() {
+        assert_eq!(parse_think_soft_close_frac(None), 0.0);
+        assert_eq!(parse_think_soft_close_frac(Some("0.75")), 0.75);
+        assert_eq!(parse_think_soft_close_frac(Some("1.5")), 1.0);
+        assert_eq!(parse_think_soft_close_frac(Some("-0.2")), 0.0);
+        assert_eq!(parse_think_soft_close_frac(Some("nan")), 0.0);
+
+        assert!(is_think_boundary_piece(b"\n"));
+        assert!(is_think_boundary_piece(b".\n"));
+        assert!(!is_think_boundary_piece(b"3.14"));
+        assert!(!is_think_boundary_piece(b"therefore "));
     }
 }

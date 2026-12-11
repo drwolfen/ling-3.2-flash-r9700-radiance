@@ -285,6 +285,8 @@ bool    rad_rust_sampler_dry_on(float multiplier, float base, int32_t penalty_la
 bool    rad_rust_sampler_dry_gen_only(void);
 bool    rad_rust_sampler_dry_reset_on_think_close(void);
 bool    rad_rust_sampler_think_freeze(const int32_t* toks, int64_t n);
+float   rad_rust_sampler_think_soft_close_frac(void);
+bool    rad_rust_sampler_is_think_boundary_piece(const uint8_t* ptr, size_t len);
 bool    rad_rust_sampler_ngram_ban_on(int32_t ngram_ban_n);
 void    rad_rust_sampler_shard_mask(const uint32_t* mask_full, size_t full_words, int64_t vocab_off,
                                     int64_t n_vocab, int64_t n_vocab_local, uint32_t* dst,

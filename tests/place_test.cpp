@@ -3035,7 +3035,9 @@ TEST(the_stager_ring_laps_without_overwriting_a_published_layer) {
 TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     constexpr int kL = 7, kE = 8;                   /* layer 6 is the draft head's */
     PrefillRig r;
-    r.init(kL, kE, 16, 128, /*with_serial_drafter=*/true);
+    /* Draft layer kL - 1 pins ahead of trunk, so 8 MiB still spills part of its 8 MiB draft
+     * layer to HostPinned (pw[kL - 1]) for PrefillStager exclusion testing. */
+    r.init(kL, kE, 8, 128, /*with_serial_drafter=*/true);
     for (int l = 0; l < kL; ++l) REQUIRE(!r.pw[(size_t)l].empty());
     Mover& m = r.rig.m;
     RadStream compute = r.rig.s;
@@ -5690,6 +5692,36 @@ TEST(heat_layer_floor_protects_thin_layer_from_demotion) {
     REQUIRE(!sw.empty());
     CHECK_EQ(sw[0].promote, s.promote);
     CHECK_EQ(sw[0].demote, s.demote);
+}
+
+TEST(draft_layer_past_n_layers_pins_ahead_of_trunk) {
+    /* Ling-3.2 names layer 72 experts under blk.72.* (layer == n_layers) rather than "mtp.";
+     * with a declared drafter, build_units must mark layer >= meta.n_layers as draft_head = true
+     * and place its experts in VRAM ahead of trunk experts under tight VRAM budgets. */
+    Fixture f;
+    f.prog.meta.n_layers = 1;
+    f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", { emb }, false);
+    std::vector<rad_weight> trunk, draft;
+    for (int e = 0; e < 2; ++e) {
+        trunk.push_back(f.weight("blk.0.ffn_gate_exps." + std::to_string(e) + ".weight", 1 * MiB,
+                                 RAD_ACCESS_CONDITIONAL, 0, e));
+        draft.push_back(f.weight("blk.1.ffn_gate_exps." + std::to_string(e) + ".weight", 1 * MiB,
+                                 RAD_ACCESS_CONDITIONAL, 1, e));
+    }
+    f.op("moe0", trunk, false);
+    f.op("moe1", draft, false);
+
+    Config cfg = make_config("expert_tiered", 5, 16);
+    Plan p;
+    CHECK_OK(run_plan(f.prog, cfg, &p));
+    for (const MoveUnit& mu : p.units) {
+        if (mu.layer == 1) CHECK(mu.draft_head);
+        else               CHECK(!mu.draft_head);
+    }
+    for (rad_weight w : draft) CHECK_EQ((int)p.weight[w].tier, (int)Tier::VRAM);
+    for (rad_weight w : trunk) CHECK_EQ((int)p.weight[w].tier, (int)Tier::HostPinned);
 }
 
 RAD_TEST_MAIN()

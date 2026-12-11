@@ -1,0 +1,37 @@
+# ling-3.2-flash-iq8rkda-w4nl64.recipe -- Ling-3.2-flash (`bailing_moe_v3_vl`) full IQ8R trunk + w4nl64:
+# KDA projections (attn_qkv, attn_forget, attn_gate, attn_output) + dense MLPs + shared experts + MLA IQ8R
+# + w4nl64a8i8h rotated 4-bit routed experts (~6.02 GiB/card static VRAM reclaimed vs BF16 KDA).
+
+*blk.*.ffn_*_exps.*.weight           rtn  table=w4nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=absmax
+
+*blk.*.ffn_gate_up.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_gate_up_shexp.weight      rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down_shexp.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+*blk.*.attn_q_a.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_kv_a.weight              cast dtype=bf16
+*blk.*.attn_q_rope.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_q_nope.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+*blk.*.attn_qkv.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_forget.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_gate.weight              rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+*blk.*.attn_kv_b.weight              cast dtype=bf16
+*blk.*.attn_head_gate.weight         cast dtype=bf16
+
+*blk.*.attn_norm.weight              cast dtype=f32
+*blk.*.attn_q_a_norm.weight          cast dtype=f32
+*blk.*.attn_kv_a_norm.weight         cast dtype=f32
+*blk.*.ffn_norm.weight               cast dtype=f32
+*blk.*.ssm_norm.weight               cast dtype=f32
+*blk.*.ssm_a                         cast dtype=f32
+*blk.*.ssm_dt_bias                   cast dtype=f32
+*blk.*.glm_router.weight             cast dtype=f32
+*blk.*.glm_router.correction         cast dtype=f32
+output_norm.weight                   cast dtype=f32
+mtp.enorm.weight                     cast dtype=f32
+mtp.hnorm.weight                     cast dtype=f32
+mtp.output_norm.weight               cast dtype=f32

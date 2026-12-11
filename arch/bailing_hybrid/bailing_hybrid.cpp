@@ -111,7 +111,8 @@ struct LingKda {
     KdaState core{};
     LinearQ qkv{}, beta{}, forget{}, gate{}, output{};
     QuantAct out_quant{};
-    rad_op op_ar = 0;
+    rad_op op_ar = 0, op_pf = 0;
+    rad_weight pf_w = 0;
 
     /* Maps layer l's fused q|k|v and reads its stored form (LinearQ::probe); declare() then does
      * not map it again. The model learns from it whether the trunk is rotated int8 before it
@@ -125,7 +126,8 @@ struct LingKda {
     }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& sh, int l,
-                const Wire& wire, const char* pre, rad_kvgroup state, rad_kvgroup history) {
+                const Wire& wire, const char* pre, rad_kvgroup state, rad_kvgroup history,
+                uint32_t state_dtype = RAD_F32) {
         g = geom;
         w = wire;
         const int64_t heads = sh.heads / g.world, width = heads * sh.head_dim;
@@ -154,6 +156,7 @@ struct LingKda {
         kc.dim = sh.head_dim;
         kc.width = sh.conv;
         kc.lower = sh.lower;
+        kc.state_dtype = state_dtype;
         KdaState::Src ks{ ck("%s.q_conv1d.weight", "blk.%d.ssm_conv1d_q.weight"),
                           ck("%s.k_conv1d.weight", "blk.%d.ssm_conv1d_k.weight"),
                           ck("%s.v_conv1d.weight", "blk.%d.ssm_conv1d_v.weight"),
@@ -182,6 +185,7 @@ struct LingKda {
         core.step(c, batch);
         out_quant.step(c, T);
         output.step(c, w.core_out, w.out, T);
+        if (op_pf && batch->phase == RAD_PHASE_DECODE) prefetch_beside(c, op_pf, pf_w, T);
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
     }
 };
@@ -222,7 +226,8 @@ struct LingMla {
     QuantAct value_quant{}, qa_quant{};
     rad_weight kv_gain = 0, qa_gain = 0, kv_b = 0;
     rad_op op_qa_norm = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0,
-           op_absorb = 0, op_attn = 0, op_expand = 0, op_ar = 0;
+           op_absorb = 0, op_attn = 0, op_expand = 0, op_ar = 0, op_pf = 0;
+    rad_weight pf_w = 0;
     /* Decompressed prefill ops (M >= 64 path); absorbed path keeps M < 64 and backends without
      * the decompressed ops. Partial row is declared twice: causal chunk (1) and non-causal
      * history blocks (0). */
@@ -333,11 +338,12 @@ struct LingMla {
                        { w.row });
         /* The first op after the group to carry a block size claims it (rad_builder.cpp,
          * find_kv_consumer). */
+        const bool fp8_kv = std::strcmp(g.kv_dtype, "fp8_e4m3") == 0;
         op_store = rw(b,
                       RAD_OP(b, "kv_store",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", cw / 2),
                                         RAD_INT("n_head_kv", 1), RAD_INT("block_size", kBlock),
-                                        RAD_STR("kv_dtype", "bf16")),
+                                        RAD_STR("kv_dtype", g.kv_dtype)),
                              RAD_NOWEIGHTS),
                       { w.row }, {});
         const char* bn = nm.f("blk.%d.attn_kv_b.weight", l);
@@ -357,15 +363,24 @@ struct LingMla {
                                     RAD_SHARD_ROW, grp,
                                     { ck("%s.g_proj.weight", "blk.%d.attn_gate.weight") },
                                     w.input, w.gate));
-        op_attn = rw(b,
-                     RAD_OP(b, "mla_attn_paged",
+        op_attn = rw(
+            b,
+            fp8_kv ? RAD_OP(b, "mla_attn_paged",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", heads),
+                                       RAD_INT("latent_dim", s.latent), RAD_INT("rope_dim", s.rope),
+                                       RAD_INT("block_size", kBlock),
+                                       RAD_F64("scale", 1.0 / std::sqrt((double)qw)),
+                                       RAD_STR("dtype", "bf16"),
+                                       RAD_STR("kv_dtype", g.kv_dtype)),
+                            RAD_NOWEIGHTS)
+                   : RAD_OP(b, "mla_attn_paged",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", heads),
                                        RAD_INT("latent_dim", s.latent), RAD_INT("rope_dim", s.rope),
                                        RAD_INT("block_size", kBlock),
                                        RAD_F64("scale", 1.0 / std::sqrt((double)qw)),
                                        RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
-                     { w.q_lat, w.q_rope, w.gate }, { w.attn });
+            { w.q_lat, w.q_rope, w.gate }, { w.attn });
         op_expand = rw(b,
                        RAD_OP(b, "mla_project",
                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", heads),
@@ -440,17 +455,30 @@ struct LingMla {
                                                               RAD_STR("dtype", "bf16")),
                                                    RAD_NOWEIGHTS);
             if (resolved(op_attn_partial_noncausal))
-                op_expand_paged = RAD_OP(b, "mla_expand_paged",
-                                         RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
-                                                    RAD_INT("heads", heads),
-                                                    RAD_INT("latent_dim", s.latent),
-                                                    RAD_INT("rope_dim", s.rope),
-                                                    RAD_INT("block_size", kBlock),
-                                                    RAD_INT("offset", worst_off),
-                                                    RAD_INT("n_seq", slots),
-                                                    RAD_INT("slots", slots),
-                                                    RAD_STR("dtype", "bf16")),
-                                         RAD_WEIGHTS(kv_b));
+                op_expand_paged =
+                    fp8_kv ? RAD_OP(b, "mla_expand_paged",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                               RAD_INT("heads", heads),
+                                               RAD_INT("latent_dim", s.latent),
+                                               RAD_INT("rope_dim", s.rope),
+                                               RAD_INT("block_size", kBlock),
+                                               RAD_INT("offset", worst_off),
+                                               RAD_INT("n_seq", slots),
+                                               RAD_INT("slots", slots),
+                                               RAD_STR("dtype", "bf16"),
+                                               RAD_STR("kv_dtype", g.kv_dtype)),
+                                    RAD_WEIGHTS(kv_b))
+                           : RAD_OP(b, "mla_expand_paged",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                               RAD_INT("heads", heads),
+                                               RAD_INT("latent_dim", s.latent),
+                                               RAD_INT("rope_dim", s.rope),
+                                               RAD_INT("block_size", kBlock),
+                                               RAD_INT("offset", worst_off),
+                                               RAD_INT("n_seq", slots),
+                                               RAD_INT("slots", slots),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_WEIGHTS(kv_b));
             if (resolved(op_expand_paged))
                 op_partial_merge = RAD_OP(b, "attn_partial_merge",
                                           RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
@@ -595,6 +623,7 @@ struct LingMla {
         }
         value_quant.step(c, T);
         output.step(c, w.value, w.out, T);
+        if (op_pf && batch->phase == RAD_PHASE_DECODE) prefetch_beside(c, op_pf, pf_w, T);
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
     }
 };
@@ -621,6 +650,7 @@ struct Model {
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     std::vector<Layer> layers;
     rad_kvgroup latent = 0, state = 0, conv = 0;
+    uint32_t state_dtype = RAD_F32;
     rad_buf x = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
     ActQ act{};
     LingKda::Wire kw{};
@@ -920,12 +950,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "sequence, so --num-speculative-tokens is at most 31\n");
         return RAD_E_UNSUPPORTED;
     }
-    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16) {
-        fprintf(stderr, "radiance: bailing_hybrid: the latent and KDA caches are bf16; run with "
-                        "--kv-cache-dtype bf16\n");
+    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_F8E4M3) {
+        fprintf(stderr, "radiance: bailing_hybrid: the latent cache serves bf16 or fp8_e4m3; run "
+                        "with --kv-cache-dtype bf16 or fp8\n");
         return RAD_E_UNSUPPORTED;
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
+    const uint32_t kv_dt = (ctx->kv_dtype == RAD_F8E4M3) ? RAD_F8E4M3 : RAD_BF16;
+    g.kv_dtype = rad_dtype_name(kv_dt);
+    m.state_dtype = (ctx->state_dtype == RAD_F16) ? RAD_F16 : RAD_F32;
     RAD_ARCH_TRY(yarn_from(g, meta, "", s.rope));
     g.head_dim = s.head_dim;
 
@@ -1103,13 +1136,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     {
         RadKVGroupDecl d{};
         d.kind = RAD_KV_FULL;
-        d.dtype = RAD_BF16;
+        d.dtype = kv_dt;
         d.n_head_kv = 1;
         d.head_dim = (s.latent + s.rope) / 2;
         m.latent = rad_decl_kv_group(b, nm.f("kv_latent"), &d);
         d = {};
         d.kind = RAD_KV_LINEAR;
-        d.dtype = RAD_F32;
+        d.dtype = m.state_dtype;
+        if (m.state_dtype == RAD_F16) rad_note(b, "KDA state cache f16 (--state-cache-dtype f16)");
         d.n_head_kv = s.heads / world;
         d.state_dim[0] = d.state_dim[1] = s.head_dim;
         m.state = rad_decl_kv_group(b, nm.f("kv_kda"), &d);
@@ -1185,7 +1219,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.conv));
-            RAD_ARCH_TRY(lay.kda.declare(b, nm, g, s, l, m.kw, ap, m.state, m.conv));
+            RAD_ARCH_TRY(lay.kda.declare(b, nm, g, s, l, m.kw, ap, m.state, m.conv, m.state_dtype));
         }
         lay.op_add = rw(b,
                         RAD_OP(b, "add",
@@ -1206,6 +1240,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, l, m.dw, ds));
         } else {
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.mw, msrc[(size_t)l]));
+        }
+    }
+    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        constexpr int64_t kPfBytes = (int64_t)8 << 20;
+        for (int l = 0; l < (int)s.n_layer; ++l) {
+            Layer& lay = m.layers[(size_t)l];
+            const rad_weight pw = lay.dense ? lay.mlp.gate_up.w : lay.moe.w_router;
+            if (pw) {
+                if (lay.mla) {
+                    lay.attn.pf_w = pw;
+                    lay.attn.op_pf = decl_prefetch(b, pw, kPfBytes);
+                } else {
+                    lay.kda.pf_w = pw;
+                    lay.kda.op_pf = decl_prefetch(b, pw, kPfBytes);
+                }
+            }
+            if (lay.dense && l + 1 < (int)s.n_layer) {
+                const Layer& nxt = m.layers[(size_t)(l + 1)];
+                const rad_weight nw = nxt.mla ? nxt.attn.q_a_proj.w : nxt.kda.qkv.w;
+                if (nw) {
+                    lay.mlp.pf_w = nw;
+                    lay.mlp.op_pf = decl_prefetch(b, nw, kPfBytes);
+                }
+            }
         }
     }
     RAD_ARCH_TRY(rad_kv_group_replicated(b, m.latent));
@@ -1388,6 +1446,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     if (cfg(meta, "num_nextn_predict_layers", 0) == 1) out->draft_depth = GlmMtp::kDepth;
     out->shape_probe_ok = 1;      /* declare() writes scratch under shape_probe */
+    out->kv_fp8_ok = 1;
+    out->state_f16_ok = 1;
     return RAD_OK;
 }
 
