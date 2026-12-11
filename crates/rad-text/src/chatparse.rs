@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rad_core::{RAD_E_INVAL, RAD_E_UNSUPPORTED, RAD_OK};
 
@@ -2856,11 +2856,26 @@ impl ReplyStream {
             }
             self.finish_all(&mut events);
         }
+        if out.is_none() && self.sent_r == 0 && self.sent_c == 0 && recover_unclosed_think_json_enabled() {
+            self.promote_unclosed_think_json();
+        }
         self.finished = true;
         if let Some(dst) = out {
             for e in events {
                 push_merged_event(dst, e);
             }
+        }
+    }
+
+    /// Promotes a standalone balanced JSON object stranded inside unclosed `<think>` to `content`.
+    pub fn promote_unclosed_think_json(&mut self) {
+        if self.msg.content.is_empty()
+            && self.msg.calls.is_empty()
+            && !self.msg.reasoning.is_empty()
+            && is_balanced_json_object(&self.msg.reasoning)
+        {
+            std::mem::swap(&mut self.msg.content, &mut self.msg.reasoning);
+            self.lenient();
         }
     }
 
@@ -6277,6 +6292,54 @@ fn push_merged_event(out: &mut Vec<ReplyEvent>, e: ReplyEvent) {
     out.push(e);
 }
 
+static RECOVER_UNCLOSED_THINK_JSON: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn recover_unclosed_think_json_enabled() -> bool {
+    *RECOVER_UNCLOSED_THINK_JSON.get_or_init(|| match std::env::var("RADIANCE_RECOVER_UNCLOSED_THINK_JSON") {
+        Ok(v) => {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true")
+        }
+        Err(_) => false,
+    })
+}
+
+/// Returns true when trimmed bytes form a single complete JSON object (`{...}`).
+pub fn is_balanced_json_object(bytes: &[u8]) -> bool {
+    let trimmed = bytes.trim_ascii();
+    if trimmed.len() < 2 || trimmed[0] != b'{' || trimmed[trimmed.len() - 1] != b'}' {
+        return false;
+    }
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &b) in trimmed.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth < 0 || (depth == 0 && i + 1 != trimmed.len()) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    !in_str && depth == 0
+}
+
 /// Fallback splitter separating `<think>...</think>` or orphan `</think>` reasoning from content.
 pub fn split_thinking_fallback(raw: &str, thinking_expected: bool) -> (&str, &str) {
     const CLOSE: &str = "</think>";
@@ -7194,6 +7257,47 @@ mod tests {
         assert_eq!(msg.calls.len(), 1);
         assert_eq!(msg.calls[0].name, b"get_weather");
         assert_eq!(msg.calls[0].arguments, br#"{"city":"Zurich","days":3}"#);
+    }
+
+    #[test]
+    fn recover_unclosed_think_json_promotes_only_balanced_objects() {
+        assert!(is_balanced_json_object(br#" {"analysis": "a \"}\"", "commands": []} "#));
+        assert!(!is_balanced_json_object(br#"thinking first {"a": 1}"#));
+        assert!(!is_balanced_json_object(br#"{"a": 1} {"b": 2}"#));
+        assert!(!is_balanced_json_object(br#"{"a": 1"#));
+
+        let fmt = ReplyFormat::compile(ChatFormat {
+            reasoning_open: b"<think>".to_vec(),
+            reasoning_close: b"</think>".to_vec(),
+            reasoning_in_prompt: ChatThink::FromPrompt,
+            ..ChatFormat::default()
+        });
+        let parser = ReplyParser::create(
+            fmt,
+            ReplyOptions {
+                generation_prompt: b"<think>".to_vec(),
+                extract_reasoning: true,
+                ..ReplyOptions::default()
+            },
+            Vec::new(),
+            false,
+            None,
+        )
+        .unwrap();
+
+        let mut st = parser.open();
+        st.feed(br#"{"analysis":"ok","commands":[],"task_complete":false}"#, None);
+        st.finish(None);
+        st.promote_unclosed_think_json();
+        assert!(!st.msg.content.is_empty());
+        assert!(st.msg.reasoning.is_empty());
+
+        let mut prose = parser.open();
+        prose.feed(b"pure chain of thought without json", None);
+        prose.finish(None);
+        prose.promote_unclosed_think_json();
+        assert!(prose.msg.content.is_empty());
+        assert_eq!(prose.msg.reasoning, b"pure chain of thought without json");
     }
 }
 
