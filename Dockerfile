@@ -314,10 +314,10 @@ ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
 ARG VERSION=dev
 ARG REVISION=unknown
 
-LABEL org.opencontainers.image.title="qwen3.8-flash-next-r9700-radiance" \
-      org.opencontainers.image.description="R9700 (gfx1201) optimized Radiance engine for Qwen3.8-Flash-Next Uncensored (IQR-V4, 512K YaRN)" \
-      org.opencontainers.image.source="https://github.com/drwolfen/qwen3.8-flash-next-r9700-radiance" \
-      org.opencontainers.image.url="https://github.com/drwolfen/qwen3.8-flash-next-r9700-radiance" \
+LABEL org.opencontainers.image.title="ling-3.2-flash-r9700-radiance" \
+      org.opencontainers.image.description="R9700 (gfx1201) optimized Radiance engine for Ling-3.2-Flash Uncensored (bailing_moe_v3_vl, KDA+MLA+ViT+MTP)" \
+      org.opencontainers.image.source="https://github.com/drwolfen/ling-3.2-flash-r9700-radiance" \
+      org.opencontainers.image.url="https://github.com/drwolfen/ling-3.2-flash-r9700-radiance" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.licenses="Apache-2.0" \
@@ -329,7 +329,14 @@ COPY --from=rootfs /rootfs/ /
 # defaults cap both below what the placement plan hands out.
 ENV PATH=/opt/radiance/bin:/usr/bin:/bin \
     GPU_MAX_ALLOC_PERCENT=100 \
-    GPU_MAX_HEAP_SIZE=100
+    GPU_MAX_HEAP_SIZE=100 \
+    RADIANCE_DRY_GEN_ONLY=1 \
+    RADIANCE_SPEC_QUAD_PRIOR=1 \
+    RADIANCE_DRY_RESET_ON_THINK_CLOSE=1 \
+    RADIANCE_THINK_FREEZE_BREAKER=1 \
+    RADIANCE_SPEC_RECOVERY_V2=1 \
+    RADIANCE_ADAPTIVE_COST_RESCALE=1 \
+    RADIANCE_SUFFIX_GATE_V2=1
 
 WORKDIR /data
 EXPOSE 8000

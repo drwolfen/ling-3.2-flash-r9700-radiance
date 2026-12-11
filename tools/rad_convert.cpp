@@ -1087,7 +1087,7 @@ int main(int argc, char** argv) {
         if (it != logical.end()) { *out = &it->second; return it->second.status; }
         CkptWeight cw;
         std::string why;
-        const int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
+        const int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why, /*expand_fp8_rows=*/true);
         if (rc == RAD_E_NOTFOUND) return rc;
         Logical L;
         L.src = std::move(cw);
@@ -1211,7 +1211,7 @@ int main(int argc, char** argv) {
         if (st == RAD_E_NOTFOUND) {
             CkptWeight cw;
             std::string why;
-            (void)ckpt_resolve(ck, prog, w.source, false, &cw, &why);
+            (void)ckpt_resolve(ck, prog, w.source, false, &cw, &why, /*expand_fp8_rows=*/true);
             RAD_ERR("'%s' is declared over '%s': %s", w.name.c_str(), w.source.c_str(),
                     why.c_str());
             ++bad;

@@ -50,15 +50,26 @@ public:
      * count; the caller asks again for the rest. -1 when full. */
     int32_t alloc_run(int32_t want, int32_t* got);
     void    free(int32_t slot);
+    bool    pin(int32_t slot);
+    bool    unpin(int32_t slot);
+    bool    is_pinned(int32_t slot) const {
+        return slot >= 0 && slot < capacity() && !pin_cnt_.empty() && pin_cnt_[(size_t)slot] > 0;
+    }
     bool    in_use(int32_t slot) const {
-        return bm_ && rad_rust_host_arena_bitmap_is_used(bm_, slot) != 0;
+        return bm_ && rad_rust_host_arena_bitmap_is_used(bm_, slot) != 0 && !is_deferred(slot);
     }
     void*   at(int32_t slot) const;
 
 private:
+    bool    is_deferred(int64_t s) const {
+        return s >= 0 && (size_t)(s >> 6) < deferred_free_.size() &&
+               ((deferred_free_[(size_t)(s >> 6)] >> (s & 63)) & 1ull);
+    }
     RadRustHostArenaBitmap* bm_ = nullptr;
     void*   base_ = nullptr;
     int64_t slot_bytes_ = 0;
+    std::vector<uint32_t> pin_cnt_;
+    std::vector<uint64_t> deferred_free_;
 };
 
 }  /* namespace rad */

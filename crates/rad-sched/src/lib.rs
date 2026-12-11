@@ -26,7 +26,9 @@ pub use step_cost::{
     rad_rust_step_cost_reset, rad_rust_step_cost_sample, rad_rust_step_cost_samples, StepCost,
 };
 pub use suffix::{
-    rad_rust_suffix_bytes, rad_rust_suffix_free, rad_rust_suffix_indexed, rad_rust_suffix_new,
-    rad_rust_suffix_owner, rad_rust_suffix_propose, rad_rust_suffix_reset, SuffixIndex,
-    SuffixOut,
+    rad_rust_suffix_bytes, rad_rust_suffix_free, rad_rust_suffix_gate_burst_max,
+    rad_rust_suffix_gate_cooling, rad_rust_suffix_gate_observe,
+    rad_rust_suffix_gate_observe_head, rad_rust_suffix_gate_should_preempt, rad_rust_suffix_indexed,
+    rad_rust_suffix_new, rad_rust_suffix_owner, rad_rust_suffix_propose, rad_rust_suffix_reset,
+    SuffixGate, SuffixIndex, SuffixOut,
 };

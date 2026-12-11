@@ -1,0 +1,46 @@
+# ling-3.2-flash-iq8r-w4nl64.recipe -- Ling-3.2-flash (`bailing_moe_v3_vl`) comparison recipe:
+# IQ8R trunk (KDA kept BF16, MLA IQ8R matching iqr-v4 trunk) + w4nl64a8i8h rotated 4-bit routed experts.
+
+*blk.*.ffn_*_exps.*.weight           rtn  table=w4nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=absmax
+
+*blk.*.ffn_gate_up.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_gate_up_shexp.weight      rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down_shexp.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+*blk.*.attn_q_a.weight               rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_kv_a.weight              cast dtype=bf16
+*blk.*.attn_q_rope.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+*blk.*.attn_q_nope.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+blk.7.attn_output.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.15.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.23.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.31.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.39.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.47.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.55.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.63.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.71.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.72.attn_output.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+*blk.*.attn_qkv.weight               cast dtype=bf16
+*blk.*.attn_forget.weight            cast dtype=bf16
+*blk.*.attn_gate.weight              cast dtype=bf16
+*blk.*.attn_output.weight            cast dtype=bf16
+*blk.*.attn_kv_b.weight              cast dtype=bf16
+*blk.*.attn_head_gate.weight         cast dtype=bf16
+
+*blk.*.attn_norm.weight              cast dtype=f32
+*blk.*.attn_q_a_norm.weight          cast dtype=f32
+*blk.*.attn_kv_a_norm.weight         cast dtype=f32
+*blk.*.ffn_norm.weight               cast dtype=f32
+*blk.*.ssm_norm.weight               cast dtype=f32
+*blk.*.ssm_a                         cast dtype=f32
+*blk.*.ssm_dt_bias                   cast dtype=f32
+*blk.*.glm_router.weight             cast dtype=f32
+*blk.*.glm_router.correction         cast dtype=f32
+output_norm.weight                   cast dtype=f32
+mtp.enorm.weight                     cast dtype=f32
+mtp.hnorm.weight                     cast dtype=f32
+mtp.output_norm.weight               cast dtype=f32

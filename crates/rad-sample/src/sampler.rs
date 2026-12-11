@@ -4,8 +4,159 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::slice;
+use std::sync::OnceLock;
 
 use rad_core::{RAD_E_INVAL, RAD_E_NOKERNEL, RAD_E_STATE, RAD_E_UNSUPPORTED, RAD_OK};
+
+static DRY_GEN_ONLY: OnceLock<bool> = OnceLock::new();
+static DRY_RESET_THINK: OnceLock<bool> = OnceLock::new();
+static THINK_FREEZE_ON: OnceLock<bool> = OnceLock::new();
+static THINK_FREEZE_DIST: OnceLock<usize> = OnceLock::new();
+
+#[inline]
+fn env_bool_flag(cell: &OnceLock<bool>, name: &str, alt: &str, default: bool) -> bool {
+    *cell.get_or_init(|| {
+        let val = std::env::var(name).ok().or_else(|| std::env::var(alt).ok());
+        match val {
+            Some(v) => {
+                let s = v.trim();
+                if default {
+                    !(s == "0" || s.eq_ignore_ascii_case("false"))
+                } else {
+                    s == "1" || s.eq_ignore_ascii_case("true")
+                }
+            }
+            None => default,
+        }
+    })
+}
+
+/// Returns whether `RADIANCE_DRY_GEN_ONLY` / `AFF_DRY_GEN_ONLY` is active.
+#[no_mangle]
+pub extern "C" fn rad_rust_sampler_dry_gen_only() -> bool {
+    env_bool_flag(&DRY_GEN_ONLY, "RADIANCE_DRY_GEN_ONLY", "AFF_DRY_GEN_ONLY", false)
+}
+
+/// Returns whether `RADIANCE_DRY_RESET_ON_THINK_CLOSE` / `AFF_DRY_RESET_ON_THINK_CLOSE` is active.
+#[no_mangle]
+pub extern "C" fn rad_rust_sampler_dry_reset_on_think_close() -> bool {
+    env_bool_flag(
+        &DRY_RESET_THINK,
+        "RADIANCE_DRY_RESET_ON_THINK_CLOSE",
+        "AFF_DRY_RESET_ON_THINK_CLOSE",
+        true,
+    )
+}
+
+/// Parameters for detecting degenerate repetition / novelty collapse inside reasoning blocks.
+#[derive(Clone, Copy, Debug)]
+pub struct ThinkFreezeParams {
+    pub enabled: bool,
+    pub min_tokens: usize,
+    pub window: usize,
+    pub distinct_max: usize,
+    pub short_loop_span: usize,
+    pub short_loop_repeats: usize,
+    pub short_loop_window: usize,
+    pub novelty_window: usize,
+    pub novelty_min_ratio: f32,
+    pub novelty_min_tokens: usize,
+}
+
+impl Default for ThinkFreezeParams {
+    fn default() -> Self {
+        let enabled = env_bool_flag(
+            &THINK_FREEZE_ON,
+            "RADIANCE_THINK_FREEZE_BREAKER",
+            "AFF_THINK_FREEZE_BREAKER",
+            true,
+        );
+        let distinct_max = *THINK_FREEZE_DIST.get_or_init(|| {
+            std::env::var("RADIANCE_THINK_FREEZE_DISTINCT")
+                .ok()
+                .or_else(|| std::env::var("AFF_THINK_FREEZE_DISTINCT").ok())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(56)
+                .max(1)
+        });
+        Self {
+            enabled,
+            min_tokens: 512,
+            window: 256,
+            distinct_max,
+            short_loop_span: 16,
+            short_loop_repeats: 3,
+            short_loop_window: 1024,
+            novelty_window: 512,
+            novelty_min_ratio: 0.28,
+            novelty_min_tokens: 1024,
+        }
+    }
+}
+
+/// Detects periodic short loops, low distinct-token collapse, or low lexical novelty in `<think>` body tokens.
+pub fn think_freeze_tripped(body: &[i32], p: &ThinkFreezeParams) -> bool {
+    if !p.enabled || body.is_empty() {
+        return false;
+    }
+    let n = body.len();
+    // 1. Short periodic loop detector (`short_loop`: period 1..=16 repeating at the tail).
+    let loop_tail = &body[n.saturating_sub(p.short_loop_window)..];
+    let ln = loop_tail.len();
+    if ln >= 48 && p.short_loop_repeats >= 2 {
+        let max_per = p.short_loop_span.min(ln / p.short_loop_repeats);
+        for per in 1..=max_per {
+            let need = (per * p.short_loop_repeats).max(if per <= 4 { 24 } else { per * p.short_loop_repeats });
+            if ln < need {
+                continue;
+            }
+            let win = &loop_tail[ln - need..];
+            let pat = &win[need - per..];
+            if win.chunks_exact(per).all(|c| c == pat) && win.len() % per == 0 {
+                return true;
+            }
+        }
+    }
+    // 2. Distinct collapse over trailing window (`FREEZE_DISTINCT=56`).
+    if n >= p.min_tokens && p.window > 0 {
+        let w = &body[n - p.window.min(n)..];
+        let mut uniq: HashSet<i32> = HashSet::with_capacity(p.distinct_max + 8);
+        for &tok in w {
+            uniq.insert(tok);
+            if uniq.len() > p.distinct_max {
+                break;
+            }
+        }
+        if uniq.len() <= p.distinct_max {
+            return true;
+        }
+    }
+    // 3. Low novelty (`short_low_novelty`).
+    if n >= p.novelty_min_tokens && p.novelty_window > 0 && p.novelty_min_ratio > 0.0 {
+        let w = &body[n - p.novelty_window.min(n)..];
+        let mut uniq: HashSet<i32> = HashSet::with_capacity(w.len() / 2);
+        for &tok in w {
+            uniq.insert(tok);
+        }
+        if (uniq.len() as f32) / (w.len() as f32) < p.novelty_min_ratio {
+            return true;
+        }
+    }
+    false
+}
+
+/// C ABI wrapper for `think_freeze_tripped` over committed reasoning body tokens.
+///
+/// # Safety
+/// `toks` must be valid for `n` `i32` reads when `n > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_sampler_think_freeze(toks: *const i32, n: i64) -> bool {
+    if toks.is_null() || n <= 0 {
+        return false;
+    }
+    let slice = slice::from_raw_parts(toks, n as usize);
+    think_freeze_tripped(slice, &ThinkFreezeParams::default())
+}
 
 pub const RAD_SP_GREEDY: i32 = 1 << 0;
 pub const RAD_SP_PENALTY: i32 = 1 << 1;
@@ -246,6 +397,7 @@ pub struct RadRustSamplerStageRowIn {
     pub brk_singles_len: usize,
     pub rep_limit_cb: RadRustSamplerDryRepLimitFn,
     pub is_single_cb: RadRustSamplerDryIsSingleFn,
+    pub dry_floor: i64,
 }
 
 /// Output flags updated by staging a single row.
@@ -1886,7 +2038,16 @@ pub unsafe extern "C" fn rad_rust_sampler_stage_row(
         }
         if s.dry && !brk_out.is_null() {
             let last_n = p.dry_penalty_last_n as i64;
-            let win = if last_n > 0 { take.min(last_n) } else { take };
+            let mut win = if last_n > 0 { take.min(last_n) } else { take };
+            let base_off = len - take;
+            if s.dry_floor > base_off {
+                let floor_in_hist = (s.dry_floor - base_off).clamp(0, take);
+                let post_floor = take - floor_in_hist;
+                if post_floor < win {
+                    win = post_floor;
+                    p.dry_penalty_last_n = win as i32;
+                }
+            }
             let w0 = take - win;
             let allowed = if p.dry_allowed_length > 0 {
                 p.dry_allowed_length
@@ -1894,10 +2055,12 @@ pub unsafe extern "C" fn rad_rust_sampler_stage_row(
                 2
             };
             let f_slice = slice::from_raw_parts_mut(brk_out.add(w0 as usize), win as usize);
-            let mut dry_ok = true;
-            if s.brk_ctx.is_null() {
+            let mut dry_ok = win > allowed as i64;
+            if !dry_ok {
+                // Skip DRY entirely when too few generated tokens sit past dry_floor.
+            } else if s.brk_ctx.is_null() {
                 f_slice.fill(0);
-            } else if win > allowed as i64 {
+            } else {
                 let rep = match s.rep_limit_cb {
                     Some(cb) => cb(s.brk_ctx, h_slice.as_ptr().add(w0 as usize), win as i32),
                     None => win as i32,
@@ -2338,5 +2501,101 @@ mod tests {
         assert!(!f.any_minp);
         assert!(!f.any_typ);
         assert!(!f.any_xtc);
+    }
+
+    #[test]
+    fn think_freeze_and_dry_floor_behave_accurately() {
+        let p = ThinkFreezeParams {
+            enabled: true,
+            min_tokens: 512,
+            window: 256,
+            distinct_max: 56,
+            short_loop_span: 16,
+            short_loop_repeats: 3,
+            short_loop_window: 1024,
+            novelty_window: 512,
+            novelty_min_ratio: 0.28,
+            novelty_min_tokens: 1024,
+        };
+        // Healthy short reasoning must never freeze.
+        let healthy: Vec<i32> = (0..120).collect();
+        assert!(!think_freeze_tripped(&healthy, &p));
+
+        // 48-token short loop (period 8 repeated 6x) triggers short_loop.
+        let looped: Vec<i32> = (0..48).map(|i| 10 + (i % 8)).collect();
+        assert!(think_freeze_tripped(&looped, &p));
+
+        // 512 tokens with only 16 distinct values collapses below distinct_max=56.
+        let distinct_collapse: Vec<i32> = (0..512).map(|i| (i * 7) % 16).collect();
+        assert!(think_freeze_tripped(&distinct_collapse, &p));
+
+        // Stage row with dry_floor clamping post-prompt scan window.
+        let prompt = [1i32, 2, 3, 4, 5, 6];
+        let output = [7i32, 8, 9, 7, 8];
+        let mut hist = [0i32; 32];
+        let mut brk = [0u8; 32];
+        let mut p_out = RadRustSampleParams::default();
+        let mut late_out = RadRustSampleParams::default();
+        let mut flags = RadRustSamplerStageRowOut::default();
+        let inp = RadRustSamplerStageRowIn {
+            row: 0,
+            seed: 1,
+            n_out: output.len() as i64,
+            dk: 0,
+            vocab_off: 0,
+            n_vocab_local: 100,
+            max_hist: 32,
+            mask_words: 4,
+            vocab_parallel: false,
+            temp: 1.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            typical_p: 1.0,
+            rep_penalty: 1.0,
+            freq_penalty: 0.0,
+            pres_penalty: 0.0,
+            xtc_probability: 0.0,
+            xtc_threshold: 0.0,
+            dry_multiplier: 0.8,
+            dry_base: 1.75,
+            top_k: 0,
+            penalty_last_n: 0,
+            dry_allowed_length: 2,
+            dry_penalty_last_n: -1,
+            ngram_ban_n: 0,
+            ngram_window: 0,
+            n_probs: -1,
+            greedy: false,
+            temp_last: false,
+            pen: false,
+            dry: true,
+            ngram: false,
+            prompt: prompt.as_ptr(),
+            n_prompt: prompt.len() as i64,
+            output: output.as_ptr(),
+            anc: std::ptr::null(),
+            ngram_whitelist: std::ptr::null(),
+            ngram_wl_len: 0,
+            brk_ctx: std::ptr::null(),
+            brk_singles: std::ptr::null(),
+            brk_singles_len: 0,
+            rep_limit_cb: None,
+            is_single_cb: None,
+            dry_floor: prompt.len() as i64,
+        };
+        unsafe {
+            rad_rust_sampler_stage_row(
+                &inp,
+                &mut p_out,
+                &mut late_out,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hist.as_mut_ptr(),
+                brk.as_mut_ptr(),
+                &mut flags,
+            );
+        }
+        assert_eq!(p_out.dry_penalty_last_n, output.len() as i32);
+        assert_ne!(p_out.flags & RAD_SP_DRY, 0);
     }
 }

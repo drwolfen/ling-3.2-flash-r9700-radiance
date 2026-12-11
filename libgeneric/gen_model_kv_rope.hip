@@ -54,6 +54,8 @@ __device__ __forceinline__ int rope_comp(int mode, uint32_t i, const int* sec, i
         if (i % 3 == 2 && (int)i < 3 * sec[2]) return 2;
         return 0;
     }
+    if (mode == 5)
+        return (int)i < sec[1] + sec[2] ? ((i & 1) ? 2 : 1) : 0;
     int c = 0, start = 0;
     while (c + 1 < n_sec && (int)i >= start + sec[c]) { start += sec[c]; ++c; }
     *j = i - (uint32_t)start;
@@ -495,6 +497,7 @@ static int rope_emit(const RadArgs* a, RadStream s, bool rows_form) {
         else if (!std::strcmp(mode, "mrope")) mc = 2;
         else if (!std::strcmp(mode, "imrope")) mc = 3;
         else if (!std::strcmp(mode, "axial")) mc = 4;
+        else if (!std::strcmp(mode, "bmrope")) { mc = 5; gptj = 1; }
         else if (std::strcmp(mode, "neox")) return GEN_NO(RAD_E_SCHEMA);
     }
     int sec[3] = { 0, 0, 0 }, n_sec = 0;
@@ -517,8 +520,8 @@ static int rope_emit(const RadArgs* a, RadStream s, bool rows_form) {
     int plane = 0;
     if (multi) {
         if (!mc || n_sec == 0) return GEN_NO(RAD_E_SHAPE);
-        if (pos->shape[0] < (mc == 3 ? 3 : n_sec)) return GEN_NO(RAD_E_SHAPE);
-        if (mc == 3 && n_sec != 3) return GEN_NO(RAD_E_SHAPE);
+        if (pos->shape[0] < ((mc == 3 || mc == 5) ? 3 : n_sec)) return GEN_NO(RAD_E_SHAPE);
+        if ((mc == 3 || mc == 5) && n_sec != 3) return GEN_NO(RAD_E_SHAPE);
         if (mc != 3 && [&] { int t = 0; for (int c = 0; c < n_sec; ++c) t += sec[c];
                              return t != (int)(rot / 2); }())
             return GEN_NO(RAD_E_SHAPE);

@@ -184,6 +184,17 @@ RadRustSuffixOut    rad_rust_suffix_propose(RadRustSuffixIndex* s,
                                             const int32_t* b, int64_t nb,
                                             uint64_t owner, int32_t min_match,
                                             int32_t max_rows, float min_score, int32_t* out);
+bool                rad_rust_suffix_gate_should_preempt(RadRustSuffixIndex* s, int32_t prop_len,
+                                                        int32_t match_len, float expect,
+                                                        int32_t min_match, float min_expect,
+                                                        bool head_active, float head_exp_acc,
+                                                        float head_cost_ms, float sfx_cost_ms,
+                                                        float min_gain);
+void                rad_rust_suffix_gate_observe(RadRustSuffixIndex* s, int32_t drafted,
+                                                 int32_t accepted);
+void                rad_rust_suffix_gate_observe_head(RadRustSuffixIndex* s);
+int32_t             rad_rust_suffix_gate_burst_max(const RadRustSuffixIndex* s);
+bool                rad_rust_suffix_gate_cooling(const RadRustSuffixIndex* s);
 
 int32_t rad_rust_derive_seq_start_index(const int32_t* cu_seqlens, int64_t n_seq,
                                         int32_t* out, int64_t cap, int64_t* n_out);

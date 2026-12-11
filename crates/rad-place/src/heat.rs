@@ -325,6 +325,7 @@ pub struct HeatEngine {
     // Per-layer and per-(class, layer) residency tracking.
     res_count_: Vec<i32>,
     cls_layer_res_: Vec<i32>,
+    cls_layer_busy_res_: Vec<i32>,
     cls_total_res_: Vec<i32>,
     cls_active_layers_: Vec<i32>,
 
@@ -405,6 +406,7 @@ impl HeatEngine {
         let nl = self.n_layer_ as usize;
         self.res_count_ = vec![0; nl];
         self.cls_layer_res_ = vec![0; nc * nl];
+        self.cls_layer_busy_res_ = vec![0; nc * nl];
         self.cls_total_res_ = vec![0; nc];
         self.cls_active_layers_ = vec![0; nc];
         let mut cls_has_layer = vec![0u8; nc * nl];
@@ -699,7 +701,11 @@ impl HeatEngine {
                 let cu = c as usize;
                 let nl = self.n_layer_ as usize;
                 let delta = if t == Tier::VRAM { 1 } else { -1 };
-                self.cls_layer_res_[cu * nl + lu] += delta;
+                let idx = cu * nl + lu;
+                self.cls_layer_res_[idx] += delta;
+                if self.busy_[u] != 0 {
+                    self.cls_layer_busy_res_[idx] += delta;
+                }
                 self.cls_total_res_[cu] += delta;
                 if self.params_.layer_floor_frac > 0.0 && self.cls_active_layers_[cu] >= 2 {
                     self.end_ok_.fill(0);
@@ -731,8 +737,18 @@ impl HeatEngine {
         if unit < 0 || (unit as usize) >= self.busy_.len() {
             return;
         }
-        self.busy_[unit as usize] = u8::from(busy);
-        self.set_place(unit as usize);
+        let uu = unit as usize;
+        let next = u8::from(busy);
+        if self.busy_[uu] != next {
+            self.busy_[uu] = next;
+            let l = self.layer_of_[uu];
+            let c = self.cls_[uu];
+            if l >= 0 && c >= 0 && self.tier_[uu] == Tier::VRAM {
+                let idx = (c as usize) * (self.n_layer_ as usize) + (l as usize);
+                self.cls_layer_busy_res_[idx] += if next != 0 { 1 } else { -1 };
+            }
+        }
+        self.set_place(uu);
         self.end_invalidate(unit);
     }
 
@@ -1098,24 +1114,44 @@ impl HeatEngine {
         }
 
         self.m_of_.fill(0);
+        let mut mc_of = vec![0usize; nc];
         let mut made: i64 = 0;
         let mut short_of_budget = false;
         loop {
             let mut best: i32 = -1;
+            let mut best_cold = zero_ranked;
             for c in 0..nc {
-                let m = self.m_of_[c] as usize;
-                if m >= k {
+                let mh = self.m_of_[c] as usize;
+                if mh >= k || mh >= self.n_hot_[c] as usize {
+                    if mh < k {
+                        short_of_budget = true;
+                    }
                     continue;
                 }
-                if m >= self.n_hot_[c] as usize || m >= self.n_cold_[c] as usize {
+                while mc_of[c] < self.n_cold_[c] as usize {
+                    let cu = self.rank_cold_[c * k + mc_of[c]].unit as usize;
+                    if self.busy_[cu] == 0 && self.layer_can_demote(c as i32, self.layer_of_[cu]) {
+                        break;
+                    }
+                    mc_of[c] += 1;
+                }
+                let mut cur_cold = zero_ranked;
+                let mut have_cold = false;
+                if mc_of[c] < self.n_cold_[c] as usize {
+                    cur_cold = self.rank_cold_[c * k + mc_of[c]];
+                    have_cold = true;
+                } else if self.n_cold_[c] as usize == k && self.params_.layer_floor_frac > 0.0 {
+                    if let Some(found) = self.find_next_cold(c) {
+                        cur_cold = found;
+                        have_cold = true;
+                    }
+                }
+                if !have_cold {
                     short_of_budget = true;
                     continue;
                 }
-                let h = self.rank_hot_[c * k + m];
-                if h.h
-                    < self.rank_cold_[c * k + m].h * self.params_.hysteresis
-                        + self.params_.min_gain
-                {
+                let h = self.rank_hot_[c * k + mh];
+                if h.h < cur_cold.h * self.params_.hysteresis + self.params_.min_gain {
                     short_of_budget = true;
                     continue;
                 }
@@ -1126,6 +1162,7 @@ impl HeatEngine {
                     )
                 {
                     best = c as i32;
+                    best_cold = cur_cold;
                 }
             }
             if best < 0 {
@@ -1135,9 +1172,14 @@ impl HeatEngine {
             let mb = self.m_of_[b] as usize;
             let s = Swap {
                 promote: self.rank_hot_[b * k + mb].unit,
-                demote: self.rank_cold_[b * k + mb].unit,
+                demote: best_cold.unit,
             };
             self.m_of_[b] += 1;
+            if mc_of[b] < self.n_cold_[b] as usize
+                && self.rank_cold_[b * k + mc_of[b]].unit == best_cold.unit
+            {
+                mc_of[b] += 1;
+            }
             self.set_busy(s.promote, true);
             self.set_busy(s.demote, true);
             out.push(s);
@@ -1217,6 +1259,43 @@ impl HeatEngine {
         s
     }
 
+    fn find_next_cold(&self, c: usize) -> Option<HeatRanked> {
+        let mut best: Option<HeatRanked> = None;
+        for sl in 0..=self.n_layer_ as usize {
+            if sl < self.n_layer_ as usize && !self.layer_can_demote(c as i32, sl as i32) {
+                continue;
+            }
+            let lo = self.slot_lo_[sl] as usize;
+            let hi = self.slot_lo_[sl + 1] as usize;
+            for pos in lo..hi {
+                if self.rank_as_[pos] != 2 {
+                    continue;
+                }
+                let u = self.unit_at_[pos];
+                if u < 0 {
+                    continue;
+                }
+                let uu = u as usize;
+                if self.cls_[uu] != c as i32 {
+                    continue;
+                }
+                let l = self.layer_of_[uu];
+                if !self.layer_can_demote(c as i32, l) {
+                    continue;
+                }
+                let cand = HeatRanked {
+                    h: self.heat_[pos],
+                    rc: if l >= 0 { self.res_count_[l as usize] } else { 0 },
+                    unit: u,
+                };
+                if best.as_ref().is_none_or(|b| colder(&cand, b)) {
+                    best = Some(cand);
+                }
+            }
+        }
+        best
+    }
+
     fn layer_can_demote(&self, c: i32, l: i32) -> bool {
         if c < 0 || l < 0 || l >= self.n_layer_ || self.params_.layer_floor_frac <= 0.0 {
             return true;
@@ -1228,7 +1307,8 @@ impl HeatEngine {
         let floor = ((self.cls_total_res_[c as usize] as f32)
             * self.params_.layer_floor_frac
             / (active as f32)) as i32;
-        self.cls_layer_res_[(c as usize) * (self.n_layer_ as usize) + (l as usize)] > floor
+        let idx = (c as usize) * (self.n_layer_ as usize) + (l as usize);
+        (self.cls_layer_res_[idx] - self.cls_layer_busy_res_[idx]) > floor
     }
 
     fn set_place(&mut self, u: usize) {
@@ -2138,5 +2218,65 @@ mod tests {
 
             rad_rust_heat_free(h);
         }
+    }
+
+    #[test]
+    fn step_falls_back_past_top_k_when_layer_floor_blocks_cold() {
+        // 3 layers x 4 experts/layer = 12 units (moves_per_step = 2 -> top-k cold list is length 2).
+        // Layer 0 starts hot (all 4 resident, mean 2.0 * floor 0.5 = 1), wait: let's put 6 resident:
+        // L0: 4 resident (all 4 initially cold in L0 -> protected once floor 1 reached if 2 busy),
+        // L1: 2 resident (heat 50, 60 -> demotable past floor 1 -> only 1 demotable above top-k!),
+        // L2: 0 resident, all 4 off-card (2 very hot at 200, 190).
+        // Put 2 units in L0 with lowest heat 1, 2 (both blocked by layer_floor? No: L0 has 4 > floor 1!).
+        // Make L0 have 1 resident (at floor!), L1 have 4 resident, L2 have 1 resident (heat 0, blocked),
+        // wait: rank_cold keeps up to k=2 coldest demotable units ONLY? No, step() inserts only
+        // layer_can_demote into rank_cold_ BEFORE loop, EXCEPT if set_busy demotes layer during loop!
+        // Specifically: 2 units in L1 have identical low heat 1.0, 2.0 (rank_cold size = k = 2),
+        // floor = 1 (total 6 * 0.5 / 3 = 1 -> only 3 demotable in L1? Put floor = int(8*0.8/3)=2,
+        // so L1 (3 residents) allows 1 demotion and L0 (3 residents) allows 1 demotion).
+        let mut units = Vec::new();
+        for l in 0..3i32 {
+            for e in 0..4i32 {
+                // Make L0 have 3 residents (floor 2 -> 1 demotable), L1 have 3 residents, L2 have 0.
+                let on_vram = l < 2 && e < 3;
+                units.push(MoveUnitInfo {
+                    tier: if on_vram { Tier::VRAM } else { Tier::HostPinned },
+                    layer: l,
+                    expert: e,
+                    slab_class: 0,
+                    bytes: 4096,
+                    movable: true,
+                    pinned: false,
+                });
+            }
+        }
+        let hp = HeatParams {
+            decay: 1.0,
+            hysteresis: 1.0,
+            min_gain: 1.0,
+            layer_floor_frac: 0.75,
+            moves_per_step: 2,
+            credit_cap: 100.0,
+            admit_heat: 0.0,
+            warmup_dispatches: 0,
+        };
+        let mut h = HeatEngine::new();
+        assert_eq!(h.init(true, &units, hp), RAD_OK);
+        // Active layers are all 3 because L2 has movable units? Active = cls_has_layer (=3).
+        // Total residents = 6 -> floor = int(6 * 0.75 / 3) = 1 -> each layer stops at 1 resident.
+        // Give L0 units heats [1, 2, 3] -> rank_cold (k=2) fills entirely from L0!
+        // Make L0 busy on 1 unit so once 1st swap demotes L0's coldest (1), L0 drops to busy_res=2 -> 3-2=1 <= floor!
+        h.observe_ids(0, &[0, 1, 2], Some(&[1, 2, 5]));
+        h.observe_ids(1, &[0, 1, 2], Some(&[10, 11, 12]));
+        h.observe_ids(2, &[0, 1], Some(&[200, 190]));
+        h.set_busy(2, true); // 1 resident in L0 is already busy (unavailable & counts against floor)
+        let mut swaps = Vec::new();
+        assert_eq!(h.step(&mut swaps), RAD_OK);
+        // First swap promotes L2 unit 8 and demotes L0 unit 0 (now L0 has res=3, busy=2 -> 3-2=1 == floor).
+        // Second swap cannot take L0 unit 1 because of cls_layer_busy_res_, so find_next_cold must scan
+        // beyond top-k rank_cold and pick L1 unit 4!
+        assert_eq!(swaps.len(), 2);
+        assert_eq!(swaps[0].demote, 0);
+        assert_eq!(swaps[1].demote, 4);
     }
 }

@@ -6277,6 +6277,22 @@ fn push_merged_event(out: &mut Vec<ReplyEvent>, e: ReplyEvent) {
     out.push(e);
 }
 
+/// Fallback splitter separating `<think>...</think>` or orphan `</think>` reasoning from content.
+pub fn split_thinking_fallback(raw: &str, thinking_expected: bool) -> (&str, &str) {
+    const CLOSE: &str = "</think>";
+    const OPEN: &str = "<think>";
+    if let Some(te) = raw.find(CLOSE) {
+        let r = raw[..te].strip_prefix(OPEN).unwrap_or(&raw[..te]);
+        return (r, &raw[te + CLOSE.len()..]);
+    }
+    if thinking_expected {
+        if let Some(rest) = raw.strip_prefix(OPEN) {
+            return (rest, "");
+        }
+    }
+    ("", raw)
+}
+
 pub fn reply_parse(p: &Arc<ReplyParser>, text: &[u8]) -> (ReplyMessage, bool) {
     let mut s = p.open();
     s.feed(text, None);
@@ -7112,6 +7128,72 @@ mod tests {
                 assert_eq!(s.message(), &msg);
             }
         }
+    }
+
+    #[test]
+    fn split_thinking_fallback_and_ling3_tool_call_edge_cases() {
+        assert_eq!(
+            split_thinking_fallback("<think>plan</think>answer", true),
+            ("plan", "answer")
+        );
+        assert_eq!(
+            split_thinking_fallback("orphan thoughts</think>\n\nfinal", false),
+            ("orphan thoughts", "\n\nfinal")
+        );
+        assert_eq!(
+            split_thinking_fallback("<think>unclosed", true),
+            ("unclosed", "")
+        );
+        assert_eq!(split_thinking_fallback("plain reply", false), ("", "plain reply"));
+
+        // Ling-3.x / Bailing tool_call format: `<tool_call>NAME\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`.
+        let fmt = ReplyFormat::compile(ChatFormat {
+            reasoning_open: b"<think>".to_vec(),
+            reasoning_close: b"</think>".to_vec(),
+            reasoning_in_prompt: ChatThink::FromPrompt,
+            name_prefix: b"<tool_call>".to_vec(),
+            name_suffix: b"\n".to_vec(),
+            call_end: b"</tool_call>".to_vec(),
+            args_form: ChatArgs::Tagged,
+            arg_prefix: b"<arg_key>".to_vec(),
+            arg_name_suffix: b"</arg_key>".to_vec(),
+            arg_value_prefix: b"<arg_value>".to_vec(),
+            arg_value_suffix: b"</arg_value>".to_vec(),
+            string_value: ChatValue::Raw,
+            other_value: ChatValue::Json,
+            ..ChatFormat::default()
+        });
+        let parser = ReplyParser::create(
+            Arc::clone(&fmt),
+            ReplyOptions {
+                generation_prompt: b"<think>".to_vec(),
+                extract_reasoning: true,
+                parallel_tool_calls: true,
+                ..ReplyOptions::default()
+            },
+            vec![Tool {
+                name: b"get_weather".to_vec(),
+                params: [
+                    (b"city".to_vec(), Param { typed: false }),
+                    (b"days".to_vec(), Param { typed: true }),
+                ]
+                .into_iter()
+                .collect(),
+                arms: vec![b"city".to_vec(), b"days".to_vec()],
+                has_props: true,
+                ..Tool::default()
+            }],
+            true,
+            None,
+        )
+        .unwrap();
+        let reply = b"need weather</think><tool_call>get_weather\n<arg_key>city</arg_key><arg_value>Zurich</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call>";
+        let (msg, strict) = reply_parse(&parser, reply);
+        assert!(strict);
+        assert_eq!(msg.reasoning, b"need weather");
+        assert_eq!(msg.calls.len(), 1);
+        assert_eq!(msg.calls[0].name, b"get_weather");
+        assert_eq!(msg.calls[0].arguments, br#"{"city":"Zurich","days":3}"#);
     }
 }
 

@@ -1595,8 +1595,8 @@ SHAPE_FN(rope) {
         q = e;
     }
     const bool multi = nc > 0 && (!std::strcmp(mode, "mrope") || !std::strcmp(mode, "imrope") ||
-                                  !std::strcmp(mode, "axial"));
-    if (multi) o.idx({ !std::strcmp(mode, "imrope") ? 3 : nc, M }, M);
+                                  !std::strcmp(mode, "bmrope") || !std::strcmp(mode, "axial"));
+    if (multi) o.idx({ (!std::strcmp(mode, "imrope") || !std::strcmp(mode, "bmrope")) ? 3 : nc, M }, M);
     else       o.idx({ M }, 0);             /* positions */
     return o.finish("rope", operand, out);
 }

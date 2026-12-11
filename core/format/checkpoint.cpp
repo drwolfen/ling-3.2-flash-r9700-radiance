@@ -310,6 +310,7 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
          * same tensor names, gated residual, n-gram layer, QSA indexer and MTP head; only the
          * geometry, which the qwen4exp plugins read from the config, differs. */
         if (out->arch == "qwen4moe") out->arch = "qwen4exp";
+        if (out->arch == "bailingmoev3vl") out->arch = "bailinghybrid";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
@@ -350,7 +351,8 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     m.n_expert        = gi("num_experts", gi("num_local_experts", gi("n_routed_experts", 0)));
     m.n_expert_used   = gi("num_experts_per_tok", gi("moe_top_k", 0));
     m.n_expert_shared = gi("n_shared_experts", gi("num_shared_experts",
-                           gi("shared_expert_intermediate_size", 0) ? 1 : 0));
+                           (gi("shared_expert_intermediate_size", 0) > 0 ||
+                            gi("moe_shared_expert_intermediate_size", 0) > 0) ? 1 : 0));
     m.rms_eps     = (float)gf("rms_norm_eps", gf("norm_eps", gf("layer_norm_epsilon", 1e-6)));
     m.rope_theta  = (float)gf("rope_parameters.rope_theta",
                               gf("rope_theta", gf("rotary_emb_base", 10000.0)));
@@ -1444,6 +1446,19 @@ int Checkpoint::open_safetensors(const std::string& path) {
         RAD_TRY(regroup_inkling_static_w());
     }
     if (meta_.arch == "raon1mini") RAD_TRY(raon_mhc_fuse());
+    if (meta_.arch == "bailinghybrid") {
+        if (!meta_.has("rope_interleave") && !meta_.has("text_config.rope_interleave"))
+            meta_.set("rope_interleave", "1");
+        if (!meta_.has("num_shared_experts") && !meta_.has("text_config.num_shared_experts") &&
+            meta_.m.n_expert_shared > 0)
+            meta_.set("num_shared_experts", std::to_string(meta_.m.n_expert_shared));
+        if (meta_.m.n_layers > 0 && !meta_.has("num_nextn_predict_layers") &&
+            !meta_.has("text_config.num_nextn_predict_layers")) {
+            const std::string mtp_enorm =
+                "model.layers." + std::to_string(meta_.m.n_layers) + ".enorm.weight";
+            if (find(mtp_enorm)) meta_.set("num_nextn_predict_layers", "1");
+        }
+    }
     detect_import();
     retag_modelopt_blocks();
     meta_.finish();
@@ -1677,7 +1692,8 @@ void Checkpoint::detect_import() {
         if (qc("scale_fmt") == "ue8m0" && qc("expert_dtype") == "fp4" && fp8_br_ == 32 &&
             fp8_bc_ == 32)
             import_ = Import::Fp8Mx;
-        else
+        else if (!((qc("fmt").empty() || qc("fmt") == "e4m3") && qc("scale_fmt").empty() &&
+                   qc("expert_dtype").empty() && fp8_br_ == 128 && fp8_bc_ == 128))
             import_why_ = "fp8 here is neither ue8m0 block scales in 32x32 blocks with packed "
                           "FP4 experts, which is the DeepSeek-V4 release form, nor a stock FP8 "
                           "checkpoint";
@@ -3000,6 +3016,40 @@ const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, co
     return &sliced_.back();
 }
 
+const SrcTensor* Checkpoint::expand_scale_rows(const SrcTensor& sc, int64_t r0, int64_t n,
+                                               int64_t br, const char* declared) {
+    if (sc.shape.empty() || sc.rad_dtype == RAD_DT_INVALID || !sc.data || br <= 0 || r0 < 0 ||
+        n <= 0) {
+        RAD_ERR("'%s' cannot expand scale rows of '%s'", declared, sc.name.c_str());
+        return nullptr;
+    }
+    const int64_t srows = sc.shape[0];
+    if (srows <= 0 || sc.bytes % srows != 0 || (r0 + n - 1) / br >= srows) {
+        RAD_ERR("'%s' asks to expand rows [%lld, %lld) from '%s' (%lld block rows, br=%lld)",
+                declared, (long long)r0, (long long)(r0 + n), sc.name.c_str(), (long long)srows,
+                (long long)br);
+        return nullptr;
+    }
+    const int64_t rb = sc.bytes / srows;
+    const size_t nbytes = (size_t)(n * rb);
+    owned_.push_back(std::make_unique<uint8_t[]>(nbytes));
+    owned_bytes_ += nbytes;
+    uint8_t* dst = owned_.back().get();
+    const uint8_t* src = (const uint8_t*)sc.data;
+    for (int64_t i = 0; i < n; ++i)
+        std::memcpy(dst + (size_t)(i * rb), src + (size_t)(((r0 + i) / br) * rb), (size_t)rb);
+    SrcTensor v;
+    v.name      = sc.name + "[exp:" + std::to_string(r0) + ":" + std::to_string(r0 + n) + "]";
+    v.ggml      = 0;
+    v.rad_dtype = sc.rad_dtype;
+    v.shape     = sc.shape;
+    v.shape[0]  = n;
+    v.bytes     = (int64_t)nbytes;
+    v.data      = dst;
+    sliced_.push_back(std::move(v));
+    return &sliced_.back();
+}
+
 /* ================================================================== logical weights */
 
 namespace {
@@ -3446,7 +3496,7 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
 }
 
 int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, bool optional,
-                 CkptWeight* out, std::string* why) {
+                 CkptWeight* out, std::string* why, bool expand_fp8_rows) {
     auto refuse = [&](int rc, std::string m) {
         if (why) *why = std::move(m);
         return rc;
@@ -3484,19 +3534,13 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
     const bool alternatives = maps.front()->mode == RAD_MAP_COPY && srcs.size() > 1;
     /* Pieces whose scale is one `X.weight_scale` their shards share (below). */
     bool shard_scaled = false;
-    for (const Src1& s1 : srcs) {
-        const SrcTensor* st = ck.find(s1.name);
-        /* An FP8 weight's scale plane: `X.weight_scale_inv` (block-scaled releases) or
-         * `X.weight_scale` (compressed-tensors' and Quark's naming, one per row or per block).
-         * Only an FP8 tensor takes `X.weight_scale`, so a float weight beside an unrelated tensor
-         * of that name reads plain. An imported weight's planes come from import_piece below. */
-        const SrcTensor* sc = st ? ck.find(std::string(s1.name) + "_scale_inv") : nullptr;
-        if (!sc && st && (st->rad_dtype == RAD_F8E4M3 || st->rad_dtype == RAD_F8E5M2))
-            sc = ck.find(std::string(s1.name) + "_scale");
-        /* A table split into shards, `X.shard_<i>.weight`, under one scale for all of them,
-         * `X.weight_scale` (Qwen3.8-Flash-Next-FP8's n-gram table). */
-        if (!sc && st && (st->rad_dtype == RAD_F8E4M3 || st->rad_dtype == RAD_F8E5M2)) {
-            const std::string n = s1.name;
+    auto find_fp8_scale = [&](const SrcTensor* st, const char* sname) -> const SrcTensor* {
+        if (!st) return nullptr;
+        const SrcTensor* sc = ck.find(std::string(sname) + "_scale_inv");
+        if (!sc && (st->rad_dtype == RAD_F8E4M3 || st->rad_dtype == RAD_F8E5M2))
+            sc = ck.find(std::string(sname) + "_scale");
+        if (!sc && (st->rad_dtype == RAD_F8E4M3 || st->rad_dtype == RAD_F8E5M2)) {
+            const std::string n = sname;
             const size_t at = n.rfind(".shard_");
             const size_t end = n.size() >= 7 ? n.size() - 7 : 0;
             if (at != std::string::npos && end > at + 7 && n.compare(end, 7, ".weight") == 0 &&
@@ -3504,6 +3548,37 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                             [](char c) { return c >= '0' && c <= '9'; }))
                 if ((sc = ck.find(n.substr(0, at) + ".weight_scale"))) shard_scaled = true;
         }
+        return sc;
+    };
+    /* If expand_fp8_rows is requested and ANY RAD_MAP_ROWS piece cuts across a block-FP8 scale
+     * block, expand all pieces' scales uniformly to [nrows, cols...] so pieces never mix `blk` and
+     * `rowblk` scale encodings. */
+    bool expand_all_fp8_scales = false;
+    if (expand_fp8_rows && row_pieces) {
+        const int64_t br = ck.fp8_block_rows();
+        for (const Src1& s1 : srcs) {
+            const SrcTensor* st = ck.find(s1.name);
+            const SrcTensor* sc = find_fp8_scale(st, s1.name);
+            if (!st || !sc || (st->rad_dtype != RAD_F8E4M3 && st->rad_dtype != RAD_F8E5M2)) continue;
+            int64_t wh = 0, wc = 0;
+            rad_enc_view((uint32_t)st->shape.size(), st->shape.data(), &wh, &wc);
+            const int64_t srows = sc->shape.empty() ? 1 : sc->shape[0];
+            const int64_t blocks = br > 0 ? (wh + br - 1) / br : 0;
+            const int64_t r0 = s1.index, nrows = s1.rows;
+            if (srows == blocks && blocks != wh &&
+                (r0 % br || (nrows % br && r0 + nrows != wh))) {
+                expand_all_fp8_scales = true;
+                break;
+            }
+        }
+    }
+    for (const Src1& s1 : srcs) {
+        const SrcTensor* st = ck.find(s1.name);
+        /* An FP8 weight's scale plane: `X.weight_scale_inv` (block-scaled releases) or
+         * `X.weight_scale` (compressed-tensors' and Quark's naming, one per row or per block).
+         * Only an FP8 tensor takes `X.weight_scale`, so a float weight beside an unrelated tensor
+         * of that name reads plain. An imported weight's planes come from import_piece below. */
+        const SrcTensor* sc = find_fp8_scale(st, s1.name);
         /* A weight shipped in an imported form is read through that form's views. A row piece
          * of an NVFP4 import (e2m1 codes beside an f32 scale plane with one row a weight row, as
          * import_piece makes ModelOpt's and compressed-tensors' NVFP4) takes those rows of both
@@ -3576,12 +3651,15 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                 const int64_t blocks = br > 0 ? (whole_rows + br - 1) / br : 0;
                 if (srows == blocks && blocks != whole_rows) {
                     if (r0 < 0 || nrows <= 0 || r0 + nrows > whole_rows ||
-                        r0 % br || (nrows % br && r0 + nrows != whole_rows))
+                        (!expand_all_fp8_scales &&
+                         (r0 % br || (nrows % br && r0 + nrows != whole_rows))))
                         return refuse(RAD_E_SHAPE, "rows [" + std::to_string(r0) + ", " +
                                                    std::to_string(r0 + nrows) + ") of '" +
                                                    std::string(s1.name) + "' do not fall on "
                                                    + std::to_string(br) + "-row scale blocks");
-                    sc = ck.rows(*sc, r0 / br, (nrows + br - 1) / br, name.c_str());
+                    sc = expand_all_fp8_scales
+                             ? ck.expand_scale_rows(*sc, r0, nrows, br, name.c_str())
+                             : ck.rows(*sc, r0 / br, (nrows + br - 1) / br, name.c_str());
                 } else if (srows == whole_rows) {
                     sc = ck.rows(*sc, r0, nrows, name.c_str());
                 } else {
@@ -3896,6 +3974,13 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             }
             set_enc("affine", dt, sdt, n_row || n_rowblk ? 1 : br,
                     n_row ? 0 : bc);
+            if (expand_all_fp8_scales) {
+                out->trivial = false;
+                out->imported = true;
+                if (out->why.empty())
+                    out->why = "its block-FP8 rows cut across scale blocks and must be cast or "
+                               "re-quantised by rad-convert";
+            }
         }
     } else if (p0.ct_group) {
         /* CT-INT4: one group throughout, joined only along rows, as GPTQ. A symmetric weight's

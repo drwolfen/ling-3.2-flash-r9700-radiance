@@ -81,6 +81,27 @@ public:
     int64_t indexed() const { return rust_ ? rad_rust_suffix_indexed(rust_) : 0; }
     size_t  bytes() const { return rust_ ? rad_rust_suffix_bytes(rust_) : 0; }
 
+    bool gate_should_preempt(int prop_len, int match_len, float expect, int min_match,
+                             float min_expect, bool head_active, float head_exp_acc,
+                             float head_cost_ms, float sfx_cost_ms, float min_gain = 1.0f) {
+        if (!rust_) rust_ = rad_rust_suffix_new();
+        return rad_rust_suffix_gate_should_preempt(
+            rust_, prop_len, match_len, expect, min_match, min_expect, head_active, head_exp_acc,
+            head_cost_ms, sfx_cost_ms, min_gain);
+    }
+    void gate_observe(int drafted, int accepted) {
+        if (rust_) rad_rust_suffix_gate_observe(rust_, drafted, accepted);
+    }
+    void gate_observe_head() {
+        if (rust_) rad_rust_suffix_gate_observe_head(rust_);
+    }
+    int burst_max() const {
+        return rust_ ? rad_rust_suffix_gate_burst_max(rust_) : 12;
+    }
+    bool gate_cooling() const {
+        return rust_ ? rad_rust_suffix_gate_cooling(rust_) : false;
+    }
+
 private:
     RadRustSuffixIndex* rust_ = nullptr;
 };

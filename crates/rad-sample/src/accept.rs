@@ -99,6 +99,115 @@ where
     n_accepted
 }
 
+/// Cactus speculative acceptance parameters with convex escape mixture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CactusParams {
+    pub delta: f64,
+    pub cap_r: f64,
+    pub fade_start: u32,
+    pub fade_end: u32,
+    pub escape: f64,
+}
+
+impl Default for CactusParams {
+    fn default() -> Self {
+        Self {
+            delta: 0.0,
+            cap_r: 0.5,
+            fade_start: 4096,
+            fade_end: 16384,
+            escape: 0.25,
+        }
+    }
+}
+
+impl CactusParams {
+    /// Loads `CactusParams` from `RADIANCE_CACTUS_*` / `AFF_CACTUS_*` environment overrides.
+    pub fn from_env() -> Self {
+        let read_env = |a: &str, b: &str| std::env::var(a).ok().or_else(|| std::env::var(b).ok());
+        let mut p = Self::default();
+        if let Some(v) = read_env("RADIANCE_CACTUS_DELTA", "AFF_CACTUS_DELTA")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            p.delta = v;
+        }
+        if let Some(v) = read_env("RADIANCE_CACTUS_CAP_R", "AFF_CACTUS_CAP_R")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            p.cap_r = v;
+        }
+        if let Some(v) = read_env("RADIANCE_CACTUS_FADE_START", "AFF_CACTUS_FADE_START")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            p.fade_start = v;
+        }
+        if let Some(v) = read_env("RADIANCE_CACTUS_FADE_END", "AFF_CACTUS_FADE_END")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            p.fade_end = v;
+        }
+        if let Some(v) = read_env("RADIANCE_CACTUS_ESCAPE", "AFF_CACTUS_ESCAPE")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            p.escape = v;
+        }
+        p.escape = p.escape.clamp(0.0, 1.0);
+        p
+    }
+}
+
+/// Computes Cactus effective probability threshold for target probability `q` at `generated` tokens.
+#[inline]
+pub fn cactus_threshold(
+    q: f64,
+    generated: u32,
+    delta: f64,
+    cap_r: f64,
+    fade_start: u32,
+    fade_end: u32,
+) -> f64 {
+    if delta <= 0.0 || q <= 0.0 || q >= 1.0 {
+        return q;
+    }
+    let fade = if fade_end > fade_start {
+        (((fade_end as i64 - generated as i64) as f64) / ((fade_end - fade_start) as f64))
+            .clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let delta_eff = delta * fade;
+    let h_raw = (q * (1.0 + 2.0 * delta_eff * (1.0 - q))).min(1.0);
+    if cap_r > 0.0 {
+        let h_cap = 1.0 - cap_r * (1.0 - q);
+        return q.max(h_raw.min(h_cap));
+    }
+    h_raw
+}
+
+/// Computes Cactus speculative acceptance probability with convex escape mixture.
+#[inline]
+pub fn cactus_accept_prob(q: f64, p: f64, generated: u32, params: &CactusParams) -> f64 {
+    if q <= 0.0 {
+        return 0.0;
+    }
+    let p_safe = if p > 0.0 { p } else { 1.0 };
+    let a_stock = (q / p_safe).min(1.0);
+    if params.delta <= 0.0 {
+        return a_stock;
+    }
+    let h = cactus_threshold(
+        q,
+        generated,
+        params.delta,
+        params.cap_r,
+        params.fade_start,
+        params.fade_end,
+    );
+    let a_relaxed = (h / p_safe).min(1.0);
+    let eps = params.escape.clamp(0.0, 1.0);
+    (1.0 - eps) * a_relaxed + eps * a_stock
+}
+
 /// C ABI wrapper for [`accept_greedy`].
 ///
 /// # Safety
@@ -293,5 +402,19 @@ mod tests {
             assert_eq!(path, [1, 2]);
             assert_eq!(c_out, [5, 6, 7]);
         }
+    }
+
+    #[test]
+    fn cactus_accept_prob_relaxes_within_cap_and_fades_cleanly() {
+        let mut cp = CactusParams::default();
+        assert!((cp.escape - 0.25).abs() < 1e-12);
+        // With delta=0.0 (opt-in default), behaves identically to stock q/p.
+        assert!((cactus_accept_prob(0.2, 0.8, 0, &cp) - 0.25).abs() < 1e-12);
+
+        cp.delta = 0.5;
+        let p_early = cactus_accept_prob(0.2, 0.8, 0, &cp);
+        let p_late = cactus_accept_prob(0.2, 0.8, 20000, &cp);
+        assert!(p_early > 0.25, "expected relaxed acceptance > 0.25, got {p_early}");
+        assert!((p_late - 0.25).abs() < 1e-12, "expected full fade to 0.25, got {p_late}");
     }
 }

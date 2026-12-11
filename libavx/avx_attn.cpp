@@ -1523,7 +1523,8 @@ AVX_KERNEL(kv_store_streamed) {
  * positions are sensitive to fractions of an ulp. */
 /* Multi-component modes (docs/OPS.md, `rope`): which position component drives each of the rot/2
  * frequencies, and for `axial` a frequency ladder per section. Same rule as libref's rope_freqs. */
-enum { ROPE_NEOX = 0, ROPE_GPTJ = 1, ROPE_MROPE = 2, ROPE_IMROPE = 3, ROPE_AXIAL = 4 };
+enum { ROPE_NEOX = 0, ROPE_GPTJ = 1, ROPE_MROPE = 2, ROPE_IMROPE = 3, ROPE_AXIAL = 4,
+       ROPE_BMROPE = 5 };
 
 /* A position as libref's rope_pos reads it, divided by the position scale: a float operand's own
  * value (a fractional coordinate), an integer operand's integer. */
@@ -1635,8 +1636,8 @@ AVX_KERNEL(rope) {
     const int64_t n_head_kv = p_int(a, "n_head_kv", 0);
     const float theta = p_f32(a, "theta", 10000.0f);
     const float rscale = p_f32(a, "scale", 1.0f);
-    static const char* kModes[] = { "neox", "gptj", "mrope", "imrope", "axial" };
-    const int mode = p_enum(a, "mode", kModes, 5, -1);
+    static const char* kModes[] = { "neox", "gptj", "mrope", "imrope", "axial", "bmrope" };
+    const int mode = p_enum(a, "mode", kModes, 6, -1);
     if (mode < 0) return RAD_E_UNSUPPORTED;
     int64_t rot = p_int(a, "rotary_dim", head_dim);
     if (head_dim <= 0 || n_head <= 0 || rot <= 0 || rot > head_dim || (rot & 1)) return RAD_E_SHAPE;
@@ -1651,7 +1652,7 @@ AVX_KERNEL(rope) {
     const bool multi = pos->rank >= 2;
     const int64_t n_comp = multi ? pos->shape[0] : 1;
     if (multi && (mode <= ROPE_GPTJ || n_sec <= 0 || n_comp > 8 ||
-                  n_comp < (mode == ROPE_IMROPE ? 3 : n_sec)))
+                  n_comp < ((mode == ROPE_IMROPE || mode == ROPE_BMROPE) ? 3 : n_sec)))
         return RAD_E_SHAPE;
 
     const int64_t stride_row = (n_head + 2 * n_head_kv) * head_dim;
@@ -1678,7 +1679,8 @@ AVX_KERNEL(rope) {
     if (multi) {
         int64_t start[8] = {}, total = 0;
         for (int c = 0; c < n_sec; ++c) { start[c] = total; total += sec[c]; }
-        if ((mode == ROPE_MROPE || mode == ROPE_AXIAL) && total != half) return RAD_E_SHAPE;
+        if ((mode == ROPE_MROPE || mode == ROPE_AXIAL || mode == ROPE_BMROPE) && total != half)
+            return RAD_E_SHAPE;
         for (int64_t i = 0; i < half; ++i) {
             int c = 0;
             if (mode == ROPE_MROPE || mode == ROPE_AXIAL) {
@@ -1689,11 +1691,13 @@ AVX_KERNEL(rope) {
             } else if (mode == ROPE_IMROPE) {
                 if (i % 3 == 1 && i < 3 * sec[1]) c = 1;
                 else if (i % 3 == 2 && i < 3 * sec[2]) c = 2;
+            } else if (mode == ROPE_BMROPE) {
+                c = (i < sec[1] + sec[2]) ? ((i & 1) ? 2 : 1) : 0;
             }
             comp[i] = c;
         }
     }
-    const int pair_mode = mode == ROPE_GPTJ ? ROPE_GPTJ : ROPE_NEOX;
+    const int pair_mode = (mode == ROPE_GPTJ || mode == ROPE_BMROPE) ? ROPE_GPTJ : ROPE_NEOX;
     const RadYarn yarn = rad_yarn_args(a);
     if (!rad_yarn_valid(yarn)) return RAD_E_INVAL;
     if (yarn.factor != 0.0f) {

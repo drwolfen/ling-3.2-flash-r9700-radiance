@@ -5722,3 +5722,58 @@ TEST(rad_map_pad_resolves_model_prefix_fallback) {
         for (int64_t c = 0; c < 4; ++c)
             CHECK_EQ(rows[(size_t)(r * 4 + c)], 0.0f);
 }
+
+/* Unaligned multi-piece RAD_MAP_ROWS over block-FP8 (Ling-3.2 MLA q_b_proj split into 128-nope
+ * + 64-rope per head): refused by default (serve-time safety), decoded row-for-row when
+ * expand_fp8_rows=true (rad-convert). */
+TEST(unaligned_row_pieces_of_block_fp8_expand_for_convert_only) {
+    const int64_t N = 384, K = 256;
+    const T qb = fp8("l.qb.weight", { N, K });
+    T qbs{ "l.qb.weight_scale_inv", "F32", { 3, 2 }, std::vector<uint8_t>(24) };
+    for (int i = 0; i < 6; ++i) {
+        const float sc = 0.25f * (float)(i + 1);
+        std::memcpy(qbs.bytes.data() + (size_t)i * 4, &sc, 4);
+    }
+    const std::string cfg =
+        "{\"quantization_config\":{\"quant_method\":\"fp8\",\"fmt\":\"e4m3\","
+        "\"weight_block_size\":[128,128]},\"hidden_size\":256,\"num_hidden_layers\":1}";
+    const std::string dir = write_checkpoint({ qb, qbs }, cfg);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(ranged("q_nope", RAD_MAP_ROWS,
+                                   { "l.qb.weight", "l.qb.weight" }, { 0, 192 }, { 128, 128 }));
+    prog.name_map.push_back(ranged("q_rope", RAD_MAP_ROWS,
+                                   { "l.qb.weight", "l.qb.weight" }, { 128, 320 }, { 64, 64 }));
+    for (const char* name : { "q_nope", "q_rope" }) {
+        expect_resolve_fail(ck, prog, name, "scale blocks");
+        CkptWeight w;
+        std::string why;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, name, false, &w, &why, /*expand_fp8_rows=*/true), RAD_OK);
+        CHECK(!w.trivial);
+        CHECK(w.imported);
+        const int64_t nr = std::string(name) == "q_nope" ? 256 : 128;
+        REQUIRE_EQ(w.rows, nr);
+        std::vector<float> f((size_t)(nr * K));
+        REQUIRE_EQ(ckpt_rows_f32(w, 0, nr, f.data(), &why), RAD_OK);
+        auto check_row = [&](int64_t dst_r, int64_t src_r) {
+            for (int64_t c = 0; c < K; ++c) {
+                float sc = 0.0f;
+                std::memcpy(&sc, qbs.bytes.data() + (size_t)(((src_r / 128) * 2 + c / 128) * 4), 4);
+                const float code = rad_load_f32(qb.bytes.data(), RAD_F8E4M3, src_r * K + c);
+                CHECK_NEAR(f[(size_t)(dst_r * K + c)], code * sc, 1e-6);
+            }
+        };
+        if (std::string(name) == "q_nope") {
+            check_row(0, 0);
+            check_row(127, 127);
+            check_row(128, 192);
+            check_row(255, 319);
+        } else {
+            check_row(0, 128);
+            check_row(63, 191);
+            check_row(64, 320);
+            check_row(127, 383);
+        }
+    }
+}

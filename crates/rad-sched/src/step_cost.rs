@@ -2,16 +2,41 @@
 
 use std::sync::OnceLock;
 
-/// Cached `RADIANCE_SPEC_RECOVERY_V2` check (`"1..."` enables v2 outlier/recovery damping).
+/// Cached `RADIANCE_SPEC_RECOVERY_V2` check (default `true`; `"0"` or `"false"` disables).
 static REC_V2: OnceLock<bool> = OnceLock::new();
+/// Cached `RADIANCE_ADAPTIVE_COST_RESCALE` check (default `true`; `"0"` or `"false"` disables).
+static ADAPTIVE_RESCALE: OnceLock<bool> = OnceLock::new();
+/// Cached `RADIANCE_SPEC_QUAD_PRIOR` check (default `false`; `"1"` or `"true"` enables quadratic cold prior).
+static QUAD_PRIOR: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn env_bool(cell: &OnceLock<bool>, name: &str, default: bool) -> bool {
+    *cell.get_or_init(|| match std::env::var(name) {
+        Ok(v) => {
+            let s = v.trim();
+            if default {
+                !(s == "0" || s.eq_ignore_ascii_case("false"))
+            } else {
+                s == "1" || s.eq_ignore_ascii_case("true")
+            }
+        }
+        Err(_) => default,
+    })
+}
 
 #[inline]
 fn rec_v2_enabled() -> bool {
-    *REC_V2.get_or_init(|| {
-        std::env::var("RADIANCE_SPEC_RECOVERY_V2")
-            .map(|v| v.starts_with('1'))
-            .unwrap_or(false)
-    })
+    env_bool(&REC_V2, "RADIANCE_SPEC_RECOVERY_V2", true)
+}
+
+#[inline]
+fn adaptive_rescale_enabled() -> bool {
+    env_bool(&ADAPTIVE_RESCALE, "RADIANCE_ADAPTIVE_COST_RESCALE", true)
+}
+
+#[inline]
+fn quad_prior_enabled() -> bool {
+    env_bool(&QUAD_PRIOR, "RADIANCE_SPEC_QUAD_PRIOR", false)
 }
 
 /// Online decode-step wall-time model keyed by query row count.
@@ -21,6 +46,9 @@ pub struct StepCost {
     r: [f64; Self::K_KEYS],
     ms: [f64; Self::K_KEYS],
     n: [i64; Self::K_KEYS],
+    last_step: [u64; Self::K_KEYS],
+    step_seq: u64,
+    quad_prior: bool,
 }
 
 impl Default for StepCost {
@@ -42,6 +70,8 @@ impl StepCost {
     pub const K_BAND: usize = 32;
     /// Total number of row-count buckets (`128 + 32` bands = `160`).
     pub const K_KEYS: usize = 160;
+    /// Maximum additive ceiling (ms) over rescaled prior for stale wider-q buckets.
+    pub const K_STALE_CEIL_MS: f64 = 35.0;
 
     /// Creates a `StepCost` model with prior slope `row_cost`.
     pub fn new(row_cost: f64) -> Self {
@@ -50,7 +80,17 @@ impl StepCost {
             r: [0.0; Self::K_KEYS],
             ms: [0.0; Self::K_KEYS],
             n: [0; Self::K_KEYS],
+            last_step: [0; Self::K_KEYS],
+            step_seq: 0,
+            quad_prior: quad_prior_enabled(),
         }
+    }
+
+    /// Creates a `StepCost` model with explicit quadratic-prior override for tests.
+    pub fn with_quad_prior(row_cost: f64, quad_prior: bool) -> Self {
+        let mut s = Self::new(row_cost);
+        s.quad_prior = quad_prior;
+        s
     }
 
     /// Forgets every sample and sets a new prior slope `row_cost`.
@@ -59,26 +99,37 @@ impl StepCost {
         self.r.fill(0.0);
         self.ms.fill(0.0);
         self.n.fill(0);
+        self.last_step.fill(0);
+        self.step_seq = 0;
     }
 
-    /// Records a step of `rows` query rows taking `ms` milliseconds using the cached env flag.
+    /// Records a step of `rows` query rows taking `ms` milliseconds using the cached env flags.
     #[inline]
     pub fn sample(&mut self, rows: i64, ms: f64) {
-        self.sample_with_rec_v2(rows, ms, rec_v2_enabled());
+        self.sample_with_options(rows, ms, rec_v2_enabled(), adaptive_rescale_enabled());
     }
 
-    /// Records a step sample with an explicit `rec_v2` recovery flag.
-    pub fn sample_with_rec_v2(&mut self, rows: i64, mut ms: f64, rec_v2: bool) {
+    /// Records a step sample with an explicit `rec_v2` recovery flag (adjacent rescaling off for exact compatibility).
+    pub fn sample_with_rec_v2(&mut self, rows: i64, ms: f64, rec_v2: bool) {
+        self.sample_with_options(rows, ms, rec_v2, false);
+    }
+
+    /// Records a step sample with explicit `rec_v2` and `adaptive_rescale` controls.
+    pub fn sample_with_options(
+        &mut self,
+        rows: i64,
+        mut ms: f64,
+        rec_v2: bool,
+        adaptive_rescale: bool,
+    ) {
         if rows < 1 || !(ms > 0.0) || !ms.is_finite() {
             return;
         }
+        self.step_seq = self.step_seq.saturating_add(1);
         let k = Self::key(rows);
         let n = self.n[k];
         let m = self.ms[k];
         let r = self.r[k];
-        if rec_v2 && n >= 1 && n < Self::K_CLIP_AFTER && ms > 1.5 * m {
-            ms = 1.5 * m;
-        }
         if n >= Self::K_CLIP_AFTER && ms > Self::K_OUTLIER * m {
             ms = Self::K_OUTLIER * m;
         }
@@ -93,6 +144,29 @@ impl StepCost {
             rows as f64
         };
         self.n[k] = n + 1;
+        self.last_step[k] = self.step_seq;
+
+        // Propagate genuine speedups to stale neighboring/wider buckets so wide speculative widths
+        // can recover after transient stalls without re-sampling every bucket individually.
+        if rec_v2 && adaptive_rescale && n >= 1 && m > 0.0 && self.ms[k] < m {
+            let ratio = (self.ms[k] / m).clamp(0.35, 1.0);
+            let p_k = self.prior(self.r[k]).max(1e-6);
+            for k2 in 0..Self::K_KEYS {
+                if k2 == k || self.n[k2] <= 0 {
+                    continue;
+                }
+                let age = self.step_seq.saturating_sub(self.last_step[k2]);
+                if k2.abs_diff(k) <= 4 && age >= 4 {
+                    self.ms[k2] *= ratio;
+                }
+                if k2 > k && age >= 16 {
+                    let ceil = self.ms[k] * self.prior(self.r[k2]) / p_k + Self::K_STALE_CEIL_MS;
+                    if self.ms[k2] > ceil {
+                        self.ms[k2] = ceil;
+                    }
+                }
+            }
+        }
     }
 
     /// Expected wall time of a step carrying `rows` query rows (ms once timed, else unitless prior).
@@ -150,7 +224,12 @@ impl StepCost {
 
     #[inline]
     fn prior(&self, rows: f64) -> f64 {
-        1.0 + self.row_cost * (rows - 1.0)
+        let q = (rows - 1.0).max(0.0);
+        if self.quad_prior {
+            1.0 + 0.08 * q + 0.006 * q * q
+        } else {
+            1.0 + self.row_cost * q
+        }
     }
 }
 
@@ -260,18 +339,16 @@ mod tests {
 
     #[test]
     fn rec_v2_false_vs_true_behavior() {
-        // Without rec_v2: sample #2 (n=1 < 4) is NOT clipped to 1.5x; sample #5 (n=4) is clipped to 4x;
-        // low sample at n=4 uses normal weight 1/(4+1)=0.2, not 0.30.
+        // Both rec_v2=false and rec_v2=true allow n < K_CLIP_AFTER (4) upward calibration unclipped
+        // so an initially fast warmup sample does not trap slow real decode steps below true cost.
         let mut off = StepCost::new(0.12);
-        off.sample_with_rec_v2(1, 10.0, false);
-        off.sample_with_rec_v2(1, 30.0, false); // w = 0.5 -> m = 10 + 0.5*(30-10) = 20.0
-        assert!((off.cost(1) - 20.0).abs() < 1e-12);
-
-        // With rec_v2: sample #2 (n=1 < 4) IS clipped to 1.5 * 10 = 15.0 -> m = 10 + 0.5*(15-10) = 12.5
+        off.sample_with_rec_v2(1, 0.02, false);
+        off.sample_with_rec_v2(1, 40.0, false);
         let mut on = StepCost::new(0.12);
-        on.sample_with_rec_v2(1, 10.0, true);
-        on.sample_with_rec_v2(1, 30.0, true);
-        assert!((on.cost(1) - 12.5).abs() < 1e-12);
+        on.sample_with_rec_v2(1, 0.02, true);
+        on.sample_with_rec_v2(1, 40.0, true);
+        assert!((off.cost(1) - 20.01).abs() < 1e-12);
+        assert!((on.cost(1) - 20.01).abs() < 1e-12);
 
         // Compare recovery speed after n >= K_CLIP_AFTER (4) when a fast sample (< 0.9 * m) arrives
         let mut a = StepCost::new(0.0);
@@ -313,5 +390,34 @@ mod tests {
             assert!((rad_rust_step_cost_cost(sc, 3) - 1.24).abs() < 1e-12);
             rad_rust_step_cost_free(sc);
         }
+    }
+
+    #[test]
+    fn adaptive_rescale_and_stale_wide_q_ceiling_plus_quad_prior() {
+        let mut sc = StepCost::new(0.12);
+        // Stale wide-q bucket (rows=10, k=9) starts inflated at 200ms.
+        sc.sample_with_options(10, 200.0, true, true);
+        // Sample adjacent bucket (rows=4, k=3) first high then dropping via 20 steps.
+        sc.sample_with_options(4, 100.0, true, true);
+        for _ in 0..4 {
+            sc.sample_with_options(5, 100.0, true, true);
+        }
+        for _ in 0..16 {
+            sc.sample_with_options(4, 20.0, true, true);
+        }
+        // Adjacent bucket (rows=5, |k2-k|=1, age >= 4) must have rescaled down substantially.
+        assert!(sc.cost(5) < 60.0, "expected neighbor rescale < 60ms, got {}", sc.cost(5));
+        // Stale wide-q bucket (rows=10, age >= 16) must respect prior(10)/prior(4)*ms[4] + 35ms.
+        let ceil = sc.cost(4) * (1.0 + 0.12 * 9.0) / (1.0 + 0.12 * 3.0) + 35.0;
+        assert!(
+            sc.cost(10) <= ceil + 1e-9,
+            "expected stale wide-q <= {}, got {}",
+            ceil,
+            sc.cost(10)
+        );
+
+        let qp = StepCost::with_quad_prior(0.12, true);
+        assert!((qp.cost(1) - 1.0).abs() < 1e-12);
+        assert!((qp.cost(6) - (1.0 + 0.08 * 5.0 + 0.006 * 25.0)).abs() < 1e-12);
     }
 }

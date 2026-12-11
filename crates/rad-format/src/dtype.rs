@@ -161,7 +161,7 @@ pub fn rad_f16_to_f32(h: u16) -> f32 {
     } else if e == 0x1f {
         s | 0x7f80_0000 | (m << 13)
     } else {
-        s | ((e - 15 + 127) << 23) | (m << 13)
+        s | ((e + 112) << 23) | (m << 13)
     };
     f32::from_bits(u)
 }
@@ -193,7 +193,7 @@ pub fn rad_fp8e4m3_to_f32(b: u8) -> f32 {
     } else if e == 0xf && m == 0x7 {
         s | 0x7fc0_0000
     } else {
-        s | ((e - 7 + 127) << 23) | (m << 20)
+        s | ((e + 120) << 23) | (m << 20)
     };
     f32::from_bits(u)
 }

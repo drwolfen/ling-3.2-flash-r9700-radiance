@@ -77,6 +77,7 @@ void Ctx::shutdown() {
     oracle_close();
     xp_close();
     ct_close();
+    kvstage_shutdown(this);
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */
     /* Teardown sync, before freeing memory the streams may still use: the routing staging is the
@@ -1653,6 +1654,7 @@ int Ctx::run_step(const RadBatch* b) {
 
     if (profiling_) profile_collect();
     flush_issued();
+    kvstage_drain(this);
     return step_status_;
 }
 

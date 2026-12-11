@@ -527,6 +527,8 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
     }
 
     st.think.start(sp.reasoning);
+    st.think_start_out = sp.reasoning.starts_open ? 0 : -1;
+    st.dry_floor = 0;
     seqs_[req_id] = std::move(st);
     return RAD_OK;
 }
@@ -654,16 +656,33 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         /* The reasoning budget is walked over the window like the grammar: position k is
          * judged by the committed reply plus drafts 0..k-1. */
         const bool budget = st && sp.thinking_budget >= 0 && sp.reasoning.known();
+        const bool track_think = st && sp.reasoning.known();
+        const bool dry_gen_only = rad_rust_sampler_dry_gen_only();
+        const bool dry_reset_think = rad_rust_sampler_dry_reset_on_think_close();
         ReasoningCount think;
-        if (budget) {
+        if (track_think) {
             if (st->think_seen > (size_t)n_out) {
                 st->think.start(sp.reasoning);
                 st->think_seen = 0;
+                st->think_start_out = sp.reasoning.starts_open ? 0 : -1;
+                st->dry_floor = 0;
             }
-            for (; st->think_seen < (size_t)n_out; ++st->think_seen)
+            for (; st->think_seen < (size_t)n_out; ++st->think_seen) {
+                const auto prev_st = st->think.st;
                 st->think.push(sp.reasoning, r->output[st->think_seen]);
+                if (prev_st == ReasoningCount::Lead && st->think.st == ReasoningCount::Think) {
+                    st->think_start_out = (int64_t)st->think_seen + 1;
+                } else if (prev_st == ReasoningCount::Think &&
+                           st->think.st == ReasoningCount::Done && dry_reset_think) {
+                    st->dry_floor = n_prompt + (int64_t)st->think_seen + 1;
+                }
+            }
             think = st->think;
         }
+        const bool think_frozen =
+            track_think && think.inside() && st->think_start_out >= 0 && n_out > st->think_start_out &&
+            rad_rust_sampler_think_freeze(r->output.data() + st->think_start_out,
+                                          n_out - st->think_start_out);
         const ReasoningCount think0 = think;
         /* --draft-verify block: the chain rows bound from round 1 on, consecutively, are one block
          * (abi/rad_mtp_block.h); each carries the block's length in `blk` so the verify's round-1
@@ -765,6 +784,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             sr.brk_singles_len    = brk ? brk->singles.size() : 0;
             sr.rep_limit_cb       = cb_dry_rep_limit;
             sr.is_single_cb       = cb_dry_is_single;
+            sr.dry_floor          = std::max<int64_t>(dry_gen_only ? n_prompt : 0, st ? st->dry_floor : 0);
 
             RadRustSamplerStageRowOut sro{};
             rad_rust_sampler_stage_row(
@@ -850,7 +870,9 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
-            if (budget && think.inside() && think.body >= sp.thinking_budget)
+            if (((budget && think.inside() && think.body >= sp.thinking_budget) ||
+                 (think_frozen && think.inside())) &&
+                sp.reasoning.close >= 0)
                 force_close(p, row, sp.reasoning.close);
             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
 

@@ -52,7 +52,7 @@ fn is_direct_unsupported(err: i32) -> bool {
 
 fn worker_count(n: i64) -> usize {
     let max_nt = if thp_enabled() && n >= (1i64 << 30) {
-        24usize
+        44usize
     } else {
         16usize
     };

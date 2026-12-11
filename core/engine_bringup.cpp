@@ -6492,7 +6492,8 @@ int Engine::start() {
         /* The mover orders every transfer against the kernels reading its slot via an event on the
          * compute stream (Mover::record_gate), which exists only after Ctx::init. Bound even for a
          * static plan, which may still stage file-tier weights on demand. */
-        RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream()));
+        RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream(), r->ctx.device()));
+        r->mover.bind_lane1(r->ctx.lane1_slot());
 
         /* Seed every resident movable unit's host copy from its slab, so its first demotion is a
          * copyless drop rather than a D2H (all movable experts have a pool slot). After load and

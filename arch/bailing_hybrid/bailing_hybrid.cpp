@@ -239,7 +239,7 @@ struct LingMla {
     static constexpr int64_t kMaxPrefillSeq = 4;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& shape, int l,
-                const Wire& wire, const char* pre, rad_kvgroup group) {
+                const Wire& wire, const char* pre, rad_kvgroup group, int64_t decomp_max_tok = 0) {
         g = geom;
         s = shape;
         w = wire;
@@ -385,10 +385,11 @@ struct LingMla {
          * Backends without these ops (libr3d, libhalo, libref) or higher concurrency deployments
          * keep the stock absorbed mla_attn_paged path. */
         prefill_decomp = false;
+        const int64_t check_tok = decomp_max_tok > 0 ? decomp_max_tok : g.max_tok;
         const bool can_decomp =
             heads >= 1 && heads <= 64 && s.latent == 512 && s.rope == 64 && s.nope == 128 &&
             s.v_dim == 128 && block == kBlock && g.max_seqs > 0 && g.max_seqs <= kMaxPrefillSeq &&
-            g.max_tok > 0 && g.max_tok <= kScratchRows &&
+            check_tok > 0 && check_tok <= kScratchRows &&
             rad_op_declared(b, "mla_q_pack") && rad_op_declared(b, "mla_expand_rows") &&
             rad_op_declared(b, "mla_expand_paged") && rad_op_declared(b, "attn_partial") &&
             rad_op_declared(b, "attn_partial_merge") && rad_op_declared(b, "attn_combine") &&
@@ -525,7 +526,7 @@ struct LingMla {
             return;
         }
         const int64_t T = batch->n_tok, S = batch->n_seq;
-        const RadOperand pos = praw(batch->positions, RAD_I32, T);
+        const RadOperand pos = rope_posmc(g, batch, T);
         const ActQ& qin = s.q_lora ? w.qa : w.input;
         if (s.q_lora) {
             q_a_proj.step(c, w.input, w.qa.x, T);
@@ -632,6 +633,10 @@ struct Model {
     bool have_mtp = false;
     GlmMtp mtp{};
     Layer draft{};
+    /* Vision tower and scattered embedding rows when media is enabled. */
+    bool media = false;
+    VisionTower vit{};
+    MediaRows mrows{};
 };
 
 static Model g_model[MAX_SLOTS];
@@ -694,15 +699,15 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
         { "qk_nope_head_dim == v_head_dim (mla_project's head)", s.nope > 0 && s.nope == s.v_dim },
         { "an even qk_rope_head_dim", s.rope > 0 && !(s.rope & 1) },
         { "an even kv_lora_rank + qk_rope_head_dim", s.latent > 0 && !((s.latent + s.rope) & 1) },
-        { "q_lora_rank null, or 256 for the tiny family's query LoRA",
-          s.q_lora == 0 || s.q_lora == 256 },
+        { "q_lora_rank null, 256 (tiny) or 1536 (Ling-3.2)",
+          s.q_lora == 0 || s.q_lora == 256 || s.q_lora == 1536 },
         { "the tiny family's query LoRA in a GGUF release (the reader splits its quantised q_b; "
           "a full-rank attn_q has no GGUF path)",
           !s.gguf || s.q_lora != 0 },
         { "no_kda_lora", cfg(meta, "no_kda_lora", 0) != 0 },
         { "kda_safe_gate", cfg(meta, "kda_safe_gate", 1) != 0 },
         { "a negative kda_lower_bound", s.lower < 0 && std::isfinite(s.lower) },
-        { "rope_interleave", cfg(meta, "rope_interleave", 0) != 0 },
+        { "rope_interleave", cfg(meta, "rope_interleave", 1) != 0 },
         { "head-wise gated attention",
           !std::strcmp(rad_meta_gets(meta, "gated_attention_proj_granularity_type", ""),
                        "head_wise") },
@@ -716,8 +721,6 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
                                            s.experts % s.groups == 0 && s.topk_groups >= 1 &&
                                            s.topk_groups <= s.groups },
         { "a positive routed_scaling_factor", s.route_scale > 0 },
-        { "no rope scaling", !rad_meta_gets(meta, "rope_scaling.type", nullptr) &&
-                                 !rad_meta_gets(meta, "rope_scaling.rope_type", nullptr) },
     };
     for (const auto& n : need)
         if (!n.ok) {
@@ -842,7 +845,7 @@ static int moe_buffers(RadBuilder* b, Model& m, const MoeQ::Config& mc, int64_t 
     mw.ids = decl_b(b, nm.f("expert_ids"), RAD_I32, { T, k });
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, k });
     mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { mc.n_expert + 1 });
-    mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { mc.n_expert });
+    mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { mc.n_expert }, RAD_BUF_PERSIST);
     mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * k });
     mw.egu = bf("expert_gate_up", { T * k, 2 * F });
     mw.eff.x = bf("expert_ff", { T * k, F });
@@ -923,6 +926,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
+    RAD_ARCH_TRY(yarn_from(g, meta, "", s.rope));
     g.head_dim = s.head_dim;
 
     /* ---- the routed experts' slice of this rank: whole at one rank, halves at two, and at four
@@ -939,6 +943,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.topk_group = s.topk_groups;
     mc.shared_ungated = 1;
     mc.swiglu_step = 1;
+    mc.allow_mxfp4 = 1;
     mc.rows = g.max_tok;
     /* GPTQ calibration (RADIANCE_CALIB_DIR): the tap writes each expert's down Hessian over its
      * whole width, so a calibration run gives every rank whole experts (below). */
@@ -1043,6 +1048,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RadEncoding enc{};
         m.trunk_rot = weight_enc(b, nm.f("blk.0.attn_qkv.weight"), &enc) &&
                       trunk_rotation(enc, &m.trunk_g8);
+        if (!m.trunk_rot && !s.gguf && s.dense_layers > 0) {
+            const char* pre0 = nm.ckpt("model.layers.%d", 0);
+            RAD_ARCH_TRY(m.layers[0].mlp.gate_up.probe(
+                b, nm, g, nm.f("blk.0.ffn_gate_up"),
+                { nm.ckpt("%s.mlp.gate_proj.weight", pre0),
+                  nm.ckpt("%s.mlp.up_proj.weight", pre0) }));
+            m.trunk_rot = weight_enc(b, nm.f("blk.0.ffn_gate_up.weight"), &enc) &&
+                          trunk_rotation(enc, &m.trunk_g8);
+        }
     }
     int64_t shared_g8 = m.trunk_g8;
     if (m.trunk_rot) {
@@ -1131,6 +1145,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("vocab_offset", g.vocab_off)),
                         RAD_WEIGHTS(m.token)),
                  {}, { m.x });
+    {
+        const bool no_mproj = rad_meta_geti(meta, "vision_config.disable_merger_proj", 0) != 0;
+        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)s.n_layer + 64, false,
+                                   true, "model.visual", false,
+                                   no_mproj ? "linear_proj" : nullptr));
+        m.media = m.vit.on;
+        if (m.media) {
+            RAD_ARCH_TRY(m.mrows.declare(b, g.max_tok, g.n_embd, m.x));
+            const char* sec = rad_meta_gets(meta, "mrope_section",
+                                            rad_meta_gets(meta, "text_config.mrope_section", ""));
+            if (*sec) {
+                g.rope_mc = true;
+                std::snprintf(g.rope_mode, sizeof g.rope_mode, "bmrope");
+                std::snprintf(g.rope_sections, sizeof g.rope_sections, "%s", sec);
+            }
+        }
+    }
     m.embed_ar = GlmTp::reduce(b, g, m.x, true);
 
     m.layers.resize((size_t)s.n_layer);
@@ -1147,7 +1178,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.norm.declare(b, g, lay.gain, m.x, m.act, g.n_embd));
         const char* ap = nm.ckpt("%s.attention", pre);
         if (lay.mla) {
-            RAD_ARCH_TRY(lay.attn.declare(b, nm, g, s, l, m.aw, ap, m.latent));
+            const int64_t real_tok = ctx->shape_probe && g_model[rad_build_slot(ctx)].g.max_tok > 0
+                                         ? g_model[rad_build_slot(ctx)].g.max_tok
+                                         : g.max_tok;
+            RAD_ARCH_TRY(lay.attn.declare(b, nm, g, s, l, m.aw, ap, m.latent, real_tok));
         } else {
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.conv));
@@ -1207,7 +1241,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         mt.layer = l;
         mt.norm_src = "final_layernorm.weight";
         const GlmMtp::Wire tw{ m.final_hidden, m.logits, m.token, m.head };
-        RAD_ARCH_TRY(mt.declare_inputs(b, g, tw, false));
+        RAD_ARCH_TRY(mt.declare_inputs(b, g, tw, m.media));
         Layer& d = m.draft;
         d.mla = true;
         const char* pre = mt.prefix;
@@ -1216,7 +1250,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.gain = decl_w(b, nn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                         grp_layer(l));
         RAD_ARCH_TRY(d.norm.declare(b, g, d.gain, mt.x, m.act, g.n_embd));
-        RAD_ARCH_TRY(d.attn.declare(b, nm, g, s, l, m.aw, nm.ckpt("%s.attention", pre), m.latent));
+        const int64_t real_tok = ctx->shape_probe && g_model[rad_build_slot(ctx)].g.max_tok > 0
+                                     ? g_model[rad_build_slot(ctx)].g.max_tok
+                                     : g.max_tok;
+        RAD_ARCH_TRY(d.attn.declare(b, nm, g, s, l, m.aw, nm.ckpt("%s.attention", pre), m.latent,
+                                    real_tok));
         RAD_ARCH_TRY(mt.declare_join(b, m.y));
         auto mw = m.mw;
         mw.x = mt.x;
@@ -1306,7 +1344,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_slot(c)];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
     if (batch->enc) {
-        rad_step_fail(c, "bailing_hybrid serves text");
+        if (!m.vit.on) {
+            rad_step_fail(c, "bailing_hybrid has no vision tower");
+            return;
+        }
+        m.vit.step(c, batch);
         return;
     }
     if (batch->draft_pass) {
@@ -1314,6 +1356,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x, T));
+    if (m.media) m.mrows.step(c, batch, m.x, T);
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.x, T), RAD_NONE);
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const Layer& l = m.layers[i];

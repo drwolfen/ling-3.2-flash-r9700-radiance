@@ -266,7 +266,7 @@ pub const fn f16_to_f32(h: u16) -> f32 {
     } else if e == 0x1f {
         s | 0x7f80_0000 | (m << 13)
     } else {
-        s | ((e - 15 + 127) << 23) | (m << 13)
+        s | ((e + 112) << 23) | (m << 13)
     };
     f32::from_bits(u)
 }

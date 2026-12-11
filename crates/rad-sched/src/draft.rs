@@ -1,8 +1,25 @@
 //! Speculative draft-depth controller mirroring `core/sched/draft.h` and `core/sched/draft.cpp`.
 
+use std::sync::OnceLock;
+
 use rad_core::{RAD_E_INVAL, RAD_OK};
 
 use crate::step_cost::StepCost;
+
+/// Cached `RADIANCE_SPEC_MONO_SURV` check (default `false`; conditional `a[j]` product is
+/// already monotonically non-increasing in Radiance; `"1"` or `"true"` enables strict cap).
+static MONO_SURV: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn mono_surv_enabled() -> bool {
+    *MONO_SURV.get_or_init(|| match std::env::var("RADIANCE_SPEC_MONO_SURV") {
+        Ok(v) => {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true")
+        }
+        Err(_) => false,
+    })
+}
 
 /// Maximum verify-step speculative window (`libr4d` decode kernel band = 64 query rows).
 pub const RAD_SCHED_MAX_SPEC: usize = 64;
@@ -415,7 +432,18 @@ impl DraftController {
     }
 
     /// Updates a sequence's conditional acceptance estimates and stop depth from a verify outcome.
-    pub fn adapt_observe(&self, s: &mut DraftAdapt, mut drafted: i32, mut accepted: i32) -> i32 {
+    pub fn adapt_observe(&self, s: &mut DraftAdapt, drafted: i32, accepted: i32) -> i32 {
+        self.adapt_observe_with_mono(s, drafted, accepted, mono_surv_enabled())
+    }
+
+    /// Updates a sequence's conditional acceptance estimates with explicit monotonic survival floor control.
+    pub fn adapt_observe_with_mono(
+        &self,
+        s: &mut DraftAdapt,
+        mut drafted: i32,
+        mut accepted: i32,
+        mono_surv: bool,
+    ) -> i32 {
         if !self.adapt {
             return self.p.max_depth;
         }
@@ -455,6 +483,13 @@ impl DraftController {
         for j in (drafted as usize)..(cap_d as usize) {
             let aj = s.a[j] as f64;
             s.a[j] = (aj + self.alpha * (edge - aj)) as f32;
+        }
+        if mono_surv {
+            for j in 1..(cap_d as usize) {
+                if s.a[j] > s.a[j - 1] {
+                    s.a[j] = s.a[j - 1];
+                }
+            }
         }
 
         if s.held < i32::MAX {
@@ -1414,5 +1449,33 @@ mod tests {
         assert_eq!(DraftController::cost_class(8), 3);
         assert_eq!(DraftController::cost_class(16), 4);
         assert_eq!(DraftController::cost_class(64), 4);
+    }
+
+    #[test]
+    fn monotonic_survival_floor_clamps_trailing_positions() {
+        let mut dc = DraftController::new();
+        assert_eq!(
+            dc.configure(DraftParams {
+                max_depth: 6,
+                adapt: true,
+                ..Default::default()
+            }),
+            RAD_OK
+        );
+        let mut s = DraftAdapt::default();
+        // Repeated rejections at position 0 push s.a[0] down; monotonic floor must keep
+        // later positions <= s.a[j - 1] instead of staying overly optimistic.
+        for _ in 0..4 {
+            dc.adapt_observe_with_mono(&mut s, 4, 0, true);
+        }
+        for j in 1..6 {
+            assert!(
+                s.a[j] <= s.a[j - 1] + 1e-6,
+                "position {j} ({}) > position {} ({})",
+                s.a[j],
+                j - 1,
+                s.a[j - 1]
+            );
+        }
     }
 }

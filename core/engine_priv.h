@@ -96,6 +96,12 @@ struct Engine::Rank {
     StepSlot* step_slots = nullptr;
     int32_t*  eog = nullptr;
     int32_t   n_eog = 0;
+
+    ~Rank() {
+        if (mover.detach_compute() < 0)
+            fatal("rank %d: refusing to free memory after the mover's copies did not drain: %s",
+                  index, rad_dev_last_error());
+    }
 };
 
 /* The tiers' work in flight (Engine::tier_tick): one copy batch per rank's transfer stream at a

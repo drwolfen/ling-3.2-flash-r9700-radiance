@@ -109,6 +109,161 @@ impl Table {
     }
 }
 
+/// Anti-thrashing gate for SuffixDecoding preemption against GPU draft heads.
+#[derive(Debug, Clone)]
+pub struct SuffixGate {
+    pub acc_ema: f32,
+    pub miss_streak: u32,
+    pub cooldown: u32,
+    pub steps: u32,
+    pub good_steps: u32,
+    pub last_rejected: bool,
+    pub sfx_burst_max: u32,
+    pub v2: bool,
+}
+
+impl Default for SuffixGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SuffixGate {
+    pub fn new() -> Self {
+        let v2 = match std::env::var("RADIANCE_SUFFIX_GATE_V2") {
+            Ok(v) => {
+                let s = v.trim();
+                !(s == "0" || s.eq_ignore_ascii_case("false"))
+            }
+            Err(_) => true,
+        };
+        let burst = std::env::var("RADIANCE_DRAFT_SUFFIX_BURST_MAX")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(12)
+            .max(1);
+        Self {
+            acc_ema: 0.90,
+            miss_streak: 0,
+            cooldown: 0,
+            steps: 0,
+            good_steps: 0,
+            last_rejected: false,
+            sfx_burst_max: burst,
+            v2,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.acc_ema = 0.90;
+        self.miss_streak = 0;
+        self.cooldown = 0;
+        self.steps = 0;
+        self.good_steps = 0;
+        self.last_rejected = false;
+    }
+
+    pub fn observe_head(&mut self) {
+        self.last_rejected = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn should_preempt(
+        &mut self,
+        prop_len: usize,
+        match_len: usize,
+        expect: f32,
+        min_match: usize,
+        min_expect: f32,
+        head_active: bool,
+        head_exp_acc: f32,
+        head_cost_ms: f32,
+        sfx_cost_ms: f32,
+        min_gain: f32,
+    ) -> bool {
+        if prop_len < min_match || expect < min_expect {
+            return false;
+        }
+        if head_active {
+            // Allow cold-start match_len == min_match on step 0 unless previously rejected;
+            // tighten anchor requirement after misses/rejections to prevent MTP thrashing.
+            let mut req_match = if self.steps == 0 && self.miss_streak == 0 && !self.last_rejected {
+                min_match
+            } else if self.steps > 0 && self.miss_streak == 0 && self.acc_ema >= 0.80 {
+                min_match + 1
+            } else {
+                min_match + 2
+            };
+            if self.v2 && self.last_rejected {
+                req_match = req_match.max(min_match + 3);
+            }
+            if match_len < req_match {
+                if self.cooldown > 0 {
+                    self.cooldown -= 1;
+                }
+                return false;
+            }
+        }
+        let proven_verbatim_relock =
+            self.v2 && self.good_steps >= 2 && match_len >= 12 && prop_len >= 8 && expect >= 8.0;
+        if self.cooldown > 0 {
+            if proven_verbatim_relock
+                || (match_len >= min_match + 2
+                    && prop_len >= min_match + 2
+                    && self.acc_ema >= 0.65)
+            {
+                self.cooldown = 0;
+            } else {
+                self.cooldown -= 1;
+                return false;
+            }
+        }
+        let eff_acc = if proven_verbatim_relock {
+            self.acc_ema.max(0.85)
+        } else {
+            self.acc_ema
+        };
+        let eff_expect = expect * eff_acc;
+        if eff_expect < min_expect {
+            return false;
+        }
+        if !head_active {
+            return true;
+        }
+        if eff_expect <= head_exp_acc {
+            return false;
+        }
+        let sfx_u = (1.0 + eff_expect) / sfx_cost_ms.max(1.0);
+        let head_u = (1.0 + head_exp_acc.max(0.0)) / head_cost_ms.max(1.0);
+        sfx_u >= head_u * min_gain
+    }
+
+    pub fn observe(&mut self, nd: u32, k: u32) {
+        if nd == 0 {
+            return;
+        }
+        let rate = k as f32 / nd as f32;
+        let alpha = if self.v2 && self.good_steps >= 3 && self.miss_streak == 0 {
+            0.25
+        } else {
+            0.45
+        };
+        self.acc_ema = (1.0 - alpha) * self.acc_ema + alpha * rate;
+        self.steps += 1;
+        self.last_rejected = k == 0 || (k < nd && (nd - k) >= 4 && k * 2 >= nd);
+        if k >= 4 && k * 2 >= nd {
+            self.good_steps += 1;
+        }
+        if k < 2 || k * 2 < nd {
+            self.miss_streak += 1;
+            self.cooldown = 16u32.min(2u32 << (self.miss_streak - 1).min(3));
+        } else {
+            self.miss_streak = 0;
+            self.cooldown = 0;
+        }
+    }
+}
+
 /// Incremental per-request suffix matcher and follower frequency scorer.
 #[derive(Debug, Clone, Default)]
 pub struct SuffixIndex {
@@ -117,6 +272,7 @@ pub struct SuffixIndex {
     follow: Table,
     filled: i64,
     k: i32,
+    gate: SuffixGate,
 }
 
 impl SuffixIndex {
@@ -137,6 +293,7 @@ impl SuffixIndex {
         self.follow.clear();
         self.filled = 0;
         self.k = 0;
+        self.gate.reset();
     }
 
     /// Sequence owner id this index tracks.
@@ -351,6 +508,80 @@ pub unsafe extern "C" fn rad_rust_suffix_propose(
     idx.propose(&seq, owner, min_match, max_rows, min_score, out_slice)
 }
 
+/// # Safety
+/// `s` must be null or a valid pointer to `SuffixIndex`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_suffix_gate_should_preempt(
+    s: *mut SuffixIndex,
+    prop_len: i32,
+    match_len: i32,
+    expect: f32,
+    min_match: i32,
+    min_expect: f32,
+    head_active: bool,
+    head_exp_acc: f32,
+    head_cost_ms: f32,
+    sfx_cost_ms: f32,
+    min_gain: f32,
+) -> bool {
+    let Some(idx) = s.as_mut() else {
+        return false;
+    };
+    if prop_len < 0 || match_len < 0 || min_match < 0 {
+        return false;
+    }
+    idx.gate.should_preempt(
+        prop_len as usize,
+        match_len as usize,
+        expect,
+        min_match as usize,
+        min_expect,
+        head_active,
+        head_exp_acc,
+        head_cost_ms,
+        sfx_cost_ms,
+        min_gain,
+    )
+}
+
+/// # Safety
+/// `s` must be null or a valid pointer to `SuffixIndex`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_suffix_gate_observe(
+    s: *mut SuffixIndex,
+    drafted: i32,
+    accepted: i32,
+) {
+    if let Some(idx) = s.as_mut() {
+        if drafted > 0 && accepted >= 0 {
+            idx.gate.observe(drafted as u32, accepted as u32);
+        }
+    }
+}
+
+/// # Safety
+/// `s` must be null or a valid pointer to `SuffixIndex`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_suffix_gate_observe_head(s: *mut SuffixIndex) {
+    if let Some(idx) = s.as_mut() {
+        idx.gate.observe_head();
+    }
+}
+
+/// # Safety
+/// `s` must be null or a valid pointer to `SuffixIndex`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_suffix_gate_burst_max(s: *const SuffixIndex) -> i32 {
+    s.as_ref().map_or(12, |idx| idx.gate.sfx_burst_max as i32)
+}
+
+/// # Safety
+/// `s` must be null or a valid pointer to `SuffixIndex`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_suffix_gate_cooling(s: *const SuffixIndex) -> bool {
+    s.as_ref().is_some_and(|idx| idx.gate.cooldown > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +657,33 @@ mod tests {
             assert_eq!(rad_rust_suffix_indexed(p), 0);
             rad_rust_suffix_free(p);
         }
+    }
+
+    #[test]
+    fn suffix_gate_v2_cooldown_relock_and_utility() {
+        let mut g = SuffixGate::new();
+        g.v2 = true;
+        // Step 0 without rejection passes with min_match=4 when utility beats head.
+        assert!(g.should_preempt(8, 4, 6.0, 4, 1.5, true, 1.8, 25.0, 32.0, 1.0));
+        // Full rejection triggers exponential cooldown=2 and last_rejected lock.
+        g.observe(8, 0);
+        assert!(g.last_rejected);
+        assert_eq!(g.miss_streak, 1);
+        assert_eq!(g.cooldown, 2);
+        assert!(!g.should_preempt(8, 5, 6.0, 4, 1.5, true, 1.8, 25.0, 32.0, 1.0));
+        assert_eq!(g.cooldown, 1);
+        // Second miss raises cooldown to 4 (exp backoff 2,4,8,16).
+        g.observe(8, 1);
+        assert_eq!(g.cooldown, 4);
+        // Good steps earn proven verbatim relock which clears cooldown immediately.
+        g.observe(10, 8);
+        g.observe(10, 9);
+        assert!(g.good_steps >= 2);
+        g.observe(8, 0);
+        assert!(g.cooldown > 0);
+        g.observe_head();
+        assert!(!g.last_rejected);
+        assert!(g.should_preempt(12, 12, 10.0, 4, 1.5, true, 1.8, 25.0, 32.0, 1.0));
+        assert_eq!(g.cooldown, 0);
     }
 }

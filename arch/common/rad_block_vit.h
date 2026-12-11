@@ -83,13 +83,14 @@ struct VisionTower {
     int declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ctx, Names& nm,
                 int64_t model_embd, int first_group, bool deepstack = false,
                 bool gate_weights = false, const char* prefix = "model.visual",
-                bool export_aux = false);
+                bool export_aux = false, const char* proj_prefix = nullptr);
     void step(RadCtx* c, const RadBatch* batch) const;
 };
 
 inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ctx,
                                 Names& nm, int64_t model_embd, int first_group, bool deepstack,
-                                bool gate_weights, const char* prefix, bool export_aux) {
+                                bool gate_weights, const char* prefix, bool export_aux,
+                                const char* proj_prefix) {
     on = false;
     if (!present(m) || ctx->max_enc_patches <= 0) return RAD_OK;
 
@@ -114,7 +115,8 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
     temporal = rad_meta_geti(m, "vision_config.temporal_patch_size", 0);
     chans    = rad_meta_geti(m, "vision_config.in_channels", 3);
     merge    = rad_meta_geti(m, "vision_config.spatial_merge_size", 0);
-    n_embd   = rad_meta_geti(m, "vision_config.out_hidden_size", 0);
+    const int64_t out_cfg = rad_meta_geti(m, "vision_config.out_hidden_size", 0);
+    n_embd   = proj_prefix ? model_embd : out_cfg;
     const int64_t npos = rad_meta_geti(m, "vision_config.num_position_embeddings", 0);
     theta    = (float)rad_meta_getf(m, "vision_config.rope_parameters.rope_theta",
                                     rad_meta_getf(m, "vision_config.rope_theta", 10000.0));
@@ -127,10 +129,18 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
                 (long long)ff, (long long)patch, (long long)merge, (long long)npos);
         return RAD_E_INVAL;
     }
-    /* The merger's rows replace token embeddings, so they must be the model's width. */
-    if (n_embd != model_embd) {
+    /* The merger's rows replace token embeddings, so they must be the model's width. When
+     * `proj_prefix` supplies an external projection (linear_proj), `out_hidden_size` in config may
+     * name the pre-projection width (`width * merge^2`). */
+    if (!proj_prefix && n_embd != model_embd) {
         fprintf(stderr, "radiance: the vision tower emits %lld-wide rows and the model embeds "
                         "%lld-wide tokens\n", (long long)n_embd, (long long)model_embd);
+        return RAD_E_INVAL;
+    }
+    if (proj_prefix && out_cfg > 0 && out_cfg != width * merge * merge && out_cfg != model_embd) {
+        fprintf(stderr, "radiance: vision_config.out_hidden_size (%lld) does not match "
+                        "width*merge^2 (%lld) or model hidden (%lld)\n", (long long)out_cfg,
+                (long long)(width * merge * merge), (long long)model_embd);
         return RAD_E_INVAL;
     }
     /* Deepstack feeds tower layers into the language model's early layers; a plugin that does not
@@ -219,12 +229,21 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
         l.down_w = bw(nm.f("v.blk.%d.fc2.weight", li),   nm.ckpt("%s.blocks.%d.mlp.linear_fc2.weight", prefix, li), RAD_BF16, { width, ff }, g);
         l.down_b = bw(nm.f("v.blk.%d.fc2.bias", li),     nm.ckpt("%s.blocks.%d.mlp.linear_fc2.bias", prefix, li),   RAD_BF16, { width }, g);
     }
+    const int64_t mf_w = proj_prefix ? n_embd : mm * width;
     mn_w = bw(nm.f("v.merger.norm.weight"), nm.ckpt("%s.merger.norm.weight", prefix), RAD_BF16, { width }, grp_model());
     mn_b = bw(nm.f("v.merger.norm.bias"),   nm.ckpt("%s.merger.norm.bias", prefix),   RAD_BF16, { width }, grp_model());
-    m1_w = bw(nm.f("v.merger.fc1.weight"),  nm.ckpt("%s.merger.linear_fc1.weight", prefix), RAD_BF16, { mm * width, mm * width }, grp_model());
-    m1_b = bw(nm.f("v.merger.fc1.bias"),    nm.ckpt("%s.merger.linear_fc1.bias", prefix),   RAD_BF16, { mm * width }, grp_model());
-    m2_w = bw(nm.f("v.merger.fc2.weight"),  nm.ckpt("%s.merger.linear_fc2.weight", prefix), RAD_BF16, { n_embd, mm * width }, grp_model());
-    m2_b = bw(nm.f("v.merger.fc2.bias"),    nm.ckpt("%s.merger.linear_fc2.bias", prefix),   RAD_BF16, { n_embd }, grp_model());
+    m1_w = bw(nm.f("v.merger.fc1.weight"),
+              proj_prefix ? nm.ckpt("%s.0.weight", proj_prefix) : nm.ckpt("%s.merger.linear_fc1.weight", prefix),
+              RAD_BF16, { mf_w, mm * width }, grp_model());
+    m1_b = bw(nm.f("v.merger.fc1.bias"),
+              proj_prefix ? nm.ckpt("%s.0.bias", proj_prefix)   : nm.ckpt("%s.merger.linear_fc1.bias", prefix),
+              RAD_BF16, { mf_w }, grp_model());
+    m2_w = bw(nm.f("v.merger.fc2.weight"),
+              proj_prefix ? nm.ckpt("%s.2.weight", proj_prefix) : nm.ckpt("%s.merger.linear_fc2.weight", prefix),
+              RAD_BF16, { n_embd, mf_w }, grp_model());
+    m2_b = bw(nm.f("v.merger.fc2.bias"),
+              proj_prefix ? nm.ckpt("%s.2.bias", proj_prefix)   : nm.ckpt("%s.merger.linear_fc2.bias", prefix),
+              RAD_BF16, { n_embd }, grp_model());
     if (!w_patch || !b_patch || !w_pos || !mn_w || !mn_b || !m1_w || !m1_b || !m2_w || !m2_b)
         return RAD_E_INVAL;
     for (int t = 0; t < n_ds; ++t) {
@@ -247,7 +266,7 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
     b_att = decl_b(b, nm.f("v.att"), RAD_BF16, { P, width });
     b_ff  = decl_b(b, nm.f("v.ff"),  RAD_BF16, { P, ff });
     b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width });
-    b_mf  = decl_b(b, nm.f("v.mf"),  RAD_BF16, { R, mm * width });
+    b_mf  = decl_b(b, nm.f("v.mf"),  RAD_BF16, { R, mf_w });
     b_out = decl_b(b, nm.f("v.out"), RAD_BF16, { R, n_embd });
     if (!b_x || !b_h || !b_qkv || !b_att || !b_ff || !b_mh || !b_mf || !b_out) return RAD_E_INVAL;
 
@@ -297,8 +316,8 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
         l.down = rw(b, gemm(P, width, ff, "none", l.down_w, l.down_b), { b_ff, b_x }, { b_x });
     }
     op_mln = rw(b, lnorm(P, mn_w, mn_b), { b_x }, { b_mh });
-    op_m1  = rw(b, gemm(R, mm * width, mm * width, "gelu", m1_w, m1_b), { b_mh }, { b_mf });
-    op_m2  = rw(b, gemm(R, n_embd, mm * width, "none", m2_w, m2_b), { b_mf }, { b_out });
+    op_m1  = rw(b, gemm(R, mf_w, mm * width, "gelu", m1_w, m1_b), { b_mh }, { b_mf });
+    op_m2  = rw(b, gemm(R, n_embd, mf_w, "none", m2_w, m2_b), { b_mf }, { b_out });
     /* A deepstack merger normalises after the view, over R rows of merge^2 * width. Its ops are
      * declared after the tower and issued between blocks; their working planes are consumed before
      * the next block. Each tap's output must survive until the language model reads it, so it is

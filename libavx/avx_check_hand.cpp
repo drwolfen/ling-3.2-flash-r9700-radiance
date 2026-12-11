@@ -2233,6 +2233,13 @@ void gen_cases(std::vector<Hand>& hs) {
                 .pi("M", M).pi("head_dim", hd).pi("n_head", nh).pi("n_head_kv", nkv)
                 .pf("theta", 5e6).pf("eps", 1e-6).ps("mode", "imrope").pi("rotary_dim", hd)
                 .ps("sections", "12 10 10");
+
+            add(hs, ("Ling-3.2-VL's interleaved GPT-J M-RoPE over three components" + sfx).c_str(),
+                   "rope", 1e-2).df(dt, { M, W }, 253, true)
+                .dense(RAD_I32, { 3, M }, pos)
+                .pi("M", M).pi("head_dim", hd).pi("n_head", nh).pi("n_head_kv", nkv)
+                .pf("theta", 6e6).pf("scale", 1.0).ps("mode", "bmrope").pi("rotary_dim", hd)
+                .ps("sections", "8 12 12");
         }
 
         /* ---- attention over entries of different prefixes ---------------------------------- *

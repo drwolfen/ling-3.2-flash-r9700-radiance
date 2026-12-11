@@ -268,6 +268,7 @@ typedef struct RadRustSamplerStageRowIn {
     size_t                      brk_singles_len;
     RadRustSamplerDryRepLimitFn rep_limit_cb;
     RadRustSamplerDryIsSingleFn is_single_cb;
+    int64_t                     dry_floor;
 } RadRustSamplerStageRowIn;
 
 typedef struct RadRustSamplerStageRowOut {
@@ -281,6 +282,9 @@ typedef struct RadRustSamplerStageRowOut {
 int64_t rad_rust_sampler_rows_for(int64_t max_seqs, int32_t max_spec, int64_t max_tok);
 bool    rad_rust_sampler_penalties_on(int32_t penalty_last_n, float rep, float freq, float pres);
 bool    rad_rust_sampler_dry_on(float multiplier, float base, int32_t penalty_last_n);
+bool    rad_rust_sampler_dry_gen_only(void);
+bool    rad_rust_sampler_dry_reset_on_think_close(void);
+bool    rad_rust_sampler_think_freeze(const int32_t* toks, int64_t n);
 bool    rad_rust_sampler_ngram_ban_on(int32_t ngram_ban_n);
 void    rad_rust_sampler_shard_mask(const uint32_t* mask_full, size_t full_words, int64_t vocab_off,
                                     int64_t n_vocab, int64_t n_vocab_local, uint32_t* dst,

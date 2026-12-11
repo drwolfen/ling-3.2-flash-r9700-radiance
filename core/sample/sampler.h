@@ -271,6 +271,8 @@ private:
          * newly committed tokens only. Read only when the request carries a thinking budget. */
         ReasoningCount                  think;
         size_t                          think_seen = 0;
+        int64_t                         think_start_out = -1;
+        int64_t                         dry_floor = 0;
         /* --draft-coupling: the linear draft's per-round states for the window the scheduler
          * published, bound by set_mtp_couple and consumed by build_step. `couple_n` is how many of
          * `couple` are live; 0 for a request whose drafts carry no coupled proposal. */

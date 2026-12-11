@@ -197,6 +197,10 @@ public:
     /* Rows [r0, r0 + n) along dim 0 of a plainly stored tensor, as a view owned here (a
      * RAD_MAP_ROWS piece). Null, with the reason logged, when the rows are not there. */
     const SrcTensor* rows(const SrcTensor& st, int64_t r0, int64_t n, const char* declared);
+    /* Expand [r0, r0 + n) rows from a br-row-blocked scale tensor `sc` into a [n, cols...]
+     * view owned here (so unaligned RAD_MAP_ROWS cuts can decode cleanly during rad-convert). */
+    const SrcTensor* expand_scale_rows(const SrcTensor& sc, int64_t r0, int64_t n, int64_t br,
+                                       const char* declared);
 
     /* FP8's block, from quantization_config.weight_block_size; 128x128 when it says nothing. */
     int64_t fp8_block_rows() const { return fp8_br_; }
@@ -419,7 +423,7 @@ struct CkptWeight {
  * for it yet (declare may add one later) or, for an optional weight, none of its tensors is
  * there; anything else with the reason in `why`. */
 int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, bool optional,
-                 CkptWeight* out, std::string* why);
+                 CkptWeight* out, std::string* why = nullptr, bool expand_fp8_rows = false);
 
 /* The quantiser name of a recipe rule rad-convert handles itself through ckpt_import_form. */
 constexpr const char* kImportRule = "import";

@@ -838,8 +838,8 @@ extern "C" int gen_shape_rope(const RadParam* p, int n_p, int operand, RadOpdDes
         q = e;
     }
     const bool multi = nc > 0 && (!std::strcmp(mode, "mrope") || !std::strcmp(mode, "imrope") ||
-                                  !std::strcmp(mode, "axial"));
-    if (multi && !std::strcmp(mode, "imrope")) nc = 3;
+                                  !std::strcmp(mode, "bmrope") || !std::strcmp(mode, "axial"));
+    if (multi && (!std::strcmp(mode, "imrope") || !std::strcmp(mode, "bmrope"))) nc = 3;
     GEN_RET(opd(kBF16, M, row), multi ? opd_idx(nc, M, M) : opd_idx(M, 0, M));
 }
 

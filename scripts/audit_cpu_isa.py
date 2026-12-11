@@ -54,6 +54,8 @@ def classify_fn(fn_name: str, is_rust: bool = False) -> str:
             "rad::mm::hpass_row(" in fn_name
             or "rad::mm::vpass_row(" in fn_name
             or "rad::mm::patch_row(" in fn_name
+            or "rad::(anonymous namespace)::prep_row_256(" in fn_name
+            or "rad::(anonymous namespace)::dot_any_256(" in fn_name
         )
     ) or (
         "compiler_builtins::math::libm_math::arch::x86::fma::fma_with_fma" in low

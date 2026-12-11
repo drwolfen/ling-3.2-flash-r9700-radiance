@@ -425,19 +425,20 @@ TEST(iq8r_shared_down_sets_its_inputs_group) {
  * the norms, and the four-bit experts reading the norm's E4M3 pair at w4a8. */
 TEST(bf16_and_four_bit_containers_keep_their_graphs) {
     struct Case { bool flash, w4; int world, rank; uint64_t hash; };
+    /* Hash pins reflect mw.ecnt declared with RAD_BUF_PERSIST (upstream v2.9.0 fix). */
     const Case cases[] = {
-        { false, false, 1, 0, 0x9ea3bb9e26062fdfull },
-        { false, false, 2, 0, 0x3ca5a59d73262c6dull },
-        { false, false, 2, 1, 0x7794afc624d4cb21ull },
-        { false, true,  1, 0, 0x6ca393a24d4229e3ull },
-        { false, true,  2, 0, 0xfb5d23f2fb632b6aull },
-        { false, true,  2, 1, 0xedd3a528ae6f1d26ull },
-        { true,  false, 1, 0, 0xaf398040e1e4a5dcull },
-        { true,  false, 2, 0, 0xfff13970beb7e5ebull },
-        { true,  false, 2, 1, 0x19329b7ce7dae494ull },
-        { true,  true,  1, 0, 0xff943e3aa14735d6ull },
-        { true,  true,  2, 0, 0xc7505425760a3ac9ull },
-        { true,  true,  2, 1, 0x3a75a03b431bfc2dull },
+        { false, false, 1, 0, (uint64_t)-9042413958470291816LL },
+        { false, false, 2, 0, (uint64_t)-2074984765438914948LL },
+        { false, false, 2, 1, (uint64_t)-7249089739862699372LL },
+        { false, true,  1, 0, 2520443754971105396ull },
+        { false, true,  2, 0, 6407818733964005211ull },
+        { false, true,  2, 1, (uint64_t)-7989971437752481433LL },
+        { true,  false, 1, 0, (uint64_t)-7543802000036306759LL },
+        { true,  false, 2, 0, 7775321754686628094ull },
+        { true,  false, 2, 1, 6444728060353182305ull },
+        { true,  true,  1, 0, (uint64_t)-8332345211577184321LL },
+        { true,  true,  2, 0, (uint64_t)-4146714046821722444LL },
+        { true,  true,  2, 1, 4454378576066805736ull },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();
@@ -735,6 +736,165 @@ TEST(declares_into_its_own_slot) {
     CHECK(bailing_hybrid::g_model[0].trunk_rot);
     CHECK(!bailing_hybrid::g_model[4].trunk_rot);
     CHECK_EQ(bailing_hybrid::g_model[4].s.n_layer, 24);
+}
+
+/* Ling-3.2-VL (72 layers + L72 MTP, q_lora=1536, group=8, first_k_dense=4, linear_proj.{0,2},
+ * bmrope "8 12 12", clamps on layers 64-71). */
+static MetaKV ling32_meta() {
+    MetaKV k = flash_meta();
+    k.m.name = "test-ling-3.2";
+    k.m.n_layers = 72;
+    k.m.n_embd = 4096;
+    k.m.n_head = 64;
+    k.m.n_head_kv = 64;
+    k.m.head_dim = 128;
+    k.m.n_ff = 10240;
+    k.m.n_vocab = 157184;
+    k.m.n_expert = 512;
+    std::string lim;
+    for (int i = 0; i < 72; ++i) {
+        if (i) lim += ' ';
+        lim += (i >= 64) ? "10" : "0";
+    }
+    k.drop("expert_swiglu_limit_list").drop("share_expert_swiglu_limit_list");
+    k.set("num_hidden_layers", "72")
+     .set("hidden_size", "4096")
+     .set("intermediate_size", "10240")
+     .set("moe_intermediate_size", "1280")
+     .set("moe_shared_expert_intermediate_size", "1280")
+     .set("num_attention_heads", "64")
+     .set("num_key_value_heads", "64")
+     .set("first_k_dense_replace", "4")
+     .set("layer_group_size", "8")
+     .set("q_lora_rank", "1536")
+     .set("vocab_size", "157184")
+     .set("rope_theta", "6000000")
+     .set("rope_interleave", "1")
+     .set("text_config.mrope_section", "8 12 12")
+     .set("expert_swiglu_limit_list", lim.c_str())
+     .set("share_expert_swiglu_limit_list", lim.c_str())
+     .set("vision_config.depth", "27")
+     .set("vision_config.hidden_size", "1152")
+     .set("vision_config.intermediate_size", "4304")
+     .set("vision_config.num_heads", "16")
+     .set("vision_config.patch_size", "16")
+     .set("vision_config.temporal_patch_size", "2")
+     .set("vision_config.spatial_merge_size", "2")
+     .set("vision_config.in_channels", "3")
+     .set("vision_config.num_position_embeddings", "2304")
+     .set("vision_config.out_hidden_size", "4608")
+     .set("vision_config.disable_merger_proj", "1");
+    return k;
+}
+
+TEST(ling32_vl_declares_72_layers_mtp_vit_bmrope_and_linear_proj) {
+    for (int world : { 1, 2 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            MetaKV mk = ling32_meta();
+            RadBuilder b;
+            flash_w4nl64_encs(&b);
+            RadBuildCtx ctx = ling_ctx(rank, world);
+            ctx.max_spec = 3;
+            ctx.max_enc_patches = 256;
+            REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+            const bailing_hybrid::Model& m = bailing_hybrid::g_model[rank];
+            CHECK(m.trunk_rot);
+            CHECK(m.norm_fed);
+            CHECK(m.have_mtp);
+            CHECK(m.media);
+            CHECK(m.vit.on);
+            CHECK_EQ(m.s.n_layer, 72);
+            CHECK_EQ(m.s.groups, 8);
+            CHECK_EQ(m.s.dense_layers, 4);
+            CHECK_EQ(m.s.q_lora, 1536);
+            CHECK(m.g.rope_mc);
+            CHECK_EQ(std::string(m.g.rope_mode), std::string("bmrope"));
+            CHECK_EQ(std::string(m.g.rope_sections), std::string("8 12 12"));
+
+            const RecWeight* fc1 = find_w(b, "v.merger.fc1.weight");
+            const RecWeight* fc2 = find_w(b, "v.merger.fc2.weight");
+            REQUIRE(fc1 != nullptr && fc2 != nullptr);
+            CHECK_EQ(fc1->d.shape[0], 4096LL);
+            CHECK_EQ(fc1->d.shape[1], 4608LL);
+            CHECK_EQ(fc2->d.shape[0], 4096LL);
+            CHECK_EQ(fc2->d.shape[1], 4096LL);
+            bool saw_lp0 = false, saw_lp2 = false;
+            for (const RecMap& mp : b.maps) {
+                if (mp.declared == "v.merger.fc1.weight" && mp.src.size() == 1 &&
+                    mp.src[0] == "linear_proj.0.weight")
+                    saw_lp0 = true;
+                if (mp.declared == "v.merger.fc2.weight" && mp.src.size() == 1 &&
+                    mp.src[0] == "linear_proj.2.weight")
+                    saw_lp2 = true;
+            }
+            CHECK(saw_lp0);
+            CHECK(saw_lp2);
+
+            int bm_ropes = 0;
+            for (const RecOp& o : b.ops) {
+                if (o.op != "rope") continue;
+                if (pstr(&o, "mode") == "bmrope") {
+                    CHECK_EQ(pstr(&o, "sections"), std::string("8 12 12"));
+                    ++bm_ropes;
+                }
+            }
+            CHECK_EQ(bm_ropes, (9 + 1) * 2);
+            CHECK_EQ(count_op(b, "scatter_rows"), 2);
+            CHECK_EQ(count_op(b, "swiglu_step"), 16);
+            steps_lint_clean(b, rank, world);
+        }
+    }
+}
+
+TEST(ling32_bf16_kda_with_iq8r_dense_trunk_probe) {
+    MetaKV mk = ling32_meta();
+    RadBuilder b;
+    b.encs.clear();
+    b.encs.push_back({ "ffn_gate_up_exps", i8h() });
+    b.encs.push_back({ "ffn_down_exps", i8h() });
+    b.encs.push_back({ "ffn_down_shexp", i8h() });
+    b.encs.push_back({ "ffn_gate_up.weight", iq8r() });
+    b.encs.push_back({ "ffn_down.weight", iq8r() });
+    b.encs.push_back({ "ffn_gate_up_shexp", iq8r() });
+    b.encs.push_back({ "blk.7.attn_output.weight", iq8r() });
+    b.encs.push_back({ "blk.15.attn_output.weight", iq8r() });
+    b.encs.push_back({ "blk.23.attn_output.weight", iq8r() });
+    b.encs.push_back({ "blk.31.attn_output.weight", iq8r() });
+    b.encs.push_back({ "blk.39.attn_output.weight", iq8r() });
+    b.encs.push_back({ "blk.47.attn_output.weight", iq8r() });
+    b.encs.push_back({ "blk.55.attn_output.weight", iq8r() });
+    b.encs.push_back({ "blk.63.attn_output.weight", iq8r() });
+    b.encs.push_back({ "blk.71.attn_output.weight", iq8r() });
+    b.encs.push_back({ "blk.72.attn_output.weight", iq8r() });
+    b.encs.push_back({ "", rad_enc_plain(RAD_BF16) });
+    RadBuildCtx ctx = ling_ctx(0, 2);
+    ctx.max_spec = 3;
+    ctx.max_enc_patches = 256;
+    REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const bailing_hybrid::Model& m = bailing_hybrid::g_model[0];
+    CHECK(m.trunk_rot);
+    CHECK(m.norm_fed);
+    CHECK_EQ(m.trunk_g8, 256);
+
+    int bf16_kda = 0, iq8r_ffn_or_mla = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.w.empty()) continue;
+        const std::string& wn = wname(b, o.w[0]);
+        if (wn.find("attn_qkv.") != std::string::npos ||
+            wn.find("blk.0.attn_output.") != std::string::npos) {
+            CHECK_EQ(o.op, std::string("gemm_nt"));
+            CHECK_EQ(pstr(&o, "dtype"), std::string("bf16"));
+            ++bf16_kda;
+        }
+        if (wn == "blk.0.ffn_gate_up.weight" || wn == "blk.7.attn_output.weight") {
+            CHECK_EQ(o.op, std::string("gemm_nt_q"));
+            CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+            ++iq8r_ffn_or_mla;
+        }
+    }
+    CHECK_EQ(bf16_kda, 64);
+    CHECK_EQ(iq8r_ffn_or_mla, 2);
+    steps_lint_clean(b, 0, 2);
 }
 
 RAD_TEST_MAIN()

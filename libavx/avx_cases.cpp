@@ -633,7 +633,7 @@ std::vector<Case> build_cases() {
     add("rope_table", { HI("M", 12), HI("rot", 64), HF("theta", 10000.0), HF("scale", 1.0),
                         HS("dtype", "f32") });
     for (const char* dt : { "f32", "bf16" }) {
-        for (const char* mode : { "neox", "gptj", "imrope" })
+        for (const char* mode : { "neox", "gptj", "imrope", "bmrope" })
             add("rope", { HI("M", 12), HI("head_dim", 128), HI("n_head", 4), HI("n_head_kv", 2),
                           HF("theta", 1e7), HF("scale", 1), HS("mode", mode),
                           HI("rotary_dim", 64), HS("sections", "11 11 10"), HS("dtype", dt),
@@ -736,6 +736,9 @@ std::vector<Case> build_cases() {
         add("rope", { HI("M", 12), HI("head_dim", 128), HI("n_head", 4), HI("n_head_kv", 2),
                       HF("theta", 1e7), HF("scale", 1.0), HS("mode", "imrope"),
                       HI("rotary_dim", 64), HS("sections", "11 11 10"), HS("dtype", dt) });
+        add("rope", { HI("M", 12), HI("head_dim", 128), HI("n_head", 4), HI("n_head_kv", 2),
+                      HF("theta", 6e6), HI("scale", 1.0), HS("mode", "bmrope"),
+                      HI("rotary_dim", 64), HS("sections", "8 12 12"), HS("dtype", dt) });
         add("rope", { HI("M", 12), HI("head_dim", 72), HI("n_head", 4), HI("n_head_kv", 4),
                       HF("theta", 10000.0), HF("scale", 1.0), HS("mode", "axial"),
                       HI("rotary_dim", 72), HS("sections", "18 18"), HS("dtype", dt) });

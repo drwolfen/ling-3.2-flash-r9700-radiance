@@ -884,8 +884,8 @@ extern "C" int RAD_SHAPES_FN(shape_rope)(const RadParam* p, int n_p, int operand
         q = e;
     }
     const bool multi = nc > 0 && (!std::strcmp(mode, "mrope") || !std::strcmp(mode, "imrope") ||
-                                  !std::strcmp(mode, "axial"));
-    if (multi && !std::strcmp(mode, "imrope")) nc = 3;
+                                  !std::strcmp(mode, "bmrope") || !std::strcmp(mode, "axial"));
+    if (multi && (!std::strcmp(mode, "imrope") || !std::strcmp(mode, "bmrope"))) nc = 3;
     const RadOpdDesc l[] = {
         opd((uint32_t)RAD_BF16, M, row),
         /* Not a lookup: the kernel computes sincos from the value, so any non-negative integer is
