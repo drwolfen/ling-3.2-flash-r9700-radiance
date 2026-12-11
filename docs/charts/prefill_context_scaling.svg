@@ -1,54 +1,69 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" font-family="ui-sans-serif, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
   <rect width="960" height="440" rx="12" fill="#0d1117"/>
-  <text x="32" y="38" fill="#f0f6fc" font-size="19" font-weight="700">Ling-3.2-Flash Uncensored (w4nl64) — Context Scaling &amp; Prefix Cache (Dual R9700 gfx1201)</text>
-  <text x="32" y="60" fill="#8b949e" font-size="13">Cold uncached prefill throughput (tok/s ↑) &amp; prefix-cached Turn-2 TTFT speedup (× ↑) — 100% NIAH recall 0.6K–130K</text>
+  <text x="32" y="38" fill="#f0f6fc" font-size="19" font-weight="700">Ling-3.2-Flash Uncensored (w4nl64) — Pass 2 v1.1.0 vs v1.0.0 vs rc1 (Dual R9700)</text>
+  <text x="32" y="60" fill="#8b949e" font-size="13">Cold uncached prefill throughput (tok/s ↑, checkpoint=4096 vs 2048) &amp; Turn-2 prefix-cached TTFT speedup — 100% NIAH recall 0.6K–130K</text>
 
-  <!-- Left panel: Cold Prefill tok/s -->
   <rect x="28" y="80" width="445" height="330" rx="8" fill="#161b22" stroke="#30363d"/>
-  <text x="48" y="106" fill="#c9d1d9" font-size="14" font-weight="600">Cold Prefill Throughput (tok/s, higher is better ↑)</text>
-  <line x1="65" y1="360" x2="450" y2="360" stroke="#30363d"/>
-  <!-- Gridlines max 600 -->
-  <line x1="65" y1="295" x2="450" y2="295" stroke="#21262d" stroke-dasharray="3 3"/>
-  <text x="35" y="299" fill="#8b949e" font-size="11">150</text>
-  <line x1="65" y1="230" x2="450" y2="230" stroke="#21262d" stroke-dasharray="3 3"/>
-  <text x="35" y="234" fill="#8b949e" font-size="11">300</text>
-  <line x1="65" y1="165" x2="450" y2="165" stroke="#21262d" stroke-dasharray="3 3"/>
-  <text x="35" y="169" fill="#8b949e" font-size="11">450</text>
-  <line x1="65" y1="125" x2="450" y2="125" stroke="#21262d" stroke-dasharray="3 3"/>
-  <text x="35" y="129" fill="#8b949e" font-size="11">540</text>
+  <text x="48" y="106" fill="#c9d1d9" font-size="14" font-weight="600">Cold Prefill: v1.1.0 vs v1.0.0 (tok/s ↑)</text>
+  <line x1="65" y1="360" x2="452" y2="360" stroke="#30363d"/>
+  <line x1="65" y1="300" x2="452" y2="300" stroke="#21262d" stroke-dasharray="3 3"/><text x="32" y="304" fill="#8b949e" font-size="11">200</text>
+  <line x1="65" y1="240" x2="452" y2="240" stroke="#21262d" stroke-dasharray="3 3"/><text x="32" y="244" fill="#8b949e" font-size="11">400</text>
+  <line x1="65" y1="180" x2="452" y2="180" stroke="#21262d" stroke-dasharray="3 3"/><text x="32" y="184" fill="#8b949e" font-size="11">600</text>
+  <line x1="65" y1="120" x2="452" y2="120" stroke="#21262d" stroke-dasharray="3 3"/><text x="32" y="124" fill="#8b949e" font-size="11">800</text>
 
-  <!-- rc1 baseline dashed line at 187.6 tok/s: y = 360 - (187.6/540)*235 = 278.4 -->
-  <line x1="65" y1="278.4" x2="450" y2="278.4" stroke="#f85149" stroke-width="1.5" stroke-dasharray="6 4"/>
-  <text x="275" y="272" fill="#ff7b72" font-size="11" font-weight="600">rc1 @37.5K: 187.6 tok/s</text>
+  <!-- rc1 187.6: y = 360 - 187.6/800*240 = 303.7 -->
+  <line x1="65" y1="303.7" x2="452" y2="303.7" stroke="#f85149" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="275" y="297" fill="#ff7b72" font-size="11" font-weight="600">rc1 @37.5K: 187.6</text>
 
-  <!-- Bars: 608 (104.1), 4.2K (259.5), 19.6K (411.5), 33.9K (510.7), 67.7K (509.2), 130.1K (468.5) -->
-  <!-- h = val/540 * 235 -->
-  <rect x="78" y="314.7" width="44" height="45.3" rx="3" fill="#388bfd"/><text x="100" y="308" text-anchor="middle" fill="#c9d1d9" font-size="11">104.1</text><text x="100" y="378" text-anchor="middle" fill="#8b949e" font-size="11">0.6K</text>
-  <rect x="140" y="247.1" width="44" height="112.9" rx="3" fill="#388bfd"/><text x="162" y="240" text-anchor="middle" fill="#c9d1d9" font-size="11">259.5</text><text x="162" y="378" text-anchor="middle" fill="#8b949e" font-size="11">4.2K</text>
-  <rect x="202" y="180.9" width="44" height="179.1" rx="3" fill="#58a6ff"/><text x="224" y="174" text-anchor="middle" fill="#f0f6fc" font-size="11" font-weight="600">411.5</text><text x="224" y="378" text-anchor="middle" fill="#8b949e" font-size="11">19.6K</text>
-  <rect x="264" y="137.7" width="44" height="222.3" rx="3" fill="#3fb950"/><text x="286" y="131" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">510.7</text><text x="286" y="378" text-anchor="middle" fill="#8b949e" font-size="11">33.9K</text>
-  <rect x="326" y="138.4" width="44" height="221.6" rx="3" fill="#3fb950"/><text x="348" y="131" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">509.2</text><text x="348" y="378" text-anchor="middle" fill="#8b949e" font-size="11">67.7K</text>
-  <rect x="388" y="156.1" width="44" height="203.9" rx="3" fill="#2ea043"/><text x="410" y="149" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="600">468.5</text><text x="410" y="378" text-anchor="middle" fill="#8b949e" font-size="11">130.1K</text>
-  <text x="257" y="398" text-anchor="middle" fill="#8b949e" font-size="11">Prompt Length (Tokens) — Peak +2.72x vs rc1</text>
+  <!-- Paired bars: v1.0.0 (slate blue) + v1.1.0 (bright green). Scale 240/800 = 0.30 px per tok/s -->
+  <!-- 0.6K: 104.1 vs 104.4 -->
+  <rect x="74" y="328.8" width="20" height="31.2" rx="2" fill="#388bfd"/><rect x="96" y="328.7" width="20" height="31.3" rx="2" fill="#3fb950"/>
+  <text x="95" y="378" text-anchor="middle" fill="#8b949e" font-size="11">0.6K</text>
+  <!-- 4.2K: 259.5 vs 356.0 -->
+  <rect x="137" y="282.1" width="20" height="77.9" rx="2" fill="#388bfd"/><rect x="159" y="253.2" width="20" height="106.8" rx="2" fill="#3fb950"/>
+  <text x="169" y="246" text-anchor="middle" fill="#7ee787" font-size="10" font-weight="600">356</text>
+  <text x="158" y="378" text-anchor="middle" fill="#8b949e" font-size="11">4.2K</text>
+  <!-- 19.6K: 411.5 vs 569.4 -->
+  <rect x="200" y="236.5" width="20" height="123.5" rx="2" fill="#388bfd"/><rect x="222" y="189.2" width="20" height="170.8" rx="2" fill="#3fb950"/>
+  <text x="232" y="182" text-anchor="middle" fill="#7ee787" font-size="10" font-weight="600">569</text>
+  <text x="221" y="378" text-anchor="middle" fill="#8b949e" font-size="11">19.6K</text>
+  <!-- 33.9K: 510.7 vs 741.6 -->
+  <rect x="263" y="206.8" width="20" height="153.2" rx="2" fill="#388bfd"/><rect x="285" y="137.5" width="20" height="222.5" rx="2" fill="#3fb950"/>
+  <text x="295" y="130" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">741.6</text>
+  <text x="284" y="378" text-anchor="middle" fill="#8b949e" font-size="11">33.9K</text>
+  <!-- 67.7K: 509.2 vs 719.3 -->
+  <rect x="326" y="207.2" width="20" height="152.8" rx="2" fill="#388bfd"/><rect x="348" y="144.2" width="20" height="215.8" rx="2" fill="#3fb950"/>
+  <text x="358" y="137" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">719.3</text>
+  <text x="347" y="378" text-anchor="middle" fill="#8b949e" font-size="11">67.7K</text>
+  <!-- 130.1K: 468.5 vs 619.9 -->
+  <rect x="389" y="219.5" width="20" height="140.5" rx="2" fill="#388bfd"/><rect x="411" y="174.0" width="20" height="186.0" rx="2" fill="#3fb950"/>
+  <text x="421" y="167" text-anchor="middle" fill="#7ee787" font-size="10" font-weight="600">619.9</text>
+  <text x="410" y="378" text-anchor="middle" fill="#8b949e" font-size="11">130.1K</text>
+  <text x="257" y="398" text-anchor="middle" fill="#8b949e" font-size="11">Blue: v1.0.0 (ckpt=2048) · Green: v1.1.0 (ckpt=4096, +45.2% peak)</text>
 
-  <!-- Right panel: Prefix Cache Warm TTFT & Speedup -->
+  <!-- Right panel: Prefix Cache Warm TTFT (seconds, lower is better ↓) -->
   <rect x="488" y="80" width="444" height="330" rx="8" fill="#161b22" stroke="#30363d"/>
-  <text x="508" y="106" fill="#c9d1d9" font-size="14" font-weight="600">Warm Prefix-Cached Turn-2 TTFT Speedup (× ↑)</text>
+  <text x="508" y="106" fill="#c9d1d9" font-size="14" font-weight="600">v1.1.0 Cold vs Prefix-Cached Turn-2 TTFT (s ↓)</text>
   <line x1="530" y1="360" x2="910" y2="360" stroke="#30363d"/>
-  <line x1="530" y1="295" x2="910" y2="295" stroke="#21262d" stroke-dasharray="3 3"/><text x="502" y="299" fill="#8b949e" font-size="11">16x</text>
-  <line x1="530" y1="230" x2="910" y2="230" stroke="#21262d" stroke-dasharray="3 3"/><text x="502" y="234" fill="#8b949e" font-size="11">32x</text>
-  <line x1="530" y1="165" x2="910" y2="165" stroke="#21262d" stroke-dasharray="3 3"/><text x="502" y="169" fill="#8b949e" font-size="11">48x</text>
-  <line x1="530" y1="125" x2="910" y2="125" stroke="#21262d" stroke-dasharray="3 3"/><text x="502" y="129" fill="#8b949e" font-size="11">64x</text>
+  <line x1="530" y1="300" x2="910" y2="300" stroke="#21262d" stroke-dasharray="3 3"/><text x="498" y="304" fill="#8b949e" font-size="11">60s</text>
+  <line x1="530" y1="240" x2="910" y2="240" stroke="#21262d" stroke-dasharray="3 3"/><text x="494" y="244" fill="#8b949e" font-size="11">120s</text>
+  <line x1="530" y1="180" x2="910" y2="180" stroke="#21262d" stroke-dasharray="3 3"/><text x="494" y="184" fill="#8b949e" font-size="11">180s</text>
+  <line x1="530" y1="120" x2="910" y2="120" stroke="#21262d" stroke-dasharray="3 3"/><text x="494" y="124" fill="#8b949e" font-size="11">240s</text>
 
-  <!-- rc1 25.4x line: 360 - (25.4/64)*235 = 266.7 -->
-  <line x1="530" y1="266.7" x2="910" y2="266.7" stroke="#f85149" stroke-width="1.5" stroke-dasharray="6 4"/>
-  <text x="545" y="260" fill="#ff7b72" font-size="11" font-weight="600">rc1 @37.5K: 25.4x (7.85s)</text>
+  <!-- Bars: Cold TTFT (11.9, 34.4, 45.7, 94.1, 209.8) vs Warm TTFT (3.9, 6.3, 5.0, 5.9, 7.4). Scale 1 px = 1 s -->
+  <rect x="546" y="348.1" width="22" height="11.9" rx="2" fill="#6e7681"/><rect x="570" y="356.1" width="22" height="3.9" rx="2" fill="#a371f7"/>
+  <text x="581" y="341" text-anchor="middle" fill="#d2a8ff" font-size="10">3.9s</text><text x="569" y="378" text-anchor="middle" fill="#8b949e" font-size="11">4.2K</text>
 
-  <!-- Bars: 4.2x (3.90s), 9.0x (5.30s), 13.3x (4.99s), 37.3x (3.57s), 59.4x (4.67s) -->
-  <rect x="550" y="344.6" width="54" height="15.4" rx="3" fill="#a371f7"/><text x="577" y="338" text-anchor="middle" fill="#d2a8ff" font-size="11">4.2x (3.9s)</text><text x="577" y="378" text-anchor="middle" fill="#8b949e" font-size="11">4.2K</text>
-  <rect x="622" y="327.0" width="54" height="33.0" rx="3" fill="#a371f7"/><text x="649" y="320" text-anchor="middle" fill="#d2a8ff" font-size="11">9.0x (5.3s)</text><text x="649" y="378" text-anchor="middle" fill="#8b949e" font-size="11">19.6K</text>
-  <rect x="694" y="311.2" width="54" height="48.8" rx="3" fill="#a371f7"/><text x="721" y="304" text-anchor="middle" fill="#d2a8ff" font-size="11">13.3x (5.0s)</text><text x="721" y="378" text-anchor="middle" fill="#8b949e" font-size="11">33.9K</text>
-  <rect x="766" y="223.0" width="54" height="137.0" rx="3" fill="#8957e5"/><text x="793" y="216" text-anchor="middle" fill="#e2c5ff" font-size="11" font-weight="600">37.3x (3.6s)</text><text x="793" y="378" text-anchor="middle" fill="#8b949e" font-size="11">67.7K</text>
-  <rect x="838" y="141.9" width="54" height="218.1" rx="3" fill="#d2a8ff"/><text x="865" y="134" text-anchor="middle" fill="#f0f6fc" font-size="11" font-weight="700">59.4x (4.7s)</text><text x="865" y="378" text-anchor="middle" fill="#8b949e" font-size="11">130.1K</text>
-  <text x="710" y="398" text-anchor="middle" fill="#8b949e" font-size="11">Cached KV + Linear KDA State Snapshot (checkpoint=2048)</text>
+  <rect x="618" y="325.6" width="22" height="34.4" rx="2" fill="#6e7681"/><rect x="642" y="353.7" width="22" height="6.3" rx="2" fill="#a371f7"/>
+  <text x="653" y="346" text-anchor="middle" fill="#d2a8ff" font-size="10">6.3s</text><text x="641" y="378" text-anchor="middle" fill="#8b949e" font-size="11">19.6K</text>
+
+  <rect x="690" y="314.3" width="22" height="45.7" rx="2" fill="#6e7681"/><rect x="714" y="355.0" width="22" height="5.0" rx="2" fill="#a371f7"/>
+  <text x="725" y="348" text-anchor="middle" fill="#d2a8ff" font-size="10">5.0s</text><text x="713" y="378" text-anchor="middle" fill="#8b949e" font-size="11">33.9K</text>
+
+  <rect x="762" y="265.9" width="22" height="94.1" rx="2" fill="#6e7681"/><rect x="786" y="354.1" width="22" height="5.9" rx="2" fill="#a371f7"/>
+  <text x="797" y="347" text-anchor="middle" fill="#d2a8ff" font-size="10">5.9s</text><text x="785" y="378" text-anchor="middle" fill="#8b949e" font-size="11">67.7K</text>
+
+  <rect x="834" y="150.2" width="22" height="209.8" rx="2" fill="#6e7681"/><rect x="858" y="352.6" width="22" height="7.4" rx="2" fill="#d2a8ff"/>
+  <text x="869" y="345" text-anchor="middle" fill="#f0f6fc" font-size="10" font-weight="700">7.4s (28.3x)</text><text x="857" y="378" text-anchor="middle" fill="#8b949e" font-size="11">130.1K</text>
+  <text x="710" y="398" text-anchor="middle" fill="#8b949e" font-size="11">Gray: Cold TTFT · Purple: Warm Prefix-Cached TTFT (3.9–7.4 s)</text>
 </svg>

@@ -2,6 +2,23 @@
 
 All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` + `v2.7–v2.9` upstream ports & [Affinity](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) optimizations, tuned for dual AMD Radeon AI PRO R9700 `gfx1201` + dual Xeon AVX-512 hosts serving **OpenUncensored/Ling-3.2-flash-Uncensored**).
 
+## [v1.1.0] - 2026-12-11
+
+### Pass 2 Retrospective & Fixes (`docs/pass2-retrospective.md`)
+- **Unclosed-`<think>` Standalone JSON Recovery (`crates/rad-text/src/chatparse.rs`, `Dockerfile`):** Added `RADIANCE_RECOVER_UNCLOSED_THINK_JSON=1` (opt-in via env, off in raw ABI unit defaults) + `is_balanced_json_object` / `promote_unclosed_think_json` in `ReplyStream::finish`. When a model omits `</think>` on an implicit open think block and writes a complete balanced `{...}` JSON object inside `reasoning` with empty `content` and `tool_calls`, non-streaming replies promote `reasoning` -> `content` cleanly.
+- **Unblocked `4096`-Token Prefill Chunks (`radiance.yaml`):** Raised `checkpoint-interval` from `2048` -> `4096` so `max-num-batched-tokens: 8192` uses `4096`-token prefill chunks instead of silently capping at `2048`. Documented `arch/bailing_hybrid/bailing_hybrid.cpp:923` `bf16`-only KV requirement (`kv-cache-dtype: i8` rejected as `RAD_E_UNSUPPORTED`).
+- **Agent Turn Timeout Prevention (`radiance.yaml`):** Lowered default `thinking-token-budget` from `24576` -> `4096` so multi-turn Terminus-2/agent turns stay inside LiteLLM's `600s` HTTP client ceiling without spawning overlapping background retry streams.
+
+### Verified (`v1.1.0` Gates, Live Benchmarks & TB13 Pass 2 Retry)
+- **Build & Audit Gates:** `15/15` Rust crates (`RUSTFLAGS="-D warnings"`), `build-host`, `build-hip`, `172/172` CTest (`3` skipped) + `11/11` `RAD_TEST_CPU_BUDGET=0` tests, `audit_cpu_isa.py build-hip` (`0` violations), `verify_ling32_cpu_oracle.py` (`5/5`), and `docker/build.sh -J 8 -B 10 -E dashboard_page` (`0` CTest failures).
+- **Live Dual-R9700 Benchmarks (`docs/benchmarks-v1.1.0.md`):**
+  - Boot 3 (`ling32-radiance.service`): `146.52 s`, `0` warnings, `0` host-only GEMMs, `chunk geometry ... prefill chunks of at most 4096`.
+  - Cold prefill speedup vs `v1.0.0`: **`+37.2%`** @ `4.2K` (`356.0 tok/s`), **`+38.4%`** @ `19.6K` (`569.4 tok/s`), **`+45.2%`** @ `33.9K` (**`741.6 tok/s`**, **`3.95×` vs `rc1`**), **`+41.2%`** @ `67.7K` (`719.3 tok/s`), **`+32.3%`** @ `130.1K` (`619.9 tok/s`), `100%` cold & prefix-cached NIAH recall (`max 89.0°C` junction).
+  - `verify_ling32_gpu.py` `9/9` PASS; `c=2` agg `9.17 tok/s`; warm `c=1` MTP `pos0 = 74.17%`; SVG `6.92 s`.
+- **Terminal-Bench Pass 2 Retry (`ling32_tb13_v110_retry` across the `6` `v1.0.0` `agent_timeout` tasks):** **`password-recovery` flipped `agent_timeout -> PASS` (`2/2`)** -> combined verified TB13 **`7 / 13` (`53.85%`)** vs `DS4.1-1017` `5/13` (`38.46%`); timeouts cut `6 -> 3`; `write-compressor` jumped `0/3 -> 2/3` and `vim-terminal-task` jumped `0/5 -> 4/5` (`failure_mode=unset`).
+
+---
+
 ## [v1.0.0] - 2026-12-11
 
 ### Added & Changed (Ling-3.2-Flash Uncensored + Affinity/Upstream Ports + `gfx1201` Tuning)
