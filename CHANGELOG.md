@@ -1,6 +1,34 @@
 # Changelog
 
-All notable changes to `qwen3.8-flash-next-r9700-radiance` (fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` tuned for dual AMD Radeon AI PRO R9700 `gfx1201` + dual Xeon AVX-512 hosts serving **Qwen3.8-Flash-Next Uncensored IQR-V4**).
+All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` + `v2.7–v2.9` upstream ports & [Affinity](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) optimizations, tuned for dual AMD Radeon AI PRO R9700 `gfx1201` + dual Xeon AVX-512 hosts serving **OpenUncensored/Ling-3.2-flash-Uncensored**).
+
+## [v1.0.0] - 2026-12-11
+
+### Added & Changed (Ling-3.2-Flash Uncensored + Affinity/Upstream Ports + `gfx1201` Tuning)
+- **Ling-3.2-Flash (`bailing_moe_v3_vl`) End-to-End Enablement & Recipes:**
+  - Configured [`OpenUncensored/Ling-3.2-flash-Uncensored`](https://huggingface.co/OpenUncensored/Ling-3.2-flash-Uncensored) (`72` main layers [`60` KDA linear + `12` MLA] + Layer-`72` `GlmMtp`, `512` routed + `1` shared expert, `qwen3_moe_vit` vision tower + `linear_proj.{0,2}`) via `data/recipes/ling-3.2-flash-iq8r-w4nl64.recipe` and `ling-3.2-flash-iq8r-iqr-v4.recipe`.
+  - Audited `docs/ling32-spec/SPEC.md`, `docs/affinity-patch-audit.md`, and `docs/related-engines-audit.md` across Affinity (`v1.0.0–v6.10.0`) and upstream `v2.7–v2.9` / peer engines (`Strata`, `llama.cpp`, `SGLang`, `radiance-hy4flash`).
+- **Batch 1 — Core Runtime, Startup & Upstream `v2.7–v2.9` Ports:**
+  - `aql.cpp` / `rad-io/table_copy.rs` 44 NUMA-0 threads for faster pinned pool copy & staging; upstream `v2.6.0..upstream/main` fixes across `mover`, `stage`, `ckpt_store`, `paging`, `cputail`, `device` DMA/XP wait, `hostarena` `pin`/`deferred_free`, `kvtier` livelock prevention, `ctx`/`issue` `lane1_slot` & `kvstage_drain`, `engine`/`engine_bringup`, `rad-place/heat.rs` `find_next_cold`, `rad-kld`/`rad-format` debug overflow guards, and `bailing_hybrid` `yarn_from`.
+- **Batch 2 — `gfx1201` Kernels (`libr4d`):**
+  - `r4d_mla.hip`: `expand_kv_wmma` & `expand_rows_wmma` (`96–128` VGPRs, `0` spills) + `__attribute__((amdgpu_waves_per_eu(8, 16)))` on `attend` (`64` VGPRs, `0` spills) and `merge` (`45` VGPRs, `0` spills).
+  - `r4d_moe_iqr.hip`: IQR kernel optimizations (`0` spills on edited kernels).
+  - `r4d_fused_quant.hip`: Added `NARROW_TOK` fast dispatch (`M <= 64 && !ch && !wide && nkb >= 2 && M * nkb <= 1024`, `32` VGPRs, `0` spills).
+- **Batch 3 — Wave C Rust Crates (`rad-sched`, `rad-sample`, `rad-text`) & Container Defaults (`Dockerfile`):**
+  - `rad-sched/src/step_cost.rs`: `RADIANCE_SPEC_RECOVERY_V2=1` (fast downward recovery + neighbor rescaling `|k2 - k| <= 4`, stale wide-`q` `+35.0 ms` ceiling, excluding `< K_CLIP_AFTER` upward clipping so genuine slow transitions calibrate cleanly) and `RADIANCE_SPEC_QUAD_PRIOR=1` (`1.0 + 0.08*q + 0.006*q*q` baked into container ENV).
+  - `rad-sched/src/suffix.rs`: `SuffixGate` V2 (`RADIANCE_SUFFIX_GATE_V2=1`) with adaptive match tightening, exponential cooldown (`2,4,8,16`), `proven_verbatim_relock`, and `sfx_burst_max=12`.
+  - `rad-text/src/chatparse.rs`: Added `split_thinking_fallback` for Ling-3 `<tool_call>NAME\n<arg_key>...<arg_value>...</arg_value></tool_call>`.
+  - `rad-sample/src/{accept,sampler}.rs`: Added `ThinkFreezeParams` (`RADIANCE_THINK_FREEZE_BREAKER=1`, `FREEZE_DISTINCT=56` wired to `force_close`), `RADIANCE_DRY_GEN_ONLY=1` (`Dockerfile` ENV), `RADIANCE_DRY_RESET_ON_THINK_CLOSE=1`, and opt-in `CactusParams`.
+
+### Verified (`v1.0.0` Gates & Live Benchmarks)
+- **Build & Test Gates:** All `15` Rust crates pass `RUSTFLAGS="-D warnings" cargo test --offline --workspace --release`; `audit_cpu_isa.py build-hip` reports `0 violation(s)` across `7` targets; `verify_ling32_cpu_oracle.py` `5/5` PASS; `0` HIP register spills on all modified/Ling-3.2 hot kernels; `docker/build.sh -J 16 -B 5 -E dashboard_page` passed cleanly (`0` CTest failures).
+- **Live Dual-R9700 (`v1.0.0`, `docs/benchmarks-v1.0.0.md`):**
+  - `verify_ling32_gpu.py` `9/9` PASS (`0` warnings, `0` host-only GEMMs, Think-OFF/ON, Vision PNG+SVG, `<tool_call>`, uncensored assembly reply, `524,304` KV tokens).
+  - Warm `c=1` decode **`9.59 tok/s`** (`MTP pos0 = 72.88%`); `c=2` **`9.02 tok/s`** agg; Vision PNG **`5.69 s`**, SVG **`7.23 s`**.
+  - Context scaling (`100%` cold & warm NIAH recall `0.6K–130K`): up to **`510.7 tok/s`** cold prefill (`33.9K`, **`+2.72×` vs `rc1` `187.6`**) and **`468.5 tok/s`** at `130.1K`, with warm prefix-cached TTFT **`3.57–5.30 s`** (**`59.4×`** speedup at `130.1K`). Peak junction `85.0°C`.
+- **Terminal-Bench Core 0.1.1 (13 tasks, `terminus-2`, `1800s` budget):** **`6 / 13` (`46.15%`)**, outperforming `DeepSeek-V4.1-Flash-1017` (`5 / 13`, `38.46%`).
+
+---
 
 ## [v3.0.0] - 2026-12-09
 
