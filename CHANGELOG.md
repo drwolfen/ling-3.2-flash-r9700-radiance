@@ -2,6 +2,25 @@
 
 All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` + `v2.7–v2.9` upstream ports & [Affinity](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) optimizations, tuned for dual AMD Radeon AI PRO R9700 `gfx1201` + dual Xeon AVX-512 hosts serving **OpenUncensored/Ling-3.2-flash-Uncensored**).
 
+## [v2.0.0] - 2026-12-12
+
+### Added & Changed
+- **IQ8R KDA projections** (`data/recipes/ling-3.2-flash-iq8rkda-w4nl64.recipe`): `attn_qkv/forget/gate/output` of the 63 KDA layers move from BF16 to IQ8R. Static weights `14.22` -> `8.36 GiB` per card; resident routed experts `1.7` -> `7.72 GiB`.
+- **MTP layer 72 pinned in VRAM** (`core/place/planner.cpp`): `blk.72.*` (layer >= `meta.n_layers` with a declared drafter) is ranked ahead of trunk experts. Test: `draft_layer_past_n_layers_pins_ahead_of_trunk`.
+- **Thinking controls:** `reasoning_effort` maps to `thinking_token_budget` (`crates/rad-server/src/oai.rs`); `RADIANCE_THINK_SOFT_CLOSE_FRAC` closes `<think>` at the next newline past a fraction of the budget (`core/sample/sampler.cpp`, `crates/rad-sample`).
+- **Optional FP8 E4M3 MLA latent cache** (`kv-cache-dtype: fp8`) with `r4d_rad_mla_attn_paged_fp8kv`, `..._tile_fp8kv`, `r4d_rad_mla_expand_paged_fp8kv`, plus optional f16 KDA state (`state-cache-dtype: f16`). Opt-in: it degrades reasoning quality.
+- **TP2 weight prefetch beside the all-reduce** on KDA, MLA and dense layers (`arch/bailing_hybrid/bailing_hybrid.cpp`).
+- **Schema:** optional `kv_dtype` declared on `mla_attn_paged` and `mla_expand_paged` (`abi/rad_op_schemas.h`, `docs/OPS.md`).
+
+### Rejected after measurement
+- `RADIANCE_MOE_NT_LOAD=1` halves decode (`5.59` vs `10.69 tok/s`); `RADIANCE_LOGITS_NT_LOAD`, `RADIANCE_GDN_RU_NT_MB`, `state-cache-dtype f16` are within noise; `max-num-batched-tokens: 4096` cuts 34K prefill by 40%.
+
+### Verified
+- Rust workspace `-D warnings`, host and HIP CTest (`251/252`; `trigger_test` passes standalone), `audit_hip_spills` (0 on edited kernels), `audit_cpu_isa` (0), `r4d_selftest` (0 failures).
+- `verify_ling32_gpu.py` 9/9, needle retrieval correct to `130.1K`, decode `8.81` -> `10.36 tok/s`, verbosity `9/10` -> `10/10` with `-41%` tokens. Details: `docs/benchmarks-v2.0.0.md`.
+
+---
+
 ## [v1.1.0] - 2026-12-11
 
 ### Pass 2 Retrospective & Fixes (`docs/pass2-retrospective.md`)

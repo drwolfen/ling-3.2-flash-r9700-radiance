@@ -1,12 +1,27 @@
 # ling-3.2-flash-r9700-radiance
 
-[![Version](https://img.shields.io/badge/release-v1.1.0-brightgreen.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v1.1.0)
-[![Docker](https://img.shields.io/badge/ghcr.io-ling--3.2--flash--r9700--radiance:v1.1.0-blue.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/pkgs/container/ling-3.2-flash-r9700-radiance)
+[![Version](https://img.shields.io/badge/release-v2.0.0-brightgreen.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v2.0.0)
+[![Docker](https://img.shields.io/badge/ghcr.io-ling--3.2--flash--r9700--radiance:v2.0.0-blue.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/pkgs/container/ling-3.2-flash-r9700-radiance)
 [![License](https://img.shields.io/badge/license-Apache--2.0-orange.svg)](LICENSE)
 
-**Multi-modal KDA+MLA MoE inference engine for [OpenUncensored/Ling-3.2-flash-Uncensored](https://huggingface.co/OpenUncensored/Ling-3.2-flash-Uncensored) (`bailing_moe_v3_vl`: 72 layers [60 KDA + 12 MLA], Layer-72 `GlmMtp`, 512 routed + 1 shared expert, native `qwen3_moe_vit` vision) tuned for Dual AMD Radeon AI PRO R9700 (`gfx1201`, 2 x 32 GiB VRAM) + Dual Intel Xeon Platinum 8160 (`754 GiB` RAM, NUMA 0 pinned).**
+**Multi-modal KDA+MLA MoE inference engine for [OpenUncensored/Ling-3.2-flash-Uncensored](https://huggingface.co/OpenUncensored/Ling-3.2-flash-Uncensored) (`bailing_moe_v3_vl`: 73 layers [63 KDA + 9 trunk MLA + 1 MTP MLA; 4 dense + 69 MoE], Layer-72 `GlmMtp`, 512 routed + 1 shared expert, native `qwen3_moe_vit` vision) tuned for Dual AMD Radeon AI PRO R9700 (`gfx1201`, 2 x 32 GiB VRAM) + Dual Intel Xeon Platinum 8160 (`754 GiB` RAM, NUMA 0 pinned).**
 
 Forked from [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (`v2.6.0` base + upstream `v2.7–v2.9` & `qwen38-radiance v3.0.0` Rust/gfx1201 stack) and hardened with compatible ports from [Affinity `v6.10.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) and peer engines, then refined via Pass 2 retrospective (`v1.1.0`).
+
+---
+
+## Highlights (`v2.0.0`)
+
+- **More experts in VRAM, no extra hardware:** IQ8R KDA projections (`data/recipes/ling-3.2-flash-iq8rkda-w4nl64.recipe`) cut static weights from `14.22` to `8.36 GiB` per card, so routed experts resident in VRAM grow from about `1.7` to `7.72 GiB` per card (`10.61 GiB` with the optional fp8 KV cache). The `.rad` converts in `472 s` with `rad-convert --reuse`.
+- **Decode `8.81` -> `10.36 tok/s` (c=1), `9.17` -> `11.42` (c=2).** MTP layer 72 now pins in VRAM. See `docs/benchmarks-v2.0.0.md` for the A/B sweep: non-temporal MoE loads halve decode and stay off; cache hints and state precision are neutral.
+- **Less chatter, same answers:** `reasoning_effort` low/medium/high/xhigh maps to a thinking budget of 1024/2048/4096/8192, and `RADIANCE_THINK_SOFT_CLOSE_FRAC=0.75` closes `<think>` at a newline. On the 10-prompt verbosity bench, completion tokens drop `7,735` -> `4,530` (-41%) and passes go `9/10` -> `10/10`.
+- **KV quantization, honestly:** `kv-cache-dtype: fp8` (E4M3 MLA latent) halves KV to `5.62 KiB/token` and passes needle retrieval to `130K`, but it degrades reasoning (hallucinated tool call, runaway thinking on `linux_cmd`). It ships as opt-in; bf16 stays the default.
+
+### Answers to the design questions
+
+- **Is the model in the right format?** `w4nl64` routed experts plus IQ8R trunk and KDA is the best measured trade-off. `iqr-v4`/`iq3` needs hours of trellis search per conversion and was not needed once KDA was compressed.
+- **Is FP8 E4M3 used everywhere?** No. No GEMM runs on FP8 WMMA here: trunk and MoE execute `iu8` (`i8a8h`, `w4nl64a8i8h`) or bf16 (KDA fallback, `kv_a/kv_b`, `lm_head`, `eh_proj`). FP8 E4M3 appears in the `w4nl64` subgroup scales and in the optional MLA KV cache.
+- **Are the GPU caches used well?** Decode did not respond to non-temporal loads, cache hints, or more resident experts, so it is not bound by expert streaming or the cache hierarchy. The 63 KDA layers are the next profiling target.
 
 ---
 
