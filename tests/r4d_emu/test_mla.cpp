@@ -899,6 +899,97 @@ int run_paged_tile(const char* name, int heads, int bs, const std::vector<int>& 
     return fails;
 }
 
+int run_paged_fp8kv(const char* name, int heads, int bs, const std::vector<int>& qlen,
+                    const std::vector<int>& used, bool gated, std::mt19937& rng) {
+    constexpr int RD = 64, W = D + RD;
+    const int S = (int)qlen.size();
+    int M = 0, bmax = 0, pages = 0;
+    for (int s = 0; s < S; ++s) {
+        M += qlen[s];
+        bmax = std::max(bmax, (used[s] + bs - 1) / bs);
+        pages += (used[s] + bs - 1) / bs;
+    }
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    std::vector<uint8_t> kv8((size_t)pages * bs * W);
+    std::vector<uint16_t> kvb(kv8.size()), qb((size_t)M * heads * D), rb((size_t)M * heads * RD),
+        gb((size_t)M * heads);
+    for (auto& v : qb) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    for (auto& v : rb) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    for (auto& v : gb) v = rad_f32_to_bf16(nrm(rng));
+    for (size_t i = 0; i < kv8.size(); ++i) {
+        const float x = nrm(rng);
+        kv8[i] = rad_f32_to_fp8e4m3(x * 1.5f);
+        kvb[i] = rad_f32_to_bf16(rad_fp8e4m3_to_f32(kv8[i]));
+    }
+    std::vector<int> page(pages);
+    for (int i = 0; i < pages; ++i) page[i] = i;
+    std::shuffle(page.begin(), page.end(), rng);
+    std::vector<int> bt((size_t)S * bmax, -1), su(used), cu(S + 1);
+    int nextpage = 0;
+    for (int s = 0; s < S; ++s) {
+        for (int b = 0; b < (used[s] + bs - 1) / bs; ++b) bt[(size_t)s * bmax + b] = page[nextpage++];
+        cu[s] = s ? cu[s - 1] + qlen[s - 1] : 0;
+    }
+    cu[S] = M;
+    auto launch = [&](int (*fn)(const RadArgs*, RadStream), bool fp8, std::vector<uint16_t>& out) {
+        RadTensor t[8] = { tens(qb.data(), RAD_BF16, { M, heads, D }),
+                           tens(rb.data(), RAD_BF16, { M, heads, RD }),
+                           fp8 ? tens(kv8.data(), RAD_F8E4M3, { pages, 1, bs, W })
+                               : tens(kvb.data(), RAD_BF16, { pages, 1, bs, W }),
+                           tens(bt.data(), RAD_I32, { S, bmax }),
+                           tens(su.data(), RAD_I32, { S }),
+                           tens(cu.data(), RAD_I32, { S + 1 }),
+                           gated ? tens(gb.data(), RAD_BF16, { M, heads }) : RadTensor{},
+                           tens(out.data(), RAD_BF16, { M, heads, D }) };
+        RadParam p[6]{};
+        const char* keys[5] = { "M", "heads", "latent_dim", "rope_dim", "block_size" };
+        const long long vals[5] = { M, heads, D, RD, bs };
+        for (int i = 0; i < 5; ++i) {
+            p[i].key = keys[i];
+            p[i].kind = RAD_P_INT;
+            p[i].ival = vals[i];
+        }
+        p[5].key = "scale";
+        p[5].kind = RAD_P_F64;
+        p[5].dval = 1.0 / std::sqrt(192.0);
+        RadArgs a{};
+        a.t = t;
+        a.n_t = 8;
+        a.p = p;
+        a.n_p = 6;
+        if (fn == r4d_rad_mla_attn_paged || fn == r4d_rad_mla_attn_paged_fp8kv) {
+            const int64_t need = r4d_rad_mla_attn_paged_scratch(&a);
+            std::vector<char> scratch((size_t)need + 16, 0);
+            a.scratch = scratch.data() + ((16 - ((uintptr_t)scratch.data() & 15)) & 15);
+            a.scratch_bytes = need;
+            return fn(&a, nullptr);
+        }
+        return fn(&a, nullptr);
+    };
+    int fails = 0;
+    const struct {
+        const char* kind;
+        int (*bf16)(const RadArgs*, RadStream);
+        int (*fp8)(const RadArgs*, RadStream);
+        bool run;
+    } ops[] = {
+        { "decode", r4d_rad_mla_attn_paged, r4d_rad_mla_attn_paged_fp8kv, true },
+        { "tile", r4d_rad_mla_attn_paged_tile, r4d_rad_mla_attn_paged_tile_fp8kv, M >= 64 },
+    };
+    for (const auto& op : ops) {
+        if (!op.run) continue;
+        std::vector<uint16_t> want((size_t)M * heads * D, 0xffff), got(want.size(), 0xffff);
+        const int rb_rc = launch(op.bf16, false, want), rf_rc = launch(op.fp8, true, got);
+        size_t differ = 0;
+        for (size_t i = 0; i < got.size(); ++i) differ += got[i] != want[i];
+        const bool ok = rb_rc == RAD_OK && rf_rc == RAD_OK && differ == 0;
+        std::printf("%-40s fp8kv %-6s rc %d/%d, %zu differ from bf16  %s\n", name, op.kind, rb_rc,
+                    rf_rc, differ, ok ? "PASS" : "FAIL");
+        fails += !ok;
+    }
+    return fails;
+}
+
 /* mla_attn_paged (Ling-3.0's MLA) under speculation: the k + 1 rows of a verify, launched
  * together, against k + 1 single-row decodes at the same positions, each with the table its own
  * step carries and scratch as the hook sizes it. Greedy output equals the run without
@@ -1916,6 +2007,10 @@ int main(int argc, char** argv) {
             fails += run_paged_tile(cases[i].name, cases[i].heads, cases[i].bs, cases[i].qlen,
                                     cases[i].used, cases[i].gated, cases[i].gap, rng);
         }
+        std::mt19937 rng_fp8d(20261110u);
+        fails += run_paged_fp8kv("paged fp8kv: decode M=5", 8, 16, { 2, 3 }, { 40, 35 }, true, rng_fp8d);
+        std::mt19937 rng_fp8t(20261111u);
+        fails += run_paged_fp8kv("paged fp8kv: tile M=64", 8, 16, { 64 }, { 80 }, true, rng_fp8t);
     }
     /* The decompressed prefill's two ops (the note's steps 1 and 3): the expand against an f64
      * GEMM, the gate + slice against its own chain. */
@@ -1936,6 +2031,45 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < e.size(); ++i) {
             std::mt19937 rng(20261127u + (unsigned)i);
             fails += run_expand(e[i], rng);
+        }
+        /* Verify mla_expand_paged_fp8kv decodes E4M3 cache bit-for-bit identical to BF16 expand. */
+        {
+            std::mt19937 rng(20261133u);
+            const int H = 8, bs = 16, rows = 64, blocks = 4, pages = 5, P = 4, W = D + 64;
+            std::normal_distribution<float> nrm(0.f, 1.f);
+            std::vector<uint8_t> kv8((size_t)pages * bs * W);
+            std::vector<uint16_t> kvb(kv8.size()), w((size_t)H * 256 * D),
+                out_b((size_t)P * H * bs * 512, 0x8000), out_f((size_t)P * H * bs * 512, 0x8000);
+            for (size_t i = 0; i < kv8.size(); ++i) {
+                kv8[i] = rad_f32_to_fp8e4m3(nrm(rng));
+                kvb[i] = rad_f32_to_bf16(rad_fp8e4m3_to_f32(kv8[i]));
+            }
+            for (auto& v : w) v = rad_f32_to_bf16(0.25f * nrm(rng));
+            std::vector<int> bt = { 2, 0, 4, 1 }, su = { rows };
+            int offv[2] = { 0, rows }, eob = 0, eof = 0;
+            RadParam p[8]{};
+            const char* keys[7] = { "M", "heads", "latent_dim", "rope_dim", "block_size", "n_seq", "slots" };
+            const long long vals[7] = { rows, H, D, 64, bs, 1, 1 };
+            for (int i = 0; i < 7; ++i) { p[i].key = keys[i]; p[i].kind = RAD_P_INT; p[i].ival = vals[i]; }
+            p[7].key = "dtype"; p[7].kind = RAD_P_STR; p[7].sval = "bf16";
+            auto run_ep = [&](int (*fn)(const RadArgs*, RadStream), bool fp8, std::vector<uint16_t>& out, int* eo) {
+                RadTensor t[7] = {
+                    fp8 ? tens(kv8.data(), RAD_F8E4M3, { pages, 1, bs, W }) : tens(kvb.data(), RAD_BF16, { pages, 1, bs, W }),
+                    tens(bt.data(), RAD_I32, { 1, blocks }), tens(su.data(), RAD_I32, { 1 }),
+                    tens(w.data(), RAD_BF16, { H * 256, D }), tens(out.data(), RAD_BF16, { P, H, bs, 512 }),
+                    tens(offv, RAD_I32, { 2 }), tens(eo, RAD_I32, { 1 })
+                };
+                RadArgs a{}; a.t = t; a.n_t = 7; a.p = p; a.n_p = 8;
+                return fn(&a, nullptr);
+            };
+            const int rcb = run_ep(r4d_rad_mla_expand_paged, false, out_b, &eob);
+            const int rcf = run_ep(r4d_rad_mla_expand_paged_fp8kv, true, out_f, &eof);
+            size_t differ = 0;
+            for (size_t i = 0; i < out_b.size(); ++i) differ += out_b[i] != out_f[i];
+            const bool ok = rcb == RAD_OK && rcf == RAD_OK && eob == eof && differ == 0;
+            std::printf("expand fp8kv: rc %d/%d extent %d/%d %zu differ  %s\n",
+                        rcb, rcf, eob, eof, differ, ok ? "PASS" : "FAIL");
+            fails += !ok;
         }
     }
     if (!filter || std::strstr("gate slice", filter)) {

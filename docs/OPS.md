@@ -447,13 +447,13 @@ Block-key indexing, top-k block selection and sparse attention passes (see `docs
 | `dsa_query` | `M`(range) `n` `dtype` | `x` → `q`, `scale` |
 | `dsa_score` | `M`(range) `n` `heads` `blocks` `seqs` `dtype` `row_part`/opt | `q`, `q_scale`, `gate`, `k`, `k_scale`?, `bt`, `cu`, `nc` → `score`, `cu_part`? |
 | `mla_attn` | `M`(range) `latent_dim` `heads` `blocks` `block_size` `scale`:f64 `dtype` `kv_dtype`/opt | `q`, `kv`, `bt`, `length` → `out` |
-| `mla_attn_paged` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `scale`:f64 `dtype` | `q`, `q_rope`?, `kv`, `block_table`, `seqused`, `cu_seqlens`, `gate`? → `out` |
+| `mla_attn_paged` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `scale`:f64 `dtype` `kv_dtype`/opt | `q`, `q_rope`?, `kv`, `block_table`, `seqused`, `cu_seqlens`, `gate`? → `out` |
 | `dsa_index_store` | `M`(range) `n` `block_size` | `k`, `k_scale`, `slot_mapping`, `cache`:inout |
 | `dsa_token_score` | `M`(range) `n` `heads` `window` `block_size` `seqs` `dtype` `row_part`/opt | `q`, `q_scale`, `gate`, `cache`, `bt`, `positions`, `cu` → `score`, `cu_part`? |
 | `dsa_token_select` | `M`(range) `topk` `window` `block_size` `seqs` | `scores`?, `kv_bt`, `positions`, `cu_seqlens` → `slots`, `length` |
 | `mla_attn_sparse` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `scale`:f64 `dtype` `kv_dtype`/opt | `q`, `q_rope`?, `kv`, `slots`, `length`, `sinks`w? → `out` |
 | `mla_project` | `M`(range) `heads` `head_dim` `latent_dim` `mode` `dtype` `w_stride`/opt `w_offset`/opt | `a`, `b`w → `y` |
-| `mla_expand_paged` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `n_seq` `slots` `offset`/opt `dtype` | `kv`, `block_table`, `seqused`, `kv_b`w, `out`, `offset`, `extent` |
+| `mla_expand_paged` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `n_seq` `slots` `offset`/opt `dtype` `kv_dtype`/opt | `kv`, `block_table`, `seqused`, `kv_b`w, `out`, `offset`, `extent` |
 | `mla_gate_slice` | `M`(range) `heads` `in_dim` `dtype` | `x`, `gate`? → `out` |
 | `mla_q_pack` | `M`(range) `heads` `dtype` | `q_nope`, `q_rope` → `out` |
 | `mla_expand_rows` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `n_seq` `slots` `dtype` | `x`, `kv_b`w, `cu` → `out`, `pages`? |

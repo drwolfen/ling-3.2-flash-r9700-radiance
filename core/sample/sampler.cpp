@@ -102,6 +102,22 @@ static int64_t rows_for(const SamplerConfig& c) {
     return rad_rust_sampler_rows_for(c.max_seqs, c.max_spec, c.max_tok);
 }
 
+void Sampler::attach_vocab(const VocabView* v) {
+    vocab_ = v;
+    think_boundary_.clear();
+    if (!v) return;
+    const int32_t nv = v->n_tokens();
+    if (nv <= 0) return;
+    think_boundary_.resize((size_t)nv, 0);
+    for (int32_t id = 0; id < nv; ++id) {
+        const std::string& p = v->token_piece(id);
+        if (!p.empty() &&
+            rad_rust_sampler_is_think_boundary_piece(
+                reinterpret_cast<const uint8_t*>(p.data()), p.size()))
+            think_boundary_[(size_t)id] = 1;
+    }
+}
+
 /* ================================================================== declare */
 
 int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
@@ -870,8 +886,17 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
+            const int32_t prev_tok =
+                k == 0 ? (n_out > 0 ? r->output[(size_t)(n_out - 1)] : -1)
+                       : (tpar ? (dk > 0 ? anc[dk - 1] : -1) : r->draft[k - 1]);
+            const float soft_frac = rad_rust_sampler_think_soft_close_frac();
+            const bool soft_close =
+                budget && think.inside() && soft_frac > 0.0f && sp.thinking_budget > 0 &&
+                think.body >= (int64_t)((double)sp.thinking_budget * (double)soft_frac) &&
+                prev_tok >= 0 && (size_t)prev_tok < think_boundary_.size() &&
+                think_boundary_[(size_t)prev_tok] != 0;
             if (((budget && think.inside() && think.body >= sp.thinking_budget) ||
-                 (think_frozen && think.inside())) &&
+                 soft_close || (think_frozen && think.inside())) &&
                 sp.reasoning.close >= 0)
                 force_close(p, row, sp.reasoning.close);
             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);

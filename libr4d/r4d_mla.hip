@@ -200,6 +200,8 @@ __device__ __forceinline__ uint16_t elem(const uint16_t* p) { return *p; }
 __device__ __forceinline__ uint16_t elem(const uint8_t* p) {
     return (uint16_t)(__float_as_uint(r4d_fp8::e4m3(*p)) >> 16);
 }
+__device__ __forceinline__ float elem_f32(const uint16_t* p) { return bf16_to_f32(*p); }
+__device__ __forceinline__ float elem_f32(const uint8_t* p) { return r4d_fp8::e4m3(*p); }
 /* mla_attn_paged: dense causal latent attention over a cache row of [latent 512 | rope 64], one
  * page table a sequence (Ling-3.0's MLA). Shares `attend<Paged>` and `merge<Paged>` with
  * `mla_attn` (Paged = false). */
@@ -262,7 +264,7 @@ void attend(const uint16_t* q, const uint16_t* qrot, const K* kv,
         load_latent(row + lane * 16, key);
         float score = 0;
         if constexpr (Paged)
-            score = rq0 * bf16_to_f32(row[D + lane * 2]) + rq1 * bf16_to_f32(row[D + lane * 2 + 1]);
+            score = rq0 * elem_f32(row + D + lane * 2) + rq1 * elem_f32(row + D + lane * 2 + 1);
 #pragma unroll
         for (int j = 0; j < 16; ++j) score += query[j] * key[j];
         score = r4d_wave_sum(score) * m.scale;
@@ -341,7 +343,9 @@ int64_t paged_scratch_bytes(long rows, long heads) {
 /* Operands: q [M, heads, 512], q_rope [M, heads, 64], kv [pages, 1, bs, >= 576], block_table
  * [seqs, blocks], seqused [seqs], cu_seqlens [seqs + 1], gate [M, >= heads] (optional), out
  * [M, heads, 512]. */
+template <typename K = uint16_t>
 int paged_body(const RadArgs* a, RadStream stream) {
+    constexpr uint32_t KV = sizeof(K) == 1 ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
     if (!a || a->n_t < 8) return RAD_E_INVAL;
     RadTensor q = a->t[0], qr = a->t[1], o = a->t[7];
     const auto &kv = a->t[2], &bt = a->t[3], &su = a->t[4], &cu = a->t[5];
@@ -360,7 +364,7 @@ int paged_body(const RadArgs* a, RadStream stream) {
     heads_view(q, D);
     heads_view(qr, RD);
     heads_view(o, D);
-    if (q.dtype != RAD_BF16 || qr.dtype != RAD_BF16 || kv.dtype != RAD_BF16 ||
+    if (q.dtype != RAD_BF16 || qr.dtype != RAD_BF16 || kv.dtype != KV ||
         o.dtype != RAD_BF16 || bt.dtype != RAD_I32 || su.dtype != RAD_I32 || cu.dtype != RAD_I32 ||
         (gate && gate->dtype != RAD_BF16))
         return RAD_E_DTYPE;
@@ -394,9 +398,9 @@ int paged_body(const RadArgs* a, RadStream stream) {
                        (int)q.shape[0], (int)heads,  (int)su.shape[0],   (int)bt.shape[1],
                        (int)bs,      (int)kv.shape[0], splits,           scale };
     const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
-    int rc = R4D_EMIT(stream, (attend<true, uint16_t, PagedMeta>),
+    int rc = R4D_EMIT(stream, (attend<true, K, PagedMeta>),
                       dim3(m.rows, (m.heads + 3) / 4, m.splits), dim3(128), 0,
-                      (const uint16_t*)q.data, (const uint16_t*)qr.data, (const uint16_t*)kv.data,
+                      (const uint16_t*)q.data, (const uint16_t*)qr.data, (const K*)kv.data,
                       (const int*)bt.data, (const int*)su.data, (const int*)cu.data, gp,
                       (uint16_t*)o.data, (float*)a->scratch, m);
     if (rc == RAD_OK && splits > 1)
@@ -419,10 +423,10 @@ int paged_body(const RadArgs* a, RadStream stream) {
  * sequence among the rows, masked to those rows, and a row's math is its own sequence's chunks
  * in order, never what its neighbours chose. WIDE takes the cache row as nine 16-byte loads a
  * token, else the element loop serves the same tile. */
-template <bool WIDE>
+template <bool WIDE, typename K = uint16_t>
 __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
                                                          const uint16_t* qrot,
-                                                         const uint16_t* kv, const int* bt,
+                                                         const K* kv, const int* bt,
                                                          const int* used, const int* cu,
                                                          const uint16_t* gate, uint16_t* out,
                                                          PagedMeta m) {
@@ -509,7 +513,7 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
             } else {
                 for (int j = tid; j < 16 * 576; j += 128) {
                     const int token = j / 576, col = j % 576;
-                    keys[token * 584 + col] = source[token] >= 0 ? *(kv + source[token] + col) : 0;
+                    keys[token * 584 + col] = source[token] >= 0 ? elem(kv + source[token] + col) : 0;
                 }
             }
             __syncthreads();
@@ -609,7 +613,9 @@ constexpr long kTileFloor = 64;
 /* The tile row's launcher: the operand contract is the decode row's whole contract (paged_body
  * above), one page table a sequence and the gate optional, plus the M floor. The cache goes out
  * as 16-byte loads only where the tensor is aligned for it, the matrix row's rule. */
+template <typename K = uint16_t>
 int tile_body(const RadArgs* a, RadStream stream) {
+    constexpr uint32_t KV = sizeof(K) == 1 ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
     if (!a || a->n_t < 8) return RAD_E_INVAL;
     RadTensor q = a->t[0], qr = a->t[1], o = a->t[7];
     const auto &kv = a->t[2], &bt = a->t[3], &su = a->t[4], &cu = a->t[5];
@@ -628,7 +634,7 @@ int tile_body(const RadArgs* a, RadStream stream) {
     heads_view(q, D);
     heads_view(qr, RD);
     heads_view(o, D);
-    if (q.dtype != RAD_BF16 || qr.dtype != RAD_BF16 || kv.dtype != RAD_BF16 ||
+    if (q.dtype != RAD_BF16 || qr.dtype != RAD_BF16 || kv.dtype != KV ||
         o.dtype != RAD_BF16 || bt.dtype != RAD_I32 || su.dtype != RAD_I32 || cu.dtype != RAD_I32 ||
         (gate && gate->dtype != RAD_BF16))
         return RAD_E_DTYPE;
@@ -658,10 +664,11 @@ int tile_body(const RadArgs* a, RadStream stream) {
                        (int)q.shape[0], (int)heads,     (int)su.shape[0],  (int)bt.shape[1],
                        (int)bs,       (int)kv.shape[0], 1,                 scale };
     const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
-    const bool wide = !((uintptr_t)kv.data & 15) && !(kv.stride[0] % 8) && !(kv.stride[2] % 8);
+    constexpr uintptr_t kMask = sizeof(K) == 1 ? 7u : 15u;
+    const bool wide = !((uintptr_t)kv.data & kMask) && !(kv.stride[0] % 8) && !(kv.stride[2] % 8);
 #define TILE_EMIT(W)                                                                              \
-    R4D_EMIT(stream, (attend_paged_tile<W>), dim3((m.rows + 15) / 16, m.heads), dim3(128), 0,      \
-             (const uint16_t*)q.data, (const uint16_t*)qr.data, (const uint16_t*)kv.data,         \
+    R4D_EMIT(stream, (attend_paged_tile<W, K>), dim3((m.rows + 15) / 16, m.heads), dim3(128), 0,  \
+             (const uint16_t*)q.data, (const uint16_t*)qr.data, (const K*)kv.data,                \
              (const int*)bt.data, (const int*)su.data, (const int*)cu.data, gp,                   \
              (uint16_t*)o.data, m)
     const int rc = wide ? TILE_EMIT(true) : TILE_EMIT(false);
@@ -704,6 +711,21 @@ __device__ __forceinline__ v8s expand_ld8(const uint16_t* p) {
 }
 
 template <bool VEC>
+__device__ __forceinline__ v8s expand_ld8_kv(const uint16_t* p) { return expand_ld8<VEC>(p); }
+
+template <bool VEC>
+__device__ __forceinline__ v8s expand_ld8_kv(const uint8_t* p) {
+    if constexpr (VEC) {
+        return __builtin_bit_cast(v8s, load8(p));
+    } else {
+        v8s v;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) v[e] = (short)elem(p + e);
+        return v;
+    }
+}
+
+template <bool VEC>
 __device__ __forceinline__ void expand_st8(uint16_t* p, r4d_u32x4 v) {
     if constexpr (VEC) {
         *(r4d_u32x4*)p = v;
@@ -719,11 +741,11 @@ __device__ __forceinline__ void expand_st8(uint16_t* p, r4d_u32x4 v) {
     }
 }
 
-template <int MB>
+template <int MB, typename K = uint16_t>
 struct ExpandShared {
     static constexpr int kTok = 16 * MB;
     alignas(16) v8s xs[kTok][16];
-    const uint16_t* xptr[kTok];
+    const K* xptr[kTok];
     long ooff[kTok];
     uint8_t ok[kTok];
     uint8_t write[kTok];
@@ -732,10 +754,10 @@ struct ExpandShared {
 /* Shared WMMA contraction + coalesced store + fused RoPE copy and zero-pad store.
  * Caller populates sm.{xptr, ooff, ok, write} and executes lds_barrier() before entry.
  * Ascending k = 0..511 in 32 WMMA steps keeps rounding batch-invariant across MB=1 and MB=4. */
-template <int MB, bool VEC>
+template <int MB, bool VEC, typename K = uint16_t>
 __device__ __forceinline__ void expand_wmma_core(const uint16_t* __restrict__ w, long wp,
                                                  uint16_t* __restrict__ ob, int head,
-                                                 ExpandShared<MB>& sm) {
+                                                 ExpandShared<MB, K>& sm) {
     constexpr int kTok = 16 * MB;
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -767,9 +789,9 @@ __device__ __forceinline__ void expand_wmma_core(const uint16_t* __restrict__ w,
             const int idx = i * 256 + tid;
             const int t = idx >> 4;
             const int p = idx & 15;
-            const uint16_t* const xp = sm.xptr[t];
+            const K* const xp = sm.xptr[t];
             v8s v = { 0, 0, 0, 0, 0, 0, 0, 0 };
-            if (xp) v = expand_ld8<VEC>(xp + k_base + 8 * p);
+            if (xp) v = expand_ld8_kv<VEC>(xp + k_base + 8 * p);
             sm.xs[t][p ^ (t & 15)] = v;
         }
 
@@ -840,10 +862,10 @@ __device__ __forceinline__ void expand_wmma_core(const uint16_t* __restrict__ w,
     for (int t = r_lane; t < kTok; t += 32) {
         if (!sm.write[t]) continue;
         uint16_t* const orow = ob + sm.ooff[t];
-        const uint16_t* const xp = sm.xptr[t];
+        const K* const xp = sm.xptr[t];
         r4d_u32x4 rv = zero4;
         if (xp) {
-            const v8s r8 = expand_ld8<VEC>(xp + D + 8 * v_idx);
+            const v8s r8 = expand_ld8_kv<VEC>(xp + D + 8 * v_idx);
             rv = __builtin_bit_cast(r4d_u32x4, r8);
         }
         expand_st8<VEC>(orow + 128 + 8 * v_idx, rv);
@@ -853,14 +875,14 @@ __device__ __forceinline__ void expand_wmma_core(const uint16_t* __restrict__ w,
     }
 }
 
-template <int MB, bool VEC>
-__global__ __launch_bounds__(256) void expand_kv_wmma(const uint16_t* __restrict__ kv,
+template <int MB, bool VEC, typename K = uint16_t>
+__global__ __launch_bounds__(256) void expand_kv_wmma(const K* __restrict__ kv,
                                                       const int* __restrict__ bt,
                                                       const int* __restrict__ su,
                                                       const uint16_t* __restrict__ w,
                                                       uint16_t* __restrict__ out, ExpandMeta m) {
     constexpr int kTok = 16 * MB;
-    __shared__ ExpandShared<MB> sm;
+    __shared__ ExpandShared<MB, K> sm;
 
     const int tid = (int)threadIdx.x;
     const int r0 = (int)blockIdx.x * kTok;
@@ -900,7 +922,7 @@ __global__ __launch_bounds__(256) void expand_kv_wmma(const uint16_t* __restrict
     lds_barrier();
 
     uint16_t* const ob = out + (long)seq * m.pps * m.spg + (long)head * m.hs;
-    expand_wmma_core<MB, VEC>(w, m.wp, ob, head, sm);
+    expand_wmma_core<MB, VEC, K>(w, m.wp, ob, head, sm);
 }
 /* Operands: kv [pages, 1, block_size, >= 576], block_table [seq, blocks], seqused [seq], w
  * [heads*256, 512], out the scratch page, page first: [pages, heads, block_size, 512], the
@@ -912,13 +934,15 @@ __global__ __launch_bounds__(256) void expand_kv_wmma(const uint16_t* __restrict
  * the band's upper bound (rad_abi.h), so the block's row count comes from the operand, not
  * the param. The block's rows must sit inside each sequence's table; the extent is written
  * per sequence. */
+template <typename K = uint16_t>
 int expand_body(const RadArgs* a, RadStream stream) {
+    constexpr uint32_t KV = sizeof(K) == 1 ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
     if (!a || a->n_t < 7) return RAD_E_INVAL;
     const auto &kv = a->t[0], &bt = a->t[1], &su = a->t[2], &w = a->t[3], &o = a->t[4],
                 &off = a->t[5], &eo = a->t[6];
     const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
                M = r4d_geti_or(a, "M", 0);
-    if (kv.dtype != RAD_BF16 || bt.dtype != RAD_I32 || su.dtype != RAD_I32 || w.dtype != RAD_BF16 ||
+    if (kv.dtype != KV || bt.dtype != RAD_I32 || su.dtype != RAD_I32 || w.dtype != RAD_BF16 ||
         o.dtype != RAD_BF16 || off.dtype != RAD_I32 || eo.dtype != RAD_I32)
         return RAD_E_DTYPE;
     if (!kv.data || !bt.data || !su.data || !w.data || !o.data || !off.data || !eo.data)
@@ -959,26 +983,27 @@ int expand_body(const RadArgs* a, RadStream stream) {
     const ExpandMeta m{ kv.stride[0], kv.stride[2], w.stride[0], spg, hs, rr, bt.stride[0],
                         (int)rows, (int)heads, (int)bs, (int)kv.shape[0], (int)bt.shape[1],
                         (int)bt.stride[1], (int)offset, (int)ns, (int)pps, (int*)eo.data };
-    const bool vec = r4d_aligned(kv.data, 16) && (kv.stride[0] % 8 == 0) &&
+    constexpr int kKvAlign = sizeof(K) == 1 ? 8 : 16;
+    const bool vec = r4d_aligned(kv.data, kKvAlign) && (kv.stride[0] % 8 == 0) &&
                      (kv.stride[2] % 8 == 0) && r4d_aligned(w.data, 16) &&
                      (w.stride[0] % 8 == 0) && r4d_aligned(o.data, 16) && (spg % 8 == 0) &&
                      (hs % 8 == 0) && (rr % 8 == 0);
     if (vec && rows >= 48) {
         const unsigned ng = (unsigned)((rows + 63) / 64);
-        return R4D_EMIT(stream, (expand_kv_wmma<4, true>),
+        return R4D_EMIT(stream, (expand_kv_wmma<4, true, K>),
                         dim3(ng, (unsigned)heads, (unsigned)ns), dim3(256), 0,
-                        (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
+                        (const K*)kv.data, (const int*)bt.data, (const int*)su.data,
                         (const uint16_t*)w.data, (uint16_t*)o.data, m);
     }
     const unsigned ng = (unsigned)((rows + 15) / 16);
     if (vec)
-        return R4D_EMIT(stream, (expand_kv_wmma<1, true>),
+        return R4D_EMIT(stream, (expand_kv_wmma<1, true, K>),
                         dim3(ng, (unsigned)heads, (unsigned)ns), dim3(256), 0,
-                        (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
+                        (const K*)kv.data, (const int*)bt.data, (const int*)su.data,
                         (const uint16_t*)w.data, (uint16_t*)o.data, m);
-    return R4D_EMIT(stream, (expand_kv_wmma<1, false>),
+    return R4D_EMIT(stream, (expand_kv_wmma<1, false, K>),
                     dim3(ng, (unsigned)heads, (unsigned)ns), dim3(256), 0,
-                    (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
+                    (const K*)kv.data, (const int*)bt.data, (const int*)su.data,
                     (const uint16_t*)w.data, (uint16_t*)o.data, m);
 }
 /* The gate + slice op of the decompressed prefill (the note's 1.2): the paged_store rounding
@@ -1905,6 +1930,9 @@ extern "C" int r4d_rad_mla_project(const RadArgs* a, RadStream stream) {
 extern "C" int r4d_rad_mla_expand_paged(const RadArgs* a, RadStream stream) {
     return expand_body(a, stream);
 }
+extern "C" int r4d_rad_mla_expand_paged_fp8kv(const RadArgs* a, RadStream stream) {
+    return expand_body<uint8_t>(a, stream);
+}
 extern "C" int r4d_rad_mla_gate_slice(const RadArgs* a, RadStream stream) {
     return gate_slice_body(a, stream);
 }
@@ -1917,9 +1945,15 @@ extern "C" int r4d_rad_mla_expand_rows(const RadArgs* a, RadStream stream) {
 extern "C" int r4d_rad_mla_attn_paged(const RadArgs* a, RadStream stream) {
     return paged_body(a, stream);
 }
+extern "C" int r4d_rad_mla_attn_paged_fp8kv(const RadArgs* a, RadStream stream) {
+    return paged_body<uint8_t>(a, stream);
+}
 /* The prefill row: sixteen query rows and a head a workgroup (r4d_mla.hip, attend_paged_tile). */
 extern "C" int r4d_rad_mla_attn_paged_tile(const RadArgs* a, RadStream stream) {
     return tile_body(a, stream);
+}
+extern "C" int r4d_rad_mla_attn_paged_tile_fp8kv(const RadArgs* a, RadStream stream) {
+    return tile_body<uint8_t>(a, stream);
 }
 extern "C" int64_t r4d_rad_mla_attn_scratch(const RadArgs*) { return scratch_bytes; }
 /* Sized at the band's top row count, at most kPagedRows (paged_splits). */

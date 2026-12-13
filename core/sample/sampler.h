@@ -152,7 +152,7 @@ public:
 
     /* The vocabulary the grammar backends walk. Set after the tokeniser loads, before the first
      * request. */
-    void attach_vocab(const VocabView* v) { vocab_ = v; }
+    void attach_vocab(const VocabView* v);
 
     /* ---------------------------------------------------------- admission */
 
@@ -288,9 +288,10 @@ private:
      * not. */
     void suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids);
 
-    SamplerConfig    cfg_{};
-    const VocabView* vocab_ = nullptr;
-    bool             declared_ = false;
+    SamplerConfig        cfg_{};
+    const VocabView*     vocab_ = nullptr;
+    std::vector<uint8_t> think_boundary_;
+    bool                 declared_ = false;
 
     /* Declared op handles; RAD_NULL_HANDLE means unresolved, which admission refuses by name. */
     rad_op op_penalties_ = RAD_NULL_HANDLE;

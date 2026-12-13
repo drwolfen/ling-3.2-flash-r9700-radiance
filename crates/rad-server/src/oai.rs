@@ -3979,8 +3979,24 @@ pub fn parse_chat_pre_template(
     }
 
     let media = lower_content_parts(&mut messages, lim, caps)?;
-    let (thinking_budget, thinking_budget_named) =
+    let (mut thinking_budget, thinking_budget_named) =
         parse_thinking_budget_fields(&b).map_err(|e| (RAD_E_INVAL, e))?;
+    if thinking_budget_named.is_empty() && enable_thinking && lim.reasoning_efforts.is_empty() {
+        if let Some(raw) = template_kwargs.get("reasoning_effort") {
+            if let Ok(JsonVal::Str(ref eff)) = parse_json_bounded(raw.as_bytes(), 0) {
+                let mapped = match eff.as_str() {
+                    "low" => 1024,
+                    "medium" => 2048,
+                    "high" => 4096,
+                    "xhigh" => 8192,
+                    _ => -1,
+                };
+                if mapped > 0 {
+                    thinking_budget = mapped;
+                }
+            }
+        }
+    }
 
     Ok(ChatPreParse {
         base,
@@ -8292,5 +8308,44 @@ mod tests {
             ));
             assert_eq!(dec, raw);
         }
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_thinking_budget_when_template_lacks_effort() {
+        let mut lim = test_limits();
+        assert!(lim.reasoning_efforts.is_empty());
+
+        for (eff, exp) in [
+            ("low", 1024),
+            ("medium", 2048),
+            ("high", 4096),
+            ("xhigh", 8192),
+        ] {
+            let body = format!(
+                "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"reasoning_effort\":\"{eff}\"}}"
+            );
+            let res = parse_chat_pre_template(
+                body.as_bytes(),
+                &lim,
+                true,
+                MediaCaps::default(),
+            )
+            .unwrap();
+            assert!(res.enable_thinking);
+            assert_eq!(res.thinking_budget, exp);
+            assert!(res.thinking_budget_named.is_empty());
+        }
+
+        // Explicit budget wins over reasoning_effort mapping.
+        let ov = br#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","thinking_token_budget":512}"#;
+        let res_ov = parse_chat_pre_template(ov, &lim, true, MediaCaps::default()).unwrap();
+        assert_eq!(res_ov.thinking_budget, 512);
+        assert_eq!(res_ov.thinking_budget_named, "thinking_token_budget");
+
+        // When the chat template natively supports reasoning_effort, keep thinking_budget unset (-1).
+        lim.reasoning_efforts = vec!["low".into(), "medium".into(), "high".into()];
+        let nat = br#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}"#;
+        let res_nat = parse_chat_pre_template(nat, &lim, true, MediaCaps::default()).unwrap();
+        assert_eq!(res_nat.thinking_budget, -1);
     }
 }

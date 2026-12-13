@@ -320,7 +320,8 @@ int finish_thinking_budget(const OaiDeps& d, const OaiLimits& lim, const ChatRen
     }
     sp->reasoning = span;
     if (named.empty()) {
-        if (span.known()) sp->thinking_budget = (int32_t)lim.default_thinking_budget;
+        if (span.known())
+            sp->thinking_budget = (int32_t)(budget >= 0 ? budget : lim.default_thinking_budget);
         return RAD_OK;
     }
     if (budget < 0) return RAD_OK;

@@ -231,6 +231,27 @@ namespace {
 constexpr uint32_t kLgRows = 8;    // rows held in registers at once
 constexpr uint32_t kLgVec  = 8;    // bf16 per 128-bit load
 
+typedef unsigned r4d_lg_u4v __attribute__((ext_vector_type(4)));
+typedef __attribute__((address_space(1))) const r4d_lg_u4v* r4d_lg_gu4;
+
+static bool logits_nt_env() {
+    static const bool v = [] {
+        const char* e = std::getenv("RADIANCE_LOGITS_NT_LOAD");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return v;
+}
+
+template <bool NT>
+__device__ __forceinline__ uint4 lg_wload4(const uint16_t* p) {
+    if constexpr (NT) {
+        const r4d_lg_u4v v = __builtin_nontemporal_load((r4d_lg_gu4)p);
+        return make_uint4(v.x, v.y, v.z, v.w);
+    } else {
+        return *(const uint4*)p;
+    }
+}
+
 // LGR rows are held at once. Every row's sum is independent of the others (the same per-thread
 // 8-term chunks added in k order, the same lane butterfly, the same wave order), so LGR changes how
 // many times a column's weights are re-read -- once per LGR-row chunk -- and not one output byte.
@@ -317,7 +338,7 @@ __device__ __forceinline__ float lg_wave_sum16(float (&a)[16], uint32_t lane) {
     for (uint32_t j = 0; j < 2; ++j) d[j] = r4d_dpp_xor_add<0x162>(r4d_pick(l2, c[2 + j], c[j]));
     return r4d_dpp_xor_add<0x161>(r4d_pick(l1, d[1], d[0]));
 }
-template <uint32_t LGR, uint32_t LGC>
+template <uint32_t LGR, uint32_t LGC, bool NT = false>
 __device__ __forceinline__ void logits_gemm_body_wide(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
     uint32_t M, uint32_t K, uint32_t N, uint32_t a_ld, uint32_t c_ld) {
@@ -338,7 +359,7 @@ __device__ __forceinline__ void logits_gemm_body_wide(
 #pragma unroll
             for (uint32_t x = 0; x < LGC; ++x) {
                 uint4 wv = make_uint4(0, 0, 0, 0);
-                if (j0 + x < N) wv = *(const uint4*)(w + (size_t)(j0 + x) * K + k);
+                if (j0 + x < N) wv = lg_wload4<NT>(w + (size_t)(j0 + x) * K + k);
                 lg_widen8(wv, wf[x]);
             }
 #pragma unroll
@@ -379,10 +400,11 @@ __device__ __forceinline__ void logits_gemm_body_wide(
     }
 }
 #define LG_WIDE_KERNEL(R, C)                                                                       \
+    template <bool NT = false>                                                                     \
     __global__ __launch_bounds__(kThreads) void logits_gemm_wide_##R##x##C(                        \
         const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,     \
         uint32_t M, uint32_t K, uint32_t N, uint32_t a_ld, uint32_t c_ld) {                        \
-        logits_gemm_body_wide<R, C>(a, w, c, M, K, N, a_ld, c_ld);                                 \
+        logits_gemm_body_wide<R, C, NT>(a, w, c, M, K, N, a_ld, c_ld);                             \
     }
 LG_WIDE_KERNEL(8, 8)
 
@@ -398,6 +420,7 @@ LG_WIDE_KERNEL(8, 8)
 // column. A q's loads (four columns and up to kLgRows rows, two chunks each) are issued before its
 // arithmetic.
 constexpr uint32_t kLgCols = 4, kLgKi = 2;   // columns a wave; 2048-wide chunks of n_embd 4096
+template <bool NT = false>
 __global__ __launch_bounds__(kThreads) void logits_gemm_cols_kernel(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
     uint32_t M, uint32_t N, uint32_t a_ld, uint32_t c_ld) {
@@ -421,7 +444,7 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_kernel(
                 const uint16_t* wr = w + (size_t)(j0 + x < N ? j0 + x : N - 1) * K + k0;
 #pragma unroll
                 for (uint32_t t = 0; t < KI; ++t)
-                    wv[x][t] = *(const uint4*)(wr + t * kThreads * kLgVec);
+                    wv[x][t] = lg_wload4<NT>(wr + t * kThreads * kLgVec);
             }
 #pragma unroll
             for (uint32_t i = 0; i < kLgRows; ++i) {
@@ -616,7 +639,8 @@ extern "C" int r4d_logits_gemm_bf16(long a, long w, long c, int M, int K, int N,
     // operands. Byte-identical to the 8-row kernel, which stays the form for M <= 8 and for operands
     // that are not 16-byte aligned.
     if (M > (int)kLgRows && !(((uintptr_t)a | (uintptr_t)w | ((uintptr_t)a_ld * 2)) & 15))
-        hipLaunchKernelGGL(logits_gemm_wide_8x8, dim3((uint32_t)(((uint32_t)N + 7) / 8)), dim3(kThreads), 0,
+        hipLaunchKernelGGL((logits_nt_env() ? logits_gemm_wide_8x8<true> : logits_gemm_wide_8x8<false>),
+                           dim3((uint32_t)(((uint32_t)N + 7) / 8)), dim3(kThreads), 0,
                            (hipStream_t)stream, (const uint16_t*)a, (const uint16_t*)w, (float*)c,
                            (uint32_t)M, (uint32_t)K, (uint32_t)N, (uint32_t)a_ld, (uint32_t)c_ld);
     else
@@ -684,9 +708,11 @@ static int logits_gemm_bf16_cols_emit(long a, long w, long c, int M, int K, int 
                            (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
                            (uint32_t)a_ld, (uint32_t)c_ld);
     } else if (K == (int)(kLgKi * kThreads * kLgVec)) {
-        hipLaunchKernelGGL(logits_gemm_cols_kernel, grid, dim3(kThreads), 0, (hipStream_t)stream,
-                           (const uint16_t*)a, (const uint16_t*)w, (float*)c, (uint32_t)M,
-                           (uint32_t)N, (uint32_t)a_ld, (uint32_t)c_ld);
+        hipLaunchKernelGGL((logits_nt_env() ? logits_gemm_cols_kernel<true>
+                                            : logits_gemm_cols_kernel<false>),
+                           grid, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
+                           (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
+                           (uint32_t)a_ld, (uint32_t)c_ld);
     } else if (K == 5120) {
         hipLaunchKernelGGL((logits_gemm_cols_k_kernel<5120, kLgCols, kLgCols, kLgRows / 2, kLgCols,
                                                        kLgRows>),

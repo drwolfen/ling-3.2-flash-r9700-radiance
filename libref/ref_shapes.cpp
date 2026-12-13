@@ -993,8 +993,10 @@ SHAPE_FN(mla_attn_paged) {
     if (ctx < M) ctx = M;
     const int64_t blocks = (ctx + bs - 1) / bs;
     const uint32_t dtype = act_dt(p, n_p);
+    const char* kvs = gs(p, n_p, "kv_dtype");
+    const uint32_t kv = kvs && dt_parse(kvs) != (uint32_t)RAD_DT_INVALID ? dt_parse(kvs) : dtype;
     Opd o;
-    o.t(dtype, { M, H, L }).t(dtype, { M, H, R }).t(dtype, { blocks, 1, bs, L + R })
+    o.t(dtype, { M, H, L }).t(dtype, { M, H, R }).t(kv, { blocks, 1, bs, L + R })
      .idx({ 1, blocks }, blocks).idx_c({ 1 }, ctx).t_idx({ 2 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
     return o.skip().t(dtype, { M, H, L }).finish("mla_attn_paged", operand, out);
 }

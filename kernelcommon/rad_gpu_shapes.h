@@ -813,14 +813,18 @@ extern "C" int RAD_SHAPES_FN(shape_mla_attn_paged)(const RadParam* p, int n_p, i
     int64_t ctx = pi(p, n_p, "ctx", 0);
     if (ctx < M) ctx = M;
     const int64_t blocks = (ctx + bs - 1) / bs;
-    const RadOpdDesc list[] = { opd((uint32_t)RAD_BF16, M, h, L),
-                                opd((uint32_t)RAD_BF16, M, h, R),
-                                opd((uint32_t)RAD_BF16, blocks, 1, bs, L + R),
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const uint32_t kv = RAD_SHAPES_IS_R4D && RAD_SHAPES_FN(pgets)(p, n_p, "kv_dtype")
+                            ? dt_act(p, n_p, "kv_dtype")
+                            : dt;
+    const RadOpdDesc list[] = { opd(dt, M, h, L),
+                                opd(dt, M, h, R),
+                                opd(kv, blocks, 1, bs, L + R),
                                 opd_idx(1, blocks, blocks),
                                 opd_idx(1, 0, 0, ctx),
                                 opd_idx(2, 0, M + 1, -1, (uint32_t)RAD_OPD_F_IDX_CU),
                                 opd_none(),
-                                opd((uint32_t)RAD_BF16, M, h, L) };
+                                opd(dt, M, h, L) };
     RAD_SHAPE_PICK(list);
 }
 extern "C" int RAD_SHAPES_FN(shape_dsa_score)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

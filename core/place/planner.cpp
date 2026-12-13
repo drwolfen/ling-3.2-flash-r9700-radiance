@@ -421,9 +421,13 @@ void Planner::build_units(const Program& prog, Plan* p) {
               (in_.file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
                weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
             mu.file_direct = false;
-        /* The drafter's own weights (the "mtp." namespace) run on every draft pass of every
-         * decode step; the expert fill pins them in the host pool ahead of everything ranked. */
-        if (wi.name.rfind("mtp.", 0) == 0) mu.draft_head = true;
+        /* The drafter's own weights (the "mtp." namespace, or layers >= meta.n_layers when a
+         * drafter is declared — e.g., Ling-3.2 layer 72 blk.72.*) run on every draft pass of every
+         * decode step; the expert fill pins them ahead of everything trunk-ranked. */
+        if (wi.name.rfind("mtp.", 0) == 0 ||
+            (prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0 &&
+             layer >= (int32_t)prog.meta.n_layers))
+            mu.draft_head = true;
         if (wi.first_use_op >= 0 && (mu.first_use_op < 0 || wi.first_use_op < mu.first_use_op))
             mu.first_use_op = wi.first_use_op;
         if (wi.last_use_op > mu.last_use_op) mu.last_use_op = wi.last_use_op;
