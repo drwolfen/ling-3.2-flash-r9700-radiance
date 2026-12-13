@@ -44,7 +44,8 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
     rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
     int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
-    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax) {
+    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax, int fmt, int swiglu_step,
+    float swiglu_limit) {
     __shared__ int s_sorted[rad::kCtMaxSlots];
     __shared__ int s_w[33];
     __shared__ int s_ok, s_skip;
@@ -118,7 +119,8 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         if (tid == 0) {
             box->n_jobs = nj; box->rows = rows; box->top_k = top_k; box->layer = layer;
             box->n_embd = n_embd; box->a_group = n_embd / n_as; box->check = check;
-            box->wq0 = wq0; box->wq1 = wq1; box->wmax = wmax;
+            box->fmt = fmt; box->wq0 = wq0; box->wq1 = wq1; box->wmax = wmax;
+            box->swiglu_step = swiglu_step; box->swiglu_limit = swiglu_limit;
         }
     }
     __threadfence_system();
@@ -152,60 +154,138 @@ __device__ __forceinline__ int ct_dot16(uint4 a, uint4 w) {
     return s;
 }
 
-/* The on-card fallback for one job: the CPU's arithmetic (gate_up, bf16, silu x up, bf16, FWHT128,
- * int8 per 128, down, bf16) by one block, reading the weights over the link. Only after a timeout. */
+__device__ __forceinline__ float ct_e4m3_to_f32(uint8_t u) {
+    const uint32_t s = (u >> 7) & 1u, e = (u >> 3) & 15u, m = u & 7u;
+    if (e == 15u && m == 7u) return 0.0f;
+    const float mag = e == 0u ? (float)m * (1.0f / 512.0f)
+                              : ldexpf(1.0f + (float)m * 0.125f, (int)e - 7);
+    return s ? -mag : mag;
+}
+__device__ __forceinline__ int ct_w4nl_i8(uint32_t nib) {
+    static constexpr int8_t kMag[8] = { 6, 17, 29, 42, 58, 74, 95, 116 };
+    const int v = (int)kMag[nib & 7u];
+    return (nib & 8u) ? -v : v;
+}
+/* Dot 8 elements (one moew4_permute dword: byte b low=elem b, high=elem b+4) against a[0..7]. */
+__device__ __forceinline__ int ct_dot8_w4nl(const int8_t* a, uint32_t dw) {
+    int s = 0;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t by = (dw >> (8 * b)) & 0xFFu;
+        s += (int)a[b]     * ct_w4nl_i8(by & 15u);
+        s += (int)a[b + 4] * ct_w4nl_i8(by >> 4);
+    }
+    return s;
+}
+
+/* The on-card fallback for one job: the CPU's arithmetic (gate_up, bf16, silu x up [+ clip],
+ * bf16, FWHT128, int8 per 128, down, bf16) by one block, reading the weights over the link. Only
+ * after a timeout. Reads `box->aq` directly from L2 so LDS fits kCtFbEmbd=4096, kCtFbFf=640. */
 __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, float* fb,
                                 uint16_t* edn, int n_embd, unsigned char* lds) {
+    constexpr int kFbNbE = rad::kCtFbEmbd / 128;
+    constexpr int kFbNbF = rad::kCtFbFf / 128;
+    constexpr float kW4nlUnit = 0x1p-13f * 0.18965f;
     const int tid = threadIdx.x, nt = blockDim.x;
     const int fc = jb.cls & 1 ? box->wq1 : box->wq0, wmax = box->wmax;
     const int nr = jb.n, top_k = box->top_k, ag = box->a_group, n_as = n_embd / ag;
     const int ash = ag == 256 ? 1 : 0, nb = n_embd / 128, nbk = fc / 128;
-    int8_t* s_a = (int8_t*)lds;                                   /* [16][kCtFbEmbd] */
-    float*  s_v = (float*)lds;                                    /* [16][kCtFbFf], after phase 1 */
-    int8_t* s_q = (int8_t*)(lds + rad::kCtMaxRows * rad::kCtFbEmbd);   /* [16][kCtFbFf] */
-    float*  s_as = (float*)(s_q + rad::kCtMaxRows * rad::kCtFbFf);     /* [16][20] */
-    float*  s_qs = s_as + rad::kCtMaxRows * (rad::kCtFbEmbd / 128);    /* [16][3] */
+    const int fmt = box->fmt;
+    float*  s_v  = (float*)lds;                                       /* [16][kCtFbFf] */
+    int8_t* s_q  = (int8_t*)(s_v + rad::kCtMaxRows * rad::kCtFbFf);   /* [16][kCtFbFf] */
+    float*  s_as = (float*)(s_q + rad::kCtMaxRows * rad::kCtFbFf);    /* [16][kFbNbE] */
+    float*  s_qs = s_as + rad::kCtMaxRows * kFbNbE;                   /* [16][kFbNbF] */
+    int     tok[rad::kCtMaxRows];
     for (int r = 0; r < nr; ++r) {
-        const int t = box->slot[jb.row0 + r] / top_k;
-        const uint4* src = (const uint4*)(box->aq + (size_t)t * n_embd);
-        for (int i = tid; i < n_embd / 16; i += nt) ((uint4*)(s_a + r * rad::kCtFbEmbd))[i] = src[i];
-        for (int i = tid; i < n_as; i += nt) s_as[r * (rad::kCtFbEmbd / 128) + i] = box->as[t * n_as + i];
+        tok[r] = box->slot[jb.row0 + r] / top_k;
+        for (int i = tid; i < n_as; i += nt) s_as[r * kFbNbE + i] = box->as[tok[r] * n_as + i];
     }
     __syncthreads();
-    const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
-    const uint16_t* WS = (const uint16_t*)(uintptr_t)jb.gus;
-    for (int o = tid; o < 2 * fc; o += nt) {
-        float acc[rad::kCtMaxRows];
+    if (fmt == rad::kCtFmtW4nl64) {
+        const uint8_t* W = (const uint8_t*)(uintptr_t)jb.gu;
+        const uint8_t* WS = (const uint8_t*)(uintptr_t)jb.gus;
+        const int n_s64 = n_embd / 64;
+        for (int o = tid; o < 2 * fc; o += nt) {
+            float acc[rad::kCtMaxRows];
 #pragma unroll
-        for (int r = 0; r < rad::kCtMaxRows; ++r) acc[r] = 0.f;
-        for (int b = 0; b < nb; ++b) {
-            int id[rad::kCtMaxRows];
+            for (int r = 0; r < rad::kCtMaxRows; ++r) acc[r] = 0.f;
+            for (int b = 0; b < nb; ++b) {
+                int id0[rad::kCtMaxRows], id1[rad::kCtMaxRows];
 #pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r) id[r] = 0;
-            for (int c = 0; c < 8; ++c) {
-                const uint4 w16 = *(const uint4*)(W + (size_t)o * n_embd + b * 128 + c * 16);
+                for (int r = 0; r < rad::kCtMaxRows; ++r) { id0[r] = 0; id1[r] = 0; }
+                const uint32_t* w32 = (const uint32_t*)(W + (size_t)o * (n_embd / 2) + b * 64);
+                for (int g = 0; g < 8; ++g) {
+                    const uint32_t d0 = w32[g], d1 = w32[8 + g];
+#pragma unroll
+                    for (int r = 0; r < rad::kCtMaxRows; ++r)
+                        if (r < nr) {
+                            const int8_t* ar = box->aq + (size_t)tok[r] * n_embd + b * 128;
+                            id0[r] += ct_dot8_w4nl(ar + g * 8, d0);
+                            id1[r] += ct_dot8_w4nl(ar + 64 + g * 8, d1);
+                        }
+                }
+                const float ws0 = ct_e4m3_to_f32(WS[(size_t)o * n_s64 + 2 * b + 0]) * kW4nlUnit;
+                const float ws1 = ct_e4m3_to_f32(WS[(size_t)o * n_s64 + 2 * b + 1]) * kW4nlUnit;
 #pragma unroll
                 for (int r = 0; r < rad::kCtMaxRows; ++r)
-                    if (r < nr) id[r] += ct_dot16(*(const uint4*)(s_a + r * rad::kCtFbEmbd + b * 128 + c * 16), w16);
+                    if (r < nr) {
+                        const float as_r = s_as[r * kFbNbE + (b >> ash)];
+                        acc[r] += (float)id0[r] * (as_r * ws0) + (float)id1[r] * (as_r * ws1);
+                    }
             }
-            const float ws = ct_bf(WS[(size_t)o * nb + b]);
-#pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r)
-                if (r < nr) acc[r] += (float)id[r] * (s_as[r * (rad::kCtFbEmbd / 128) + (b >> ash)] * ws);
+            const int col = (o / fc) * wmax + (o % fc);
+            for (int r = 0; r < nr; ++r)
+                fb[(size_t)(jb.row0 + r) * (2 * rad::kCtFbFf) + col] = ct_bf(ct_f2bf(acc[r]));
         }
-        const int col = (o / fc) * wmax + (o % fc);
-        for (int r = 0; r < nr; ++r)
-            fb[(size_t)(jb.row0 + r) * (2 * rad::kCtFbFf) + col] = ct_bf(ct_f2bf(acc[r]));
+    } else {
+        const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
+        const uint16_t* WS = (const uint16_t*)(uintptr_t)jb.gus;
+        for (int o = tid; o < 2 * fc; o += nt) {
+            float acc[rad::kCtMaxRows];
+#pragma unroll
+            for (int r = 0; r < rad::kCtMaxRows; ++r) acc[r] = 0.f;
+            for (int b = 0; b < nb; ++b) {
+                int id[rad::kCtMaxRows];
+#pragma unroll
+                for (int r = 0; r < rad::kCtMaxRows; ++r) id[r] = 0;
+                for (int c = 0; c < 8; ++c) {
+                    const uint4 w16 = *(const uint4*)(W + (size_t)o * n_embd + b * 128 + c * 16);
+#pragma unroll
+                    for (int r = 0; r < rad::kCtMaxRows; ++r)
+                        if (r < nr)
+                            id[r] += ct_dot16(*(const uint4*)(box->aq + (size_t)tok[r] * n_embd + b * 128 + c * 16), w16);
+                }
+                const float ws = ct_bf(WS[(size_t)o * nb + b]);
+#pragma unroll
+                for (int r = 0; r < rad::kCtMaxRows; ++r)
+                    if (r < nr) acc[r] += (float)id[r] * (s_as[r * kFbNbE + (b >> ash)] * ws);
+            }
+            const int col = (o / fc) * wmax + (o % fc);
+            for (int r = 0; r < nr; ++r)
+                fb[(size_t)(jb.row0 + r) * (2 * rad::kCtFbFf) + col] = ct_bf(ct_f2bf(acc[r]));
+        }
     }
     __syncthreads();
-    /* silu x up, rotation and quantiser, one thread a (row, 128-block). */
+    /* silu x up (+ optional swiglu_step/clamped limit), rotation and quantiser, one thread a (row, 128-block). */
+    const float lim = box->swiglu_limit;
+    const bool step_clip = box->swiglu_step != 0 && lim > 0.f;
     for (int p = tid; p < nr * nbk; p += nt) {
         const int r = p / nbk, b0 = (p % nbk) * 128;
         const float* g = fb + (size_t)(jb.row0 + r) * (2 * rad::kCtFbFf);
         float* v = s_v + r * rad::kCtFbFf + b0;
         for (int i = 0; i < 128; ++i) {
             const float gt = g[b0 + i], up = g[wmax + b0 + i];
-            v[i] = ct_bf(ct_f2bf(gt / (1.0f + __expf(-gt)) * up));
+            float gv = gt / (1.0f + __expf(-gt));
+            float uv = up;
+            if (step_clip) {
+                gv = fminf(gv, lim);
+                uv = fminf(fmaxf(uv, -lim), lim);
+            } else if (lim > 0.f) {
+                const float gc = fminf(gt, lim);
+                gv = gc / (1.0f + __expf(-gc));
+                uv = fminf(fmaxf(uv, -lim), lim);
+            }
+            v[i] = ct_bf(ct_f2bf(gv * uv));
         }
         for (int h = 1; h < 128; h <<= 1)
             for (int i = 0; i < 128; i += 2 * h)
@@ -217,37 +297,73 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
             const float c = fminf(fmaxf(v[i] * inv, -127.f), 127.f);
             s_q[r * rad::kCtFbFf + b0 + i] = (int8_t)__float2int_rn(c);
         }
-        s_qs[r * 3 + b0 / 128] = sc;
+        s_qs[r * kFbNbF + b0 / 128] = sc;
     }
     __syncthreads();
-    const int8_t* D = (const int8_t*)(uintptr_t)jb.dn;
-    const uint16_t* DS = (const uint16_t*)(uintptr_t)jb.dns;
-    for (int o = tid; o < n_embd; o += nt) {
-        float acc[rad::kCtMaxRows];
+    if (fmt == rad::kCtFmtW4nl64) {
+        const uint8_t* D = (const uint8_t*)(uintptr_t)jb.dn;
+        const uint8_t* DS = (const uint8_t*)(uintptr_t)jb.dns;
+        const int n_s64 = fc / 64;
+        for (int o = tid; o < n_embd; o += nt) {
+            float acc[rad::kCtMaxRows];
 #pragma unroll
-        for (int r = 0; r < rad::kCtMaxRows; ++r) acc[r] = 0.f;
-        for (int b = 0; b < nbk; ++b) {
-            int id[rad::kCtMaxRows];
+            for (int r = 0; r < rad::kCtMaxRows; ++r) acc[r] = 0.f;
+            for (int b = 0; b < nbk; ++b) {
+                int id0[rad::kCtMaxRows], id1[rad::kCtMaxRows];
 #pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r) id[r] = 0;
-            for (int c = 0; c < 8; ++c) {
-                const uint4 w16 = *(const uint4*)(D + (size_t)o * fc + b * 128 + c * 16);
+                for (int r = 0; r < rad::kCtMaxRows; ++r) { id0[r] = 0; id1[r] = 0; }
+                const uint32_t* w32 = (const uint32_t*)(D + (size_t)o * (fc / 2) + b * 64);
+                for (int g = 0; g < 8; ++g) {
+                    const uint32_t d0 = w32[g], d1 = w32[8 + g];
+#pragma unroll
+                    for (int r = 0; r < rad::kCtMaxRows; ++r)
+                        if (r < nr) {
+                            const int8_t* qr = s_q + r * rad::kCtFbFf + b * 128;
+                            id0[r] += ct_dot8_w4nl(qr + g * 8, d0);
+                            id1[r] += ct_dot8_w4nl(qr + 64 + g * 8, d1);
+                        }
+                }
+                const float ws0 = ct_e4m3_to_f32(DS[(size_t)o * n_s64 + 2 * b + 0]) * kW4nlUnit;
+                const float ws1 = ct_e4m3_to_f32(DS[(size_t)o * n_s64 + 2 * b + 1]) * kW4nlUnit;
 #pragma unroll
                 for (int r = 0; r < rad::kCtMaxRows; ++r)
-                    if (r < nr) id[r] += ct_dot16(*(const uint4*)(s_q + r * rad::kCtFbFf + b * 128 + c * 16), w16);
+                    if (r < nr) {
+                        const float qs_r = s_qs[r * kFbNbF + b];
+                        acc[r] += (float)id0[r] * (qs_r * ws0) + (float)id1[r] * (qs_r * ws1);
+                    }
             }
-            const float ws = ct_bf(DS[(size_t)o * nbk + b]);
-#pragma unroll
-            for (int r = 0; r < rad::kCtMaxRows; ++r)
-                if (r < nr) acc[r] += (float)id[r] * (s_qs[r * 3 + b] * ws);
+            for (int r = 0; r < nr; ++r) edn[(size_t)(jb.row0 + r) * n_embd + o] = ct_f2bf(acc[r]);
         }
-        for (int r = 0; r < nr; ++r) edn[(size_t)(jb.row0 + r) * n_embd + o] = ct_f2bf(acc[r]);
+    } else {
+        const int8_t* D = (const int8_t*)(uintptr_t)jb.dn;
+        const uint16_t* DS = (const uint16_t*)(uintptr_t)jb.dns;
+        for (int o = tid; o < n_embd; o += nt) {
+            float acc[rad::kCtMaxRows];
+#pragma unroll
+            for (int r = 0; r < rad::kCtMaxRows; ++r) acc[r] = 0.f;
+            for (int b = 0; b < nbk; ++b) {
+                int id[rad::kCtMaxRows];
+#pragma unroll
+                for (int r = 0; r < rad::kCtMaxRows; ++r) id[r] = 0;
+                for (int c = 0; c < 8; ++c) {
+                    const uint4 w16 = *(const uint4*)(D + (size_t)o * fc + b * 128 + c * 16);
+#pragma unroll
+                    for (int r = 0; r < rad::kCtMaxRows; ++r)
+                        if (r < nr) id[r] += ct_dot16(*(const uint4*)(s_q + r * rad::kCtFbFf + b * 128 + c * 16), w16);
+                }
+                const float ws = ct_bf(DS[(size_t)o * nbk + b]);
+#pragma unroll
+                for (int r = 0; r < rad::kCtMaxRows; ++r)
+                    if (r < nr) acc[r] += (float)id[r] * (s_qs[r * kFbNbF + b] * ws);
+            }
+            for (int r = 0; r < nr; ++r) edn[(size_t)(jb.row0 + r) * n_embd + o] = ct_f2bf(acc[r]);
+        }
     }
     __syncthreads();
 }
 
-constexpr int kFbLds = rad::kCtMaxRows * rad::kCtFbEmbd + rad::kCtMaxRows * rad::kCtFbFf +
-                       4 * rad::kCtMaxRows * (rad::kCtFbEmbd / 128 + 3);
+constexpr int kFbLds = 4 * rad::kCtMaxRows * rad::kCtFbFf + rad::kCtMaxRows * rad::kCtFbFf +
+                       4 * rad::kCtMaxRows * (rad::kCtFbEmbd / 128 + rad::kCtFbFf / 128);
 
 __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, const uint32_t* done,
                                                           const uint16_t* plane, uint16_t* edn,
@@ -377,13 +493,14 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne,
                                   rad::CtPools pools, const int8_t* aq, const float* as, int rows,
                                   int n_embd, int n_as, int top_k, int cap, int check,
                                   rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
-                                  int wq0, int wq1, int wmax, void* stream) {
+                                  int wq0, int wq1, int wmax, int fmt, int swiglu_step,
+                                  float swiglu_limit, void* stream) {
     if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
     hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,
                        ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, done, ctl,
-                       layer, wq0, wq1, wmax);
+                       layer, wq0, wq1, wmax, fmt, swiglu_step, swiglu_limit);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 

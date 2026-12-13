@@ -470,9 +470,12 @@ pub unsafe fn table_copy_make(
         bind_numa_node(aligned, sz);
         aligned
     } else {
+        // Always 2 MiB-align the virtual base via over-alloc + munmap trim so head/tail
+        // THP PMDs are never shattered into 4 KiB PTEs.
+        let over_len = sz + K_HUGE;
         let raw = libc::mmap(
             ptr::null_mut(),
-            sz,
+            over_len,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
             -1,
@@ -484,7 +487,15 @@ pub unsafe fn table_copy_make(
                 format!("mmap of {}: {}", humanb(sz as i64), errno_text(last_errno())),
             ));
         }
-        raw
+        let lo = raw as usize;
+        let at = (lo + K_HUGE - 1) & !(K_HUGE - 1);
+        if at > lo {
+            libc::munmap(raw, at - lo);
+        }
+        if lo + K_HUGE > at {
+            libc::munmap((at + sz) as *mut c_void, lo + K_HUGE - at);
+        }
+        at as *mut c_void
     };
 
     let _ = libc::madvise(m, sz, libc::MADV_HUGEPAGE);

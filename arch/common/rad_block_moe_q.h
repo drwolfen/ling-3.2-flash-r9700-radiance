@@ -634,9 +634,11 @@ struct MoeQ {
     const char* ggml_ty[2] = { nullptr, nullptr };
     int64_t     ggml_blk[2] = { 0, 0 };
     /* The CPU tail (rad_cpu_tail_post, core/runtime/cputail.h): this layer's experts are int8
-     * rotated at i8a8h for both projections, two parity classes, none protected; its class widths
-     * and the four handles (gate_up codes and scales, down codes and scales) per place. */
+     * rotated at i8a8h or w4nl64a8i8h for both projections, two parity classes, none protected;
+     * its class widths and the four handles (gate_up codes and scales, down codes and scales)
+     * per place. */
     bool        ct_ok = false;
+    bool        ct_w4nl64 = false;
     int64_t     ct_wq[2] = { 0, 0 };
     std::vector<rad_weight> ct_parts;
     /* Both bf16 and GGUF-block experts read the bf16 activation, whole on their rank. */
@@ -1302,8 +1304,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         a8 ? kMoeFmts[fmt[0]].served8 : kMoeFmts[fmt[0]].served,
         a8 && !down_codebook_fp8 ? kMoeFmts[fmt[1]].served8 : kMoeFmts[fmt[1]].served
     };
-    ct_ok = a8 && edtype[0] && edtype[1] && !std::strcmp(edtype[0], "i8a8h") &&
-            !std::strcmp(edtype[1], "i8a8h");
+    ct_w4nl64 = a8 && edtype[0] && edtype[1] && !std::strcmp(edtype[0], "w4nl64a8i8h") &&
+                !std::strcmp(edtype[1], "w4nl64a8i8h");
+    ct_ok = (a8 && edtype[0] && edtype[1] && !std::strcmp(edtype[0], "i8a8h") &&
+             !std::strcmp(edtype[1], "i8a8h")) || ct_w4nl64;
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit) -> int {
@@ -2216,6 +2220,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.wq[0] = ct_wq[0]; d.wq[1] = ct_wq[1]; d.wmax = c.n_ff_exp;
         d.parts = ct_parts.data();
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
+        d.fmt = ct_w4nl64 ? 1 : 0;
+        d.swiglu_step = c.swiglu_step;
+        d.swiglu_limit = (float)c.swiglu_limit;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
     if (act_bf16())

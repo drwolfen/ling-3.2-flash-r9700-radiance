@@ -638,17 +638,51 @@ public:
         for (const ClassPools& cp : pools_) n += cp.turn_now;
         return n;
     }
-    /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`. */
+    /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most
+     * `max`, ordered movable classes first and largest span first so vision/embedding static
+     * classes never crowd out the routed-expert host pools. */
     int pool_ranges(uint64_t* lo, uint64_t* hi, uint64_t* stride, int max) const {
-        int n = 0;
-        for (const ClassPools& cp : pools_)
-            if (cp.pool_dev && cp.stride > 0 && n < max) {
-                lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
-                hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
-                stride[n] = (uint64_t)cp.stride;
-                ++n;
-            }
+        struct Entry {
+            uint64_t lo, hi, stride;
+            bool     movable;
+        };
+        std::vector<Entry> v;
+        v.reserve(pools_.size());
+        for (size_t c = 0; c < pools_.size(); ++c) {
+            const ClassPools& cp = pools_[c];
+            if (!cp.pool_dev || cp.stride <= 0 || cp.pool.size() <= 0) continue;
+            const uint64_t b = (uint64_t)(uintptr_t)cp.pool_dev;
+            const uint64_t e = b + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
+            const bool mov = plan_ && c < plan_->classes.size() && plan_->classes[c].movable;
+            v.push_back({ b, e, (uint64_t)cp.stride, mov });
+        }
+        std::sort(v.begin(), v.end(), [](const Entry& a, const Entry& b) {
+            if (a.movable != b.movable) return a.movable > b.movable;
+            return (a.hi - a.lo) > (b.hi - b.lo);
+        });
+        const int n = std::min<int>((int)v.size(), max);
+        for (int i = 0; i < n; ++i) {
+            lo[i] = v[(size_t)i].lo;
+            hi[i] = v[(size_t)i].hi;
+            stride[i] = v[(size_t)i].stride;
+        }
         return n;
+    }
+
+    /* Device-visible pinned host pool address range(s) for CPU-TAIL membership tests: when a
+     * contiguous host_pinned budget pool is active, returns that single [lo, hi) span covering
+     * every host-pooled expert class (trunk and draft) in one comparison. */
+    int host_pool_ranges(uint64_t* lo, uint64_t* hi, int max) const {
+        if (max <= 0) return 0;
+        if (budget_ && budget_->host_pinned().base() && budget_->host_pinned().bytes() > 0) {
+            void* dev = rad_dev_device_ptr(budget_->host_pinned().base());
+            if (!dev) dev = budget_->host_pinned().base();
+            lo[0] = (uint64_t)(uintptr_t)dev;
+            hi[0] = lo[0] + (uint64_t)budget_->host_pinned().bytes();
+            return 1;
+        }
+        std::vector<uint64_t> st((size_t)max, 0);
+        return pool_ranges(lo, hi, st.data(), max);
     }
 
     /* Where a unit's bytes are right now, as a device-visible address, or null for a file-tier

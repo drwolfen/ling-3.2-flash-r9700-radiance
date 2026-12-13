@@ -1077,6 +1077,14 @@ typedef struct RadCpuTail {
     int64_t           wq[2], wmax;
     const rad_weight* parts;
     rad_buf           sorted, eoff, aq, as;
+    /* Additive fields (zero-initialized by older callers):
+     *   fmt:          0 = i8*bf16[1x128], 1 = w4nl64 (r4d.moew4nh64.w + fp8_e4m3[1x64])
+     *   swiglu_step:  1 = min(silu(gate), limit) * clamp(up, -limit, limit)
+     *   swiglu_limit: >0 enables clamp */
+    int32_t           fmt;
+    int32_t           swiglu_step;
+    float             swiglu_limit;
+    int32_t           pad2;
 } RadCpuTail;
 int rad_cpu_tail_on(RadCtx* c);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
