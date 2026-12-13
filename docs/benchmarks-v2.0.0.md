@@ -72,4 +72,9 @@ fp8 KV therefore ships as an opt-in flag, not the default. Pass 2 targets it (ro
 
 ## Terminal-Bench Core 0.1.1 (13 tasks)
 
-See `CHANGELOG.md` for the final TB13 result of the release configuration.
+Run ID: `ling32_tb13_v200` (`terminal-bench-core==0.1.1`, `terminus-2`, `--global-agent-timeout-sec 1800`, `--n-concurrent 1`).
+
+- **Resolved in single complete 13-task run:** **`7 / 13` (`53.85%`)** (matching `v1.1.0` combined two-pass score in one pass; beats `DeepSeek-V4.1-Flash-1017` `5 / 13` `38.46%`).
+- **Timeouts cut `6 -> 2` vs `v1.0.0`:** only `write-compressor` and `polyglot-c-py` hit `agent_timeout`.
+- **PASS (7):** `sqlite-db-truncate`, `fix-permissions`, `password-recovery`, `csv-to-parquet`, `crack-7z-hash`, `simple-web-scraper`, `heterogeneous-dates`.
+- **FAIL (6):** `git-multibranch` (`unset`), `nginx-request-logging` (`5/8`, `unset`), `path-tracing` (`3/4`, `unset`), `vim-terminal-task` (`4/5`, `unset`), `write-compressor` (`agent_timeout`), `polyglot-c-py` (`agent_timeout`).

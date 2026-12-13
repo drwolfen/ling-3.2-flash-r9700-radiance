@@ -12,12 +12,15 @@ All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/r
 - **TP2 weight prefetch beside the all-reduce** on KDA, MLA and dense layers (`arch/bailing_hybrid/bailing_hybrid.cpp`).
 - **Schema:** optional `kv_dtype` declared on `mla_attn_paged` and `mla_expand_paged` (`abi/rad_op_schemas.h`, `docs/OPS.md`).
 
+- **Dockerfile default (`FROM scratch` runtime `ENV`):** Added `RADIANCE_THINK_SOFT_CLOSE_FRAC=0.75` (`RADIANCE_MOE_NT_LOAD` stays `0`).
+
 ### Rejected after measurement
 - `RADIANCE_MOE_NT_LOAD=1` halves decode (`5.59` vs `10.69 tok/s`); `RADIANCE_LOGITS_NT_LOAD`, `RADIANCE_GDN_RU_NT_MB`, `state-cache-dtype f16` are within noise; `max-num-batched-tokens: 4096` cuts 34K prefill by 40%.
 
 ### Verified
 - Rust workspace `-D warnings`, host and HIP CTest (`251/252`; `trigger_test` passes standalone), `audit_hip_spills` (0 on edited kernels), `audit_cpu_isa` (0), `r4d_selftest` (0 failures).
-- `verify_ling32_gpu.py` 9/9, needle retrieval correct to `130.1K`, decode `8.81` -> `10.36 tok/s`, verbosity `9/10` -> `10/10` with `-41%` tokens. Details: `docs/benchmarks-v2.0.0.md`.
+- `verify_ling32_gpu.py` 9/9, needle retrieval correct to `130.1K`, decode `8.81` -> `10.36 tok/s`, verbosity `9/10` -> `10/10` with `-41%` tokens.
+- **Terminal-Bench Core 0.1.1 (`ling32_tb13_v200`):** **`7 / 13` (`53.85%`)** in a single full 13-task run (vs `v1.0.0` `6/13` with `6` timeouts and `DeepSeek-V4.1-Flash-1017` `5/13`), cutting timeouts to `2`. Details: `docs/benchmarks-v2.0.0.md`.
 
 ---
 
