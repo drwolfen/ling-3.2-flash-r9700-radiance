@@ -296,8 +296,13 @@ __device__ __forceinline__ void kv_i8_put(uint8_t* __restrict__ c, uint32_t head
     c[d]            = q.k;
     c[head_dim + d] = q.v;
     if (d == 0u) {
-        *(uint16_t*)(c + 2 * head_dim)     = q.ks;
-        *(uint16_t*)(c + 2 * head_dim + 2) = q.vs;
+        const uint32_t packed = (uint32_t)q.ks | ((uint32_t)q.vs << 16);
+        if (!((uintptr_t)(c + 2 * head_dim) & 3u)) {
+            *(uint32_t*)(c + 2 * head_dim) = packed;
+        } else {
+            *(uint16_t*)(c + 2 * head_dim)     = q.ks;
+            *(uint16_t*)(c + 2 * head_dim + 2) = q.vs;
+        }
     }
 }
 
