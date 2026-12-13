@@ -1,69 +1,83 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" font-family="ui-sans-serif, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
-  <rect width="960" height="440" rx="12" fill="#0d1117"/>
-  <text x="32" y="38" fill="#f0f6fc" font-size="19" font-weight="700">Ling-3.2-Flash Uncensored (w4nl64) — Pass 2 v1.1.0 vs v1.0.0 vs rc1 (Dual R9700)</text>
-  <text x="32" y="60" fill="#8b949e" font-size="13">Cold uncached prefill throughput (tok/s ↑, checkpoint=4096 vs 2048) &amp; Turn-2 prefix-cached TTFT speedup — 100% NIAH recall 0.6K–130K</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+  <defs>
+    <linearGradient id="pbg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="coldBar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0369a1"/>
+    </linearGradient>
+    <linearGradient id="oldBar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+  </defs>
+  <rect width="920" height="430" rx="14" fill="url(#pbg)"/>
+  <text x="36" y="40" fill="#f8fafc" font-size="19.5" font-weight="700">True 0%-Cached Cold Prefill &amp; Prefix-Cache Scaling — v3.0.0 vs v2.1.0 Uncached</text>
+  <text x="36" y="62" fill="#94a3b8" font-size="12">checkpoint-interval: 8192 + tp-wire: wht6 + zero-spill r4d_mla.hip · cold_cached_tokens == 0 verified · 12/12 NIAH PASS</text>
 
-  <rect x="28" y="80" width="445" height="330" rx="8" fill="#161b22" stroke="#30363d"/>
-  <text x="48" y="106" fill="#c9d1d9" font-size="14" font-weight="600">Cold Prefill: v1.1.0 vs v1.0.0 (tok/s ↑)</text>
-  <line x1="65" y1="360" x2="452" y2="360" stroke="#30363d"/>
-  <line x1="65" y1="300" x2="452" y2="300" stroke="#21262d" stroke-dasharray="3 3"/><text x="32" y="304" fill="#8b949e" font-size="11">200</text>
-  <line x1="65" y1="240" x2="452" y2="240" stroke="#21262d" stroke-dasharray="3 3"/><text x="32" y="244" fill="#8b949e" font-size="11">400</text>
-  <line x1="65" y1="180" x2="452" y2="180" stroke="#21262d" stroke-dasharray="3 3"/><text x="32" y="184" fill="#8b949e" font-size="11">600</text>
-  <line x1="65" y1="120" x2="452" y2="120" stroke="#21262d" stroke-dasharray="3 3"/><text x="32" y="124" fill="#8b949e" font-size="11">800</text>
+  <!-- Legend -->
+  <rect x="570" y="76" width="14" height="12" rx="2" fill="url(#oldBar)"/>
+  <text x="590" y="86" fill="#cbd5e1" font-size="11.5">v2.1.0 true uncached</text>
+  <rect x="730" y="76" width="14" height="12" rx="2" fill="url(#coldBar)"/>
+  <text x="750" y="86" fill="#e0f2fe" font-size="11.5" font-weight="600">v3.0.0 0%-cached</text>
 
-  <!-- rc1 187.6: y = 360 - 187.6/800*240 = 303.7 -->
-  <line x1="65" y1="303.7" x2="452" y2="303.7" stroke="#f85149" stroke-width="1.5" stroke-dasharray="6 4"/>
-  <text x="275" y="297" fill="#ff7b72" font-size="11" font-weight="600">rc1 @37.5K: 187.6</text>
+  <!-- Gridlines: 0 to 800 tok/s (y=340 -> y=100, 0.30 px per tok/s) -->
+  <g stroke="#1e293b" stroke-width="1">
+    <line x1="70" y1="340" x2="880" y2="340"/>
+    <line x1="70" y1="280" x2="880" y2="280"/>
+    <line x1="70" y1="220" x2="880" y2="220"/>
+    <line x1="70" y1="160" x2="880" y2="160"/>
+    <line x1="70" y1="100" x2="880" y2="100"/>
+  </g>
+  <g fill="#94a3b8" font-size="11.5" text-anchor="end">
+    <text x="60" y="344">0</text>
+    <text x="60" y="284">200</text>
+    <text x="60" y="224">400</text>
+    <text x="60" y="164">600</text>
+    <text x="60" y="104">800 tok/s</text>
+  </g>
 
-  <!-- Paired bars: v1.0.0 (slate blue) + v1.1.0 (bright green). Scale 240/800 = 0.30 px per tok/s -->
-  <!-- 0.6K: 104.1 vs 104.4 -->
-  <rect x="74" y="328.8" width="20" height="31.2" rx="2" fill="#388bfd"/><rect x="96" y="328.7" width="20" height="31.3" rx="2" fill="#3fb950"/>
-  <text x="95" y="378" text-anchor="middle" fill="#8b949e" font-size="11">0.6K</text>
-  <!-- 4.2K: 259.5 vs 356.0 -->
-  <rect x="137" y="282.1" width="20" height="77.9" rx="2" fill="#388bfd"/><rect x="159" y="253.2" width="20" height="106.8" rx="2" fill="#3fb950"/>
-  <text x="169" y="246" text-anchor="middle" fill="#7ee787" font-size="10" font-weight="600">356</text>
-  <text x="158" y="378" text-anchor="middle" fill="#8b949e" font-size="11">4.2K</text>
-  <!-- 19.6K: 411.5 vs 569.4 -->
-  <rect x="200" y="236.5" width="20" height="123.5" rx="2" fill="#388bfd"/><rect x="222" y="189.2" width="20" height="170.8" rx="2" fill="#3fb950"/>
-  <text x="232" y="182" text-anchor="middle" fill="#7ee787" font-size="10" font-weight="600">569</text>
-  <text x="221" y="378" text-anchor="middle" fill="#8b949e" font-size="11">19.6K</text>
-  <!-- 33.9K: 510.7 vs 741.6 -->
-  <rect x="263" y="206.8" width="20" height="153.2" rx="2" fill="#388bfd"/><rect x="285" y="137.5" width="20" height="222.5" rx="2" fill="#3fb950"/>
-  <text x="295" y="130" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">741.6</text>
-  <text x="284" y="378" text-anchor="middle" fill="#8b949e" font-size="11">33.9K</text>
-  <!-- 67.7K: 509.2 vs 719.3 -->
-  <rect x="326" y="207.2" width="20" height="152.8" rx="2" fill="#388bfd"/><rect x="348" y="144.2" width="20" height="215.8" rx="2" fill="#3fb950"/>
-  <text x="358" y="137" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">719.3</text>
-  <text x="347" y="378" text-anchor="middle" fill="#8b949e" font-size="11">67.7K</text>
-  <!-- 130.1K: 468.5 vs 619.9 -->
-  <rect x="389" y="219.5" width="20" height="140.5" rx="2" fill="#388bfd"/><rect x="411" y="174.0" width="20" height="186.0" rx="2" fill="#3fb950"/>
-  <text x="421" y="167" text-anchor="middle" fill="#7ee787" font-size="10" font-weight="600">619.9</text>
-  <text x="410" y="378" text-anchor="middle" fill="#8b949e" font-size="11">130.1K</text>
-  <text x="257" y="398" text-anchor="middle" fill="#8b949e" font-size="11">Blue: v1.0.0 (ckpt=2048) · Green: v1.1.0 (ckpt=4096, +45.2% peak)</text>
+  <!-- 4.3K: v2.1.0 378.7 vs v3.0.0 420.2 -->
+  <rect x="108" y="226.4" width="44" height="113.6" rx="4" fill="url(#oldBar)"/>
+  <text x="130" y="220" text-anchor="middle" fill="#94a3b8" font-size="11">379</text>
+  <rect x="158" y="213.9" width="44" height="126.1" rx="4" fill="url(#coldBar)"/>
+  <text x="180" y="207" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">420</text>
+  <text x="155" y="362" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">4.3K tok</text>
+  <text x="155" y="378" text-anchor="middle" fill="#64748b" font-size="10.5">10.15s cold</text>
 
-  <!-- Right panel: Prefix Cache Warm TTFT (seconds, lower is better ↓) -->
-  <rect x="488" y="80" width="444" height="330" rx="8" fill="#161b22" stroke="#30363d"/>
-  <text x="508" y="106" fill="#c9d1d9" font-size="14" font-weight="600">v1.1.0 Cold vs Prefix-Cached Turn-2 TTFT (s ↓)</text>
-  <line x1="530" y1="360" x2="910" y2="360" stroke="#30363d"/>
-  <line x1="530" y1="300" x2="910" y2="300" stroke="#21262d" stroke-dasharray="3 3"/><text x="498" y="304" fill="#8b949e" font-size="11">60s</text>
-  <line x1="530" y1="240" x2="910" y2="240" stroke="#21262d" stroke-dasharray="3 3"/><text x="494" y="244" fill="#8b949e" font-size="11">120s</text>
-  <line x1="530" y1="180" x2="910" y2="180" stroke="#21262d" stroke-dasharray="3 3"/><text x="494" y="184" fill="#8b949e" font-size="11">180s</text>
-  <line x1="530" y1="120" x2="910" y2="120" stroke="#21262d" stroke-dasharray="3 3"/><text x="494" y="124" fill="#8b949e" font-size="11">240s</text>
+  <!-- 19.6K: v2.1.0 ~365 vs v3.0.0 698.4 -->
+  <rect x="268" y="230.5" width="44" height="109.5" rx="4" fill="url(#oldBar)"/>
+  <text x="290" y="224" text-anchor="middle" fill="#94a3b8" font-size="11">~365</text>
+  <rect x="318" y="130.5" width="44" height="209.5" rx="4" fill="url(#coldBar)"/>
+  <text x="340" y="123" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">698</text>
+  <text x="315" y="362" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">19.6K tok</text>
+  <text x="315" y="378" text-anchor="middle" fill="#34d399" font-size="10.5">warm 5.68s (4.9x)</text>
 
-  <!-- Bars: Cold TTFT (11.9, 34.4, 45.7, 94.1, 209.8) vs Warm TTFT (3.9, 6.3, 5.0, 5.9, 7.4). Scale 1 px = 1 s -->
-  <rect x="546" y="348.1" width="22" height="11.9" rx="2" fill="#6e7681"/><rect x="570" y="356.1" width="22" height="3.9" rx="2" fill="#a371f7"/>
-  <text x="581" y="341" text-anchor="middle" fill="#d2a8ff" font-size="10">3.9s</text><text x="569" y="378" text-anchor="middle" fill="#8b949e" font-size="11">4.2K</text>
+  <!-- 33.9K: v2.1.0 ~309 vs v3.0.0 659.2 -->
+  <rect x="428" y="247.3" width="44" height="92.7" rx="4" fill="url(#oldBar)"/>
+  <text x="450" y="241" text-anchor="middle" fill="#94a3b8" font-size="11">~309</text>
+  <rect x="478" y="142.2" width="44" height="197.8" rx="4" fill="url(#coldBar)"/>
+  <text x="500" y="135" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">659</text>
+  <text x="475" y="362" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">33.9K tok</text>
+  <text x="475" y="378" text-anchor="middle" fill="#34d399" font-size="10.5">warm 4.33s (11.9x)</text>
 
-  <rect x="618" y="325.6" width="22" height="34.4" rx="2" fill="#6e7681"/><rect x="642" y="353.7" width="22" height="6.3" rx="2" fill="#a371f7"/>
-  <text x="653" y="346" text-anchor="middle" fill="#d2a8ff" font-size="10">6.3s</text><text x="641" y="378" text-anchor="middle" fill="#8b949e" font-size="11">19.6K</text>
+  <!-- 67.7K: v2.1.0 ~309 vs v3.0.0 609.0 -->
+  <rect x="588" y="247.3" width="44" height="92.7" rx="4" fill="url(#oldBar)"/>
+  <text x="610" y="241" text-anchor="middle" fill="#94a3b8" font-size="11">~309</text>
+  <rect x="638" y="157.3" width="44" height="182.7" rx="4" fill="url(#coldBar)"/>
+  <text x="660" y="150" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">609</text>
+  <text x="635" y="362" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">67.7K tok</text>
+  <text x="635" y="378" text-anchor="middle" fill="#34d399" font-size="10.5">warm 5.12s (21.7x)</text>
 
-  <rect x="690" y="314.3" width="22" height="45.7" rx="2" fill="#6e7681"/><rect x="714" y="355.0" width="22" height="5.0" rx="2" fill="#a371f7"/>
-  <text x="725" y="348" text-anchor="middle" fill="#d2a8ff" font-size="10">5.0s</text><text x="713" y="378" text-anchor="middle" fill="#8b949e" font-size="11">33.9K</text>
+  <!-- 130.1K: v2.1.0 ~193 vs v3.0.0 472.1 -->
+  <rect x="748" y="282.1" width="44" height="57.9" rx="4" fill="url(#oldBar)"/>
+  <text x="770" y="276" text-anchor="middle" fill="#94a3b8" font-size="11">~193</text>
+  <rect x="798" y="198.4" width="44" height="141.6" rx="4" fill="url(#coldBar)"/>
+  <text x="820" y="191" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">472</text>
+  <text x="795" y="362" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">130.1K tok</text>
+  <text x="795" y="378" text-anchor="middle" fill="#fbbf24" font-size="10.5">decode 8.29 tok/s (11.1x)</text>
 
-  <rect x="762" y="265.9" width="22" height="94.1" rx="2" fill="#6e7681"/><rect x="786" y="354.1" width="22" height="5.9" rx="2" fill="#a371f7"/>
-  <text x="797" y="347" text-anchor="middle" fill="#d2a8ff" font-size="10">5.9s</text><text x="785" y="378" text-anchor="middle" fill="#8b949e" font-size="11">67.7K</text>
-
-  <rect x="834" y="150.2" width="22" height="209.8" rx="2" fill="#6e7681"/><rect x="858" y="352.6" width="22" height="7.4" rx="2" fill="#d2a8ff"/>
-  <text x="869" y="345" text-anchor="middle" fill="#f0f6fc" font-size="10" font-weight="700">7.4s (28.3x)</text><text x="857" y="378" text-anchor="middle" fill="#8b949e" font-size="11">130.1K</text>
-  <text x="710" y="398" text-anchor="middle" fill="#8b949e" font-size="11">Gray: Cold TTFT · Purple: Warm Prefix-Cached TTFT (3.9–7.4 s)</text>
+  <text x="36" y="410" fill="#64748b" font-size="11">True 0%-cached cold prefill 1.9x-2.45x faster across 19.6K-130.1K · Max junction temp 58.0°C · 12/12 cold &amp; warm NIAH PASS</text>
 </svg>
