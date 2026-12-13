@@ -101,4 +101,31 @@ extern "C" int r4d_shape_attn_combine(const RadParam* p, int n_p, int operand, R
                                 opd((uint32_t)RAD_BF16, M, h, d) };
     R4D_PICK(list);
 }
+extern "C" int r4d_shape_kda_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const char* sf = rad_param_gets(p, n_p, "state_form", "");
+    if (!std::strcmp(sf, "anchor")) return RAD_E_UNSUPPORTED;
+    const int64_t M = pi(p, n_p, "M"), H = pi(p, n_p, "heads"), K = pi(p, n_p, "head_k"),
+                  V = pi(p, n_p, "head_v");
+    if (M <= 0 || H <= 0 || K <= 0 || V <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const uint32_t S = pi(p, n_p, "state_fp16", 0) ? (uint32_t)RAD_F16 : (uint32_t)RAD_F32;
+    const char* mode = rad_param_gets(p, n_p, "mode", "");
+    const int64_t history = !std::strcmp(mode, "verify") ? M : 1;
+    const RadOpdDesc list[] = {
+        opd(D, M, H, K),
+        opd(D, M, H, K),
+        opd(D, M, H, V),
+        opd(D, M, H, K),
+        opd(D, M, H),
+        opd((uint32_t)RAD_F32, H),
+        opd((uint32_t)RAD_F32, H * K),
+        opd(S, history + 1, H, V, K),
+        opd_idx(1, history, history + 1, -1, RAD_OPD_F_IDX_UNIQUE),
+        opd_idx(2, 0, M, -1, RAD_OPD_F_IDX_CU),
+        opd_idx(1, 0, 0, 1),
+        opd_idx(1, 0, 0, 1),
+        opd(D, M, H, V),
+    };
+    R4D_PICK(list);
+}
 #undef R4D_PICK

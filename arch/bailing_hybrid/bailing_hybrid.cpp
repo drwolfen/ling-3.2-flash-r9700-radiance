@@ -111,7 +111,7 @@ struct LingKda {
     KdaState core{};
     LinearQ qkv{}, beta{}, forget{}, gate{}, output{};
     QuantAct out_quant{};
-    rad_op op_ar = 0, op_pf = 0;
+    rad_op op_qfg = 0, op_ar = 0, op_pf = 0;
     rad_weight pf_w = 0;
 
     /* Maps layer l's fused q|k|v and reads its stored form (LinearQ::probe); declare() then does
@@ -151,6 +151,33 @@ struct LingKda {
         RAD_ARCH_TRY(gate.declare(b, nm, g, nm.f("blk.%d.attn_gate", l), width, g.n_embd,
                                   RAD_SHARD_ROW, grp, { ck("%s.g_proj.weight", "blk.%d.ssm_g_a.weight") },
                                   w.input, w.core.gate));
+        {
+            const char* m_env = std::getenv("RADIANCE_LING_MULTI");
+            const bool multi_on = !m_env || std::strcmp(m_env, "0") != 0;
+            if (multi_on && w.input.q8_fed && w.input.q8_rot && w.input.q8 && w.input.s8 &&
+                qkv.i8 && qkv.i8_rot && !qkv.iqr && !qkv.op_q &&
+                forget.i8 && forget.i8_rot && !forget.iqr && !forget.op_q &&
+                gate.i8 && gate.i8_rot && !gate.iqr && !gate.op_q &&
+                rad_op_declared(b, "gemm_nt_q_multi") != 0) {
+                const int64_t Tm = std::min<int64_t>(g.max_tok, 16);
+                const RadParam ps[] = {
+                    RAD_RANGE("M", 1, Tm), RAD_INT("K", g.n_embd), RAD_INT("group", w.input.g8),
+                    RAD_STR("dtype", "i8a8h"),
+                    RAD_INT("N0", 3 * width), RAD_INT("N1", width), RAD_INT("N2", width),
+                    RAD_INT("src0", 0), RAD_INT("src1", 0), RAD_INT("src2", 0),
+                };
+                const rad_weight ws[] = { qkv.w, qkv.ws, forget.w, forget.ws, gate.w, gate.ws };
+                const rad_op h = rad_decl_op(b, "gemm_nt_q_multi", ps,
+                                             (int)(sizeof ps / sizeof ps[0]), ws, 6);
+                if (h && rad_op_resolved(b, h)) {
+                    const rad_buf rd[2] = { w.input.q8, w.input.s8 };
+                    const rad_buf wr[3] = { w.core.qkv, w.core.a, w.core.gate };
+                    rad_op_reads(b, h, rd, 2);
+                    rad_op_writes(b, h, wr, 3);
+                    op_qfg = h;
+                }
+            }
+        }
         KdaState::Config kc;
         kc.heads = heads;
         kc.dim = sh.head_dim;
@@ -178,10 +205,23 @@ struct LingKda {
     }
     void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false) const {
         const int64_t T = batch->n_tok;
-        qkv.step(c, w.input, w.core.qkv, T);
-        beta.step(c, w.input, w.core.beta, T);
-        forget.step(c, w.input, w.core.a, T);
-        gate.step(c, w.input, w.core.gate, T);
+        if (op_qfg && T <= 16) {
+            RAD_ISSUE_N(c, op_qfg, T,
+                        brows(w.input.q8, T), brows(w.input.s8, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(qkv.w), RAD_W(qkv.ws),
+                        RAD_W(forget.w), RAD_W(forget.ws),
+                        RAD_W(gate.w), RAD_W(gate.ws),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brows(w.core.qkv, T), brows(w.core.a, T), brows(w.core.gate, T),
+                        RAD_NONE, RAD_NONE);
+            beta.step(c, w.input, w.core.beta, T);
+        } else {
+            qkv.step(c, w.input, w.core.qkv, T);
+            beta.step(c, w.input, w.core.beta, T);
+            forget.step(c, w.input, w.core.a, T);
+            gate.step(c, w.input, w.core.gate, T);
+        }
         core.step(c, batch);
         out_quant.step(c, T);
         output.step(c, w.core_out, w.out, T);
@@ -226,7 +266,7 @@ struct LingMla {
     QuantAct value_quant{}, qa_quant{};
     NormQuantPair qa_norm{};
     rad_weight kv_gain = 0, qa_gain = 0, kv_b = 0;
-    rad_op op_qa_norm = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0,
+    rad_op op_qa_norm = 0, op_qb = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0,
            op_absorb = 0, op_attn = 0, op_expand = 0, op_ar = 0, op_pf = 0;
     rad_weight pf_w = 0;
     /* Decompressed prefill ops (M >= 64 path); absorbed path keeps M < 64 and backends without
@@ -329,6 +369,33 @@ struct LingMla {
                                          qk, RAD_SHARD_ROW, grp, { qsrc }, qin, w.q_rope));
         RAD_ARCH_TRY(q_nope_proj.declare(b, nm, g, nm.f("blk.%d.attn_q_nope", l), heads * s.nope,
                                          qk, RAD_SHARD_ROW, grp, { qsrc }, qin, w.q_nope));
+        {
+            const char* m_env = std::getenv("RADIANCE_LING_MULTI");
+            const bool multi_on = !m_env || std::strcmp(m_env, "0") != 0;
+            if (multi_on && qin.q8_fed && qin.q8_rot && qin.q8 && qin.s8 &&
+                q_rope_proj.i8 && q_rope_proj.i8_rot && !q_rope_proj.iqr && !q_rope_proj.op_q &&
+                q_nope_proj.i8 && q_nope_proj.i8_rot && !q_nope_proj.iqr && !q_nope_proj.op_q &&
+                rad_op_declared(b, "gemm_nt_q_multi") != 0) {
+                const int64_t Tm = std::min<int64_t>(g.max_tok, 16);
+                const RadParam ps[] = {
+                    RAD_RANGE("M", 1, Tm), RAD_INT("K", qk), RAD_INT("group", qin.g8),
+                    RAD_STR("dtype", "i8a8h"),
+                    RAD_INT("N0", heads * s.rope), RAD_INT("N1", heads * s.nope),
+                    RAD_INT("src0", 0), RAD_INT("src1", 0),
+                };
+                const rad_weight ws[] = { q_rope_proj.w, q_rope_proj.ws,
+                                          q_nope_proj.w, q_nope_proj.ws };
+                const rad_op h = rad_decl_op(b, "gemm_nt_q_multi", ps,
+                                             (int)(sizeof ps / sizeof ps[0]), ws, 4);
+                if (h && rad_op_resolved(b, h)) {
+                    const rad_buf rd[2] = { qin.q8, qin.s8 };
+                    const rad_buf wr[2] = { w.q_rope, w.q_nope };
+                    rad_op_reads(b, h, rd, 2);
+                    rad_op_writes(b, h, wr, 2);
+                    op_qb = h;
+                }
+            }
+        }
         /* On a rotated int8 trunk the LoRA's latent carries an int8 pair that a part stored int8
          * quantises itself (LinearQ's own had_quant_act_i8g) and no E4M3 pair, so no quantiser
          * runs here. */
@@ -586,8 +653,19 @@ struct LingMla {
                 qa_quant.step(c, T);
             }
         }
-        q_rope_proj.step(c, qin, w.q_rope, T);
-        q_nope_proj.step(c, qin, w.q_nope, T);
+        if (op_qb && T <= 16) {
+            RAD_ISSUE_N(c, op_qb, T,
+                        brows(qin.q8, T), brows(qin.s8, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(q_rope_proj.w), RAD_W(q_rope_proj.ws),
+                        RAD_W(q_nope_proj.w), RAD_W(q_nope_proj.ws),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brows(w.q_rope, T), brows(w.q_nope, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE);
+        } else {
+            q_rope_proj.step(c, qin, w.q_rope, T);
+            q_nope_proj.step(c, qin, w.q_nope, T);
+        }
         kv_a.step(c, w.input, w.row, T);
         g_proj.step(c, w.input, w.gate, T);
         RAD_ISSUE_N(c, op_kv_norm, T, bcol(w.row, 0, s.latent, T), RAD_W(kv_gain),

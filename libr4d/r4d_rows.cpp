@@ -1825,6 +1825,15 @@ static const RadConstraint cGemmNtQMultiI8[] = {
     C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128), C_DIV("N0", 16), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
 };
+static const RadConstraint cGemmNtQMultiIq8r[] = {
+    C_GE("M", 1), C_LE("M", 16), C_DIV("K", 256), C_DIV("N0", 16), C_EQ("group", R4D_I8_GROUP_WIDE),
+    C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cKdaUpdate[] = {
+    C_GE("M", 1), C_GE("heads", 1), C_LE("heads", 65535),
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_IN("mode", "prefill verify"),
+    C_IN("dtype", "bf16"),
+};
 static const RadConstraint cGemmNtI8A8Tiled[] = {
     C_DIV("K", R4D_I8_GROUP), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
@@ -4141,6 +4150,12 @@ ROW_DEV_NOTUNE("gdn_recurrent_update_k128_v128_bf16_fp32state", "gdn_recurrent_u
     "bf16 q/k/v and out, fp32 a,b; the state cache is f32 or f16 and the operand says which",
     R4D_PRIO_ONLY, cGdnRecurrentUpdate, r4d_rad_gdn_recurrent_update),
 
+ROW_DEV_NOTUNE("kda_update_k128_v128_bf16", "kda_update", "gdn",
+    "RDNA4 native KDA recurrence and candidate rollback: Wave32 DPP butterfly, non-temporal 128x128 state streaming (MALL-friendly), and AQL chaining at decode/verify",
+    "heads 1..65535, K=V=128, prefill and verify",
+    "bf16 activations, f32 gates; the state cache f32 or f16 (state_fp16)",
+    R4D_PRIO_ONLY, cKdaUpdate, r4d_rad_kda_update, nullptr, nullptr, nullptr, r4d_shape_kda_update),
+
 ROW_DEV_NOTUNE("gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update", "gdn",
     "gdn decode: the recurrent update with gdn_conv_update folded into its prologue -- each workgroup convolves its key head's q and k and its value head's v into LDS, and the last workgroup of a key head to arrive rewrites that head's conv state",
     "head_k/head_v 128, conv width 4, a sequence's window at most 8 tokens, the fused row norm",
@@ -4474,6 +4489,12 @@ ROW_DEV_NOTUNE("gemm_i8a8_multi_m16", "gemm_nt_q_multi", "gemm",
     "M <= 16; K a multiple of 128; each N a multiple of 16; every y 16-byte aligned",
     "gemm_i8a8_nt_m16's: i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, bf16 C",
     R4D_PRIO_ONLY, cGemmNtQMultiI8, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
+
+ROW_DEV_NOTUNE("gemm_iq8r_multi_m16", "gemm_nt_q_multi", "gemm",
+    "gemm_i8a8_multi_m16 at IQ8R's group: up to five rotated int8 linears at one scale per 256 of K in one K-parallel launch",
+    "M <= 16; K a multiple of 256; each N a multiple of 16; every y 16-byte aligned",
+    "gemm_iq8r_nt_m16's: i8 A with an f32 scale per (row, 256 K), rotated i8 W with a bf16 scale per ROW per 256 K, bf16 C",
+    R4D_PRIO_ONLY, cGemmNtQMultiIq8r, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
 
 ROW_DEV_NOTUNE("gemm_i8a8_tiled", "gemm_nt_q", "gemm",
     "the int8 prefill GEMM: a 128x128 tile with the iu8 WMMA and the weight's scale per row, eight a lane a tile in the fold",
@@ -5529,7 +5550,7 @@ extern "C" int rad_kernel_chain(int i) {
                 "gemm_fp8a8_nt_m16", "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16",
                 "add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
-        "gemm_i8a8_multi_m16",
+        "gemm_i8a8_multi_m16", "gemm_iq8r_multi_m16",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
          * in (below, beside the trellis GEMMs they feed); the other two stay out: a quantiser
@@ -5563,6 +5584,7 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
         "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
+                "kda_update_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",
         "gdn_conv_recurrent_update_had_tree_k128_v128_bf16",
