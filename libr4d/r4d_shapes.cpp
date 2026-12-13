@@ -30,9 +30,11 @@ extern "C" int r4d_shape_mla_expand_paged(const RadParam* p, int n_p, int operan
     if (M <= 0 || h <= 0 || L <= 0 || R <= 0 || bs <= 0 || off < 0 || ns <= 0)
         return RAD_E_UNSUPPORTED;
     const uint32_t kv = dt_act(p, n_p, "kv_dtype");
+    if (kv == (uint32_t)RAD_I8 && ((L + R) % 2)) return RAD_E_UNSUPPORTED;
+    const int64_t kv_cols = L + R + (kv == (uint32_t)RAD_I8 ? 4 : 0);
     const int64_t blocks = (off + M + bs - 1) / bs;
     const int64_t pages = ns * ((M + bs - 1) / bs);
-    const RadOpdDesc list[] = { opd(kv, blocks, 1, bs, L + R),
+    const RadOpdDesc list[] = { opd(kv, blocks, 1, bs, kv_cols),
                                 opd_idx(ns, blocks, blocks),
                                 opd_idx(ns, 0, 0, off + M),
                                 opd((uint32_t)RAD_BF16, h * 256, L),

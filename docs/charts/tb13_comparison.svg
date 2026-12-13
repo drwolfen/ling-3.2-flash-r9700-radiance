@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410" font-family="ui-sans-serif, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
   <rect width="960" height="410" rx="12" fill="#0d1117"/>
   <text x="32" y="38" fill="#f0f6fc" font-size="19" font-weight="700">Terminal-Bench Core 0.1.1 (13 Tasks, terminus-2, 1800s Agent Budget)</text>
-  <text x="32" y="60" fill="#8b949e" font-size="13">Resolved Tasks &amp; Accuracy (%) on Dual R9700 — Ling-3.2-Flash v2.0.0 Single Run vs v1.1.0, v1.0.0 &amp; DS4.1-1017</text>
+  <text x="32" y="60" fill="#8b949e" font-size="13">Resolved Tasks &amp; Accuracy (%) on Dual R9700 — Ling-3.2-Flash v2.1.0 (i8 KV) &amp; v2.0.0 Single Run vs v1.1.0, v1.0.0 &amp; DS4.1-1017</text>
 
   <rect x="28" y="80" width="904" height="300" rx="8" fill="#161b22" stroke="#30363d"/>
   <text x="52" y="118" fill="#c9d1d9" font-size="14" font-weight="600">DeepSeek-V4.1-Flash-1017 (Affinity)</text>
@@ -16,9 +16,9 @@
   <rect x="370" y="186" width="269" height="26" rx="4" fill="#238636"/>
   <text x="651" y="204" fill="#56d364" font-size="13" font-weight="600">7 / 13 combined (53.85%: 6/13 + 1/6 retry)</text>
 
-  <text x="52" y="250" fill="#7ee787" font-size="14" font-weight="700">Ling-3.2-Flash v2.0.0 (full 13-task)</text>
+  <text x="52" y="250" fill="#7ee787" font-size="14" font-weight="700">Ling-3.2-Flash v2.1.0 (i8 KV, full 13)</text>
   <rect x="370" y="230" width="269" height="26" rx="4" fill="#3fb950"/>
-  <text x="651" y="248" fill="#7ee787" font-size="13" font-weight="700">7 / 13 single run (53.85%) — only 2 timeouts</text>
+  <text x="651" y="248" fill="#7ee787" font-size="13" font-weight="700">7 / 13 single run (53.85%) — +2.73 GiB experts</text>
 
   <text x="52" y="294" fill="#c9d1d9" font-size="14" font-weight="600">Qwen3.8-Next FP8 (Reference)</text>
   <rect x="370" y="274" width="308" height="26" rx="4" fill="#a371f7"/>
@@ -26,5 +26,5 @@
 
   <line x1="52" y1="316" x2="908" y2="316" stroke="#30363d"/>
   <text x="52" y="338" fill="#8b949e" font-size="12">PASS (7): sqlite-db-truncate, fix-permissions, password-recovery, csv-to-parquet, crack-7z-hash, simple-web-scraper, heterogeneous-dates</text>
-  <text x="52" y="360" fill="#8b949e" font-size="11">v2.0.0 cuts agent timeouts 6 -&gt; 2 (budget=2048, soft-close=0.75). Remaining: path-tracing (3/4), vim-terminal-task (4/5), nginx-request-logging (5/8), git-multibranch, write-compressor, polyglot-c-py</text>
+  <text x="52" y="360" fill="#8b949e" font-size="11">v2.1.0 matches v2.0.0 7/13 (only 2 timeouts) with lossless scaled i8 KV (3.34 vs 6.13 GiB/card) and 11.4–12.6 tok/s live turns.</text>
 </svg>

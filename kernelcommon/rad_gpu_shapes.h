@@ -817,9 +817,11 @@ extern "C" int RAD_SHAPES_FN(shape_mla_attn_paged)(const RadParam* p, int n_p, i
     const uint32_t kv = RAD_SHAPES_IS_R4D && RAD_SHAPES_FN(pgets)(p, n_p, "kv_dtype")
                             ? dt_act(p, n_p, "kv_dtype")
                             : dt;
+    if (kv == (uint32_t)RAD_I8 && ((L + R) % 2)) return RAD_E_UNSUPPORTED;
+    const int64_t kv_cols = L + R + (kv == (uint32_t)RAD_I8 ? 4 : 0);
     const RadOpdDesc list[] = { opd(dt, M, h, L),
                                 opd(dt, M, h, R),
-                                opd(kv, blocks, 1, bs, L + R),
+                                opd(kv, blocks, 1, bs, kv_cols),
                                 opd_idx(1, blocks, blocks),
                                 opd_idx(1, 0, 0, ctx),
                                 opd_idx(2, 0, M + 1, -1, (uint32_t)RAD_OPD_F_IDX_CU),

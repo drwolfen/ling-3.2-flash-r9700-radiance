@@ -1444,6 +1444,11 @@ static const RadConstraint cMlaAttnPagedFp8[] = {
     C_GE("heads", 1),   C_LE("heads", 64),    C_GE("block_size", 1),   C_LE("block_size", 256),
     C_IN("dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3")
 };
+static const RadConstraint cMlaAttnPagedI8[] = {
+    C_GE("M", 1),       C_LE("M", 65535),     C_EQ("latent_dim", 512), C_EQ("rope_dim", 64),
+    C_GE("heads", 1),   C_LE("heads", 64),    C_GE("block_size", 1),   C_LE("block_size", 256),
+    C_IN("dtype", "bf16"), C_IN("kv_dtype", "i8")
+};
 static const RadConstraint cVhaPostmix[] = {
     C_GE("M", 1),       C_LE("M", 65535),     C_GE("heads", 1),      C_LE("heads", 64),
     C_GE("head_dim", 1), C_GE("rank", 1),     C_LE("rank", 64),      C_IN("dtype", "bf16")
@@ -1472,6 +1477,11 @@ static const RadConstraint cMlaAttnPagedTileFp8[] = {
     C_GE("M", 64),      C_LE("M", 65535),     C_EQ("latent_dim", 512), C_EQ("rope_dim", 64),
     C_GE("heads", 1),   C_LE("heads", 64),    C_GE("block_size", 1),   C_LE("block_size", 256),
     C_IN("dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3")
+};
+static const RadConstraint cMlaAttnPagedTileI8[] = {
+    C_GE("M", 64),      C_LE("M", 65535),     C_EQ("latent_dim", 512), C_EQ("rope_dim", 64),
+    C_GE("heads", 1),   C_LE("heads", 64),    C_GE("block_size", 1),   C_LE("block_size", 256),
+    C_IN("dtype", "bf16"), C_IN("kv_dtype", "i8")
 };
 static const RadConstraint cMlaProject[] = { C_GE("M", 1),
                                              C_LE("M", 65535),
@@ -1528,6 +1538,11 @@ static const RadConstraint cMlaExpandPagedFp8[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
     C_EQ("latent_dim", 512), C_EQ("rope_dim", 64), C_GE("block_size", 1), C_LE("block_size", 256),
     C_IN("dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"),
+};
+static const RadConstraint cMlaExpandPagedI8[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_EQ("latent_dim", 512), C_EQ("rope_dim", 64), C_GE("block_size", 1), C_LE("block_size", 256),
+    C_IN("dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cMlaGateSlice[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
@@ -2731,6 +2746,11 @@ ROW_DEV_NOTUNE("dsa_score_fp8", "dsa_score", "attn",
     "n=128, heads=32; ragged sequences and pitched tensors",
     "E4M3 codes, f32 scales and gates",
     R4D_PRIO_ONLY, cDsaScore, r4d_rad_dsa_score, nullptr, nullptr, nullptr, r4d_shape_dsa_score),
+ROW_DEV_NOTUNE("mla_attn_paged_i8kv", "mla_attn_paged", "attn",
+    "mla_attn_paged_bf16 over a per-row scaled int8 latent cache, each key decoded at the load",
+    "latent_dim=512, rope_dim=64, heads<=64, block_size<=256, kv_dtype=i8; one page table a sequence",
+    "bf16 Q/rotary/gate/output, int8 cache + 2xf16 half scales, f32 softmax and partials",
+    R4D_PRIO_ONLY + 2, cMlaAttnPagedI8, r4d_rad_mla_attn_paged_i8kv, r4d_rad_mla_attn_paged_scratch, nullptr, nullptr, r4d_shape_mla_attn_paged),
 ROW_DEV_NOTUNE("mla_attn_paged_fp8kv", "mla_attn_paged", "attn",
     "mla_attn_paged_bf16 over an E4M3 latent cache, each key decoded at the load",
     "latent_dim=512, rope_dim=64, heads<=64, block_size<=256, kv_dtype=fp8_e4m3; one page table a sequence",
@@ -2766,6 +2786,11 @@ ROW_DEV_NOTUNE("hca_attn_bf16", "hca_attn", "attn",
     "latent_dim=512, heads<=64, block_size<=256, bf16; ratio 0 (window only) and the anchor block form",
     "bf16 Q/cache/out, f32 or bf16 sinks, f32 online softmax and split merge",
     R4D_PRIO_ONLY, cHcaAttn, r4d_rad_hca_attn, r4d_rad_hca_attn_scratch, nullptr, nullptr, r4d_shape_hca_attn),
+ROW_DEV_NOTUNE("mla_attn_paged_tile_i8kv", "mla_attn_paged", "attn",
+    "mla_attn_paged_tile_bf16 over a per-row scaled int8 latent cache, each key decoded to bf16 at the load",
+    "latent_dim=512, rope_dim=64, heads<=64, block_size<=256, M>=64, kv_dtype=i8; one page table a sequence",
+    "bf16 Q/rotary/gate/output, int8 cache + 2xf16 half scales, f32 softmax through high/low bf16 halves",
+    R4D_PRIO_ONLY + 3, cMlaAttnPagedTileI8, r4d_rad_mla_attn_paged_tile_i8kv, nullptr, nullptr, nullptr, r4d_shape_mla_attn_paged),
 ROW_DEV_NOTUNE("mla_attn_paged_tile_fp8kv", "mla_attn_paged", "attn",
     "mla_attn_paged_tile_bf16 over an E4M3 latent cache, each key decoded to bf16 at the load",
     "latent_dim=512, rope_dim=64, heads<=64, block_size<=256, M>=64, kv_dtype=fp8_e4m3; one page table a sequence",
@@ -2806,6 +2831,11 @@ ROW_DEV_NOTUNE("mla_attn_sparse_bf16", "mla_attn_sparse", "attn",
     "heads 1..64, latent_dim=512, rope_dim in {0,64}, block_size 1..256",
     "bf16 q, kv & out, optional f32/bf16 sinks, fp32 online softmax",
     R4D_PRIO_ONLY, cMlaAttnSparse, r4d_rad_mla_attn_sparse, r4d_rad_mla_attn_sparse_scratch, nullptr, nullptr, r4d_shape_mla_attn_sparse),
+ROW_DEV_NOTUNE("mla_expand_paged_i8kv", "mla_expand_paged", "attn",
+    "the int8 latent cache's block rows decoded and expanded through kv_b into the decompressed prefill's scratch page",
+    "latent_dim=512, rope_dim=64, heads<=64, block_size<=256, kv_dtype=i8; one page table a sequence",
+    "int8 cache + 2xf16 half scales, bf16 weights and output; fp32 arithmetic",
+    R4D_PRIO_ONLY + 1, cMlaExpandPagedI8, r4d_rad_mla_expand_paged_i8kv, nullptr, nullptr, nullptr, r4d_shape_mla_expand_paged),
 ROW_DEV_NOTUNE("mla_expand_paged_fp8kv", "mla_expand_paged", "attn",
     "the E4M3 latent cache's block rows decoded and expanded through kv_b into the decompressed prefill's scratch page",
     "latent_dim=512, rope_dim=64, heads<=64, block_size<=256, kv_dtype=fp8_e4m3; one page table a sequence",

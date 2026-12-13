@@ -1,29 +1,30 @@
 # ling-3.2-flash-r9700-radiance
 
-[![Version](https://img.shields.io/badge/release-v2.0.0-brightgreen.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v2.0.0)
-[![Docker](https://img.shields.io/badge/ghcr.io-ling--3.2--flash--r9700--radiance:v2.0.0-blue.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/pkgs/container/ling-3.2-flash-r9700-radiance)
+[![Version](https://img.shields.io/badge/release-v2.1.0-brightgreen.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v2.1.0)
+[![Docker](https://img.shields.io/badge/ghcr.io-ling--3.2--flash--r9700--radiance:v2.1.0-blue.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/pkgs/container/ling-3.2-flash-r9700-radiance)
 [![License](https://img.shields.io/badge/license-Apache--2.0-orange.svg)](LICENSE)
 
 **Multi-modal KDA+MLA MoE inference engine for [OpenUncensored/Ling-3.2-flash-Uncensored](https://huggingface.co/OpenUncensored/Ling-3.2-flash-Uncensored) (`bailing_moe_v3_vl`: 73 layers [63 KDA + 9 trunk MLA + 1 MTP MLA; 4 dense + 69 MoE], Layer-72 `GlmMtp`, 512 routed + 1 shared expert, native `qwen3_moe_vit` vision) tuned for Dual AMD Radeon AI PRO R9700 (`gfx1201`, 2 x 32 GiB VRAM) + Dual Intel Xeon Platinum 8160 (`754 GiB` RAM, NUMA 0 pinned).**
 
-Forked from [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (`v2.6.0` base + upstream `v2.7–v2.9` & `qwen38-radiance v3.0.0` Rust/gfx1201 stack) and hardened with compatible ports from [Affinity `v6.10.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) and peer engines, then refined via Pass 2 retrospective (`v1.1.0`).
+Forked from [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) (`v2.6.0` base + upstream `v2.7–v2.9` & `qwen38-radiance v3.0.0` Rust/gfx1201 stack) and hardened with compatible ports from [Affinity `v6.10.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) and peer engines, then refined via Pass 1 (`v2.0.0`) & Pass 2 (`v2.1.0`) retrospectives.
 
 ---
 
-## Highlights (`v2.0.0`)
+## Highlights (`v2.1.0`)
 
-- **More experts in VRAM, no extra hardware:** IQ8R KDA projections (`data/recipes/ling-3.2-flash-iq8rkda-w4nl64.recipe`) cut static weights from `14.22` to `8.36 GiB` per card, so routed experts resident in VRAM grow from about `1.7` to `7.72 GiB` per card (`10.61 GiB` with the optional fp8 KV cache). The `.rad` converts in `472 s` with `rad-convert --reuse`.
-- **Decode `8.81` -> `10.36 tok/s` (c=1), `9.17` -> `11.42` (c=2).** MTP layer 72 now pins in VRAM. See `docs/benchmarks-v2.0.0.md` for the A/B sweep: non-temporal MoE loads halve decode and stay off; cache hints and state precision are neutral.
-- **Less chatter, same answers:** `reasoning_effort` low/medium/high/xhigh maps to a thinking budget of 1024/2048/4096/8192, and `RADIANCE_THINK_SOFT_CLOSE_FRAC=0.75` closes `<think>` at a newline. On the 10-prompt verbosity bench, completion tokens drop `7,735` -> `4,530` (-41%) and passes go `9/10` -> `10/10`. Default `thinking-token-budget: 2048` + concise guidance achieves **`7 / 13` (`53.85%`)** on Terminal-Bench Core 0.1.1 in a **single full 13-task run** (`2` timeouts vs `6` in `v1.0.0`, beating `DeepSeek-V4.1-Flash-1017` `5/13`).
-- **KV quantization, honestly:** `kv-cache-dtype: fp8` (E4M3 MLA latent) halves KV to `5.62 KiB/token` and passes needle retrieval to `130K`, but it degrades reasoning (hallucinated tool call, runaway thinking on `linux_cmd`). It ships as opt-in; bf16 stays the default.
+- **Lossless scaled `i8` MLA KV cache (`kv-cache-dtype: i8`):** `r4d_rad_mla_attn_paged_i8kv`, `r4d_rad_mla_attn_paged_tile_i8kv`, and `r4d_rad_mla_expand_paged_i8kv` use two `_Float16` half-scales per `580`-byte token row (matching `gen_rad_kv_store_i8`), shrinking the 524,336-token KV pool from **`6.13` -> `3.34 GiB/card` (`5.66 KiB/tok`)** and lifting VRAM-resident routed experts from **`7.72` -> `10.45 GiB/card` (`2,768` slab slots)**. Unlike unscaled `fp8_e4m3` (which failed `linux_cmd`), scaled `i8` scores **`10/10`** on `bench_verbosity_iq.py` (`4,491` tokens, **`10.86 tok/s`**), **`100%`** cold & warm NIAH through `130,088` tokens (`968.8 tok/s` at `33.9K`), and **`7/13` (`53.85%`)** on Terminal-Bench Core (`11.4–12.6 tok/s` live multi-turn decode). Coalesced `uint32_t` tile loads boost `130.1K` cold prefill **`+49%`** (`388.6 -> 579.5 tok/s`).
+- **More experts in VRAM, faster decode (`10.44 tok/s` `c=1`, `11.35 tok/s` `c=2`):** IQ8R KDA projections (`data/recipes/ling-3.2-flash-iq8rkda-w4nl64.recipe`) cut static weights `14.22 -> 8.36 GiB/card`, while MTP Layer 72 pins ahead of trunk. Decode `--profile-ops` confirmed `moe_gemm_q` = **`89.91%`** of compute while `logits_gemm` = `0.49%`; expanding resident experts pays directly.
+- **Less chatter, same intelligence:** `reasoning_effort` (`low`/`medium`/`high`/`xhigh` -> `1024`/`2048`/`4096`/`8192`) + `RADIANCE_THINK_SOFT_CLOSE_FRAC=0.75` cuts verbosity `-41.9%` (`7,735 -> 4,491` tok) while lifting IQ pass rate `9/10 -> 10/10`.
+- **R9700 defaults baked into Docker:** `GPU_MAX_HW_QUEUES=1`, `RADIANCE_PLE_NUMA_THP=1`, `RADIANCE_HOST_WAIT_SPIN_US=150`, and `RADIANCE_KFD_PREFLIGHT=1` are set natively in [Dockerfile](Dockerfile).
 
-![Ling-3.2-Flash v2.0.0 Decode, Resident Experts and Verbosity](docs/charts/v2_decode_verbosity.svg)
+![Ling-3.2-Flash v2.1.0 Decode, Resident Experts and Verbosity](docs/charts/v2_decode_verbosity.svg)
 
 ### Answers to the design questions
 
-- **Is the model in the right format?** `w4nl64` routed experts plus IQ8R trunk and KDA is the best measured trade-off. `iqr-v4`/`iq3` needs hours of trellis search per conversion and was not needed once KDA was compressed.
-- **Is FP8 E4M3 used everywhere?** No. No GEMM runs on FP8 WMMA here: trunk and MoE execute `iu8` (`i8a8h`, `w4nl64a8i8h`) or bf16 (KDA fallback, `kv_a/kv_b`, `lm_head`, `eh_proj`). FP8 E4M3 appears in the `w4nl64` subgroup scales and in the optional MLA KV cache.
-- **Are the GPU caches used well?** Decode did not respond to non-temporal loads, cache hints, or more resident experts, so it is not bound by expert streaming or the cache hierarchy. The 63 KDA layers are the next profiling target.
+- **Is the model in the right format?** `w4nl64` routed experts + IQ8R trunk/KDA (`286G`) is the sweet spot. `iqr-v4`/`iq3` needs hours of trellis search and became unnecessary after compressing KDA + MLA KV.
+- **Is FP8 E4M3 used everywhere?** No. Trunk and MoE GEMMs execute `i8a8h` / `w4nl64a8i8h` (`iu8`), while `kv_a/kv_b`, `lm_head`, and `eh_proj` stay `bf16`. FP8 E4M3 is used for `w4nl64` subgroup scales and the opt-in `fp8` KV mode; production defaults to **`kv-cache-dtype: i8`** (per-row scaled int8) for lossless reasoning.
+- **Are the GPU caches used well?** Yes: `RADIANCE_MOE_NT_LOAD=1` halved decode (`5.59` vs `10.69 tok/s`), proving active routed/shared weights rely on R9700 L2/Infinity Cache. With `moe_gemm_q` at `89.91%` of step time, expanding VRAM expert slab residency (`1.7 -> 7.72 -> 10.45 GiB/card` via IQ8R-KDA + `i8` MLA KV) directly raised live multi-turn decode (`8.8 -> 11.4–12.6 tok/s`) and `34K` prefill (`968.8 tok/s`).
+- **What did speculative-depth A/B tuning show?** `num-speculative-tokens: 3` (`10.36 tok/s` median) outperformed `4` (`9.42 tok/s`) and `5` (`9.66 tok/s`) because extra serial MTP passes outweighed incremental acceptance.
 
 ---
 
@@ -61,8 +62,8 @@ Forked from [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
 
 ![Terminal-Bench 13-Task Comparison](docs/charts/tb13_comparison.svg)
 
-- **Resolved (`7 / 13` combined Pass 1 + Pass 2):** `sqlite-db-truncate`, `simple-web-scraper`, `heterogeneous-dates` *(beats DS4.1)*, `csv-to-parquet`, `fix-permissions`, `crack-7z-hash` *(beats DS4.1)*, `password-recovery` *(Pass 2 retry win, beats DS4.1)*.
-- **Full Audit, Retrospective & Raw Telemetry:** [docs/benchmarks-v2.0.0.md](docs/benchmarks-v2.0.0.md), [docs/pass2-retrospective.md](docs/pass2-retrospective.md), [docs/benchmarks-v1.1.0.md](docs/benchmarks-v1.1.0.md), [docs/benchmarks-v1.0.0.md](docs/benchmarks-v1.0.0.md), [docs/affinity-patch-audit.md](docs/affinity-patch-audit.md), [docs/related-engines-audit.md](docs/related-engines-audit.md), [docs/benchmarks-baseline-rc1.md](docs/benchmarks-baseline-rc1.md).
+- **Resolved (`7 / 13` single run `v2.1.0` & `v2.0.0`):** `sqlite-db-truncate`, `simple-web-scraper`, `heterogeneous-dates` *(beats DS4.1)*, `csv-to-parquet`, `fix-permissions`, `crack-7z-hash` *(beats DS4.1)*, `password-recovery` *(beats DS4.1)*.
+- **Full Audit, Retrospective & Raw Telemetry:** [docs/benchmarks-v2.1.0.md](docs/benchmarks-v2.1.0.md), [docs/pass2-retrospective-v2.md](docs/pass2-retrospective-v2.md), [docs/benchmarks-v2.0.0.md](docs/benchmarks-v2.0.0.md), [docs/benchmarks-v1.1.0.md](docs/benchmarks-v1.1.0.md), [docs/benchmarks-v1.0.0.md](docs/benchmarks-v1.0.0.md), [docs/affinity-patch-audit.md](docs/affinity-patch-audit.md), [docs/related-engines-audit.md](docs/related-engines-audit.md), [docs/benchmarks-baseline-rc1.md](docs/benchmarks-baseline-rc1.md).
 
 ---
 
@@ -72,11 +73,11 @@ Forked from [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
 |---|---|
 | GPUs | Dual AMD Radeon AI PRO R9700 (`gfx1201`, `31.86 GiB` VRAM/card, `235 W` cap, `-70 mV` UV) |
 | Host CPU / RAM | Dual Xeon Platinum 8160 (`48C/96T`, `754.5 GiB` RAM, NUMA node `0` pinned) |
-| Model Artifact | `ling-3.2-flash-uncensored-iq8rkda-w4nl64.rad` (`8.36 GiB` static + `7.72 GiB` routed experts/card [`10.61 GiB` w/ optional `fp8` KV], `kv_cache 6.13 GiB` = `524,336` tok `bf16`) |
-| Docker Image | `ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v2.0.0` (and `:latest`) |
+| Model Artifact | `ling-3.2-flash-uncensored-iq8rkda-w4nl64.rad` (`8.36 GiB` static + `10.45 GiB` routed experts/card [`2,768` slab slots], `kv_cache 3.34 GiB` = `524,336` tok scaled `i8`) |
+| Docker Image | `ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v2.1.0` (and `:latest`) |
 
 ```bash
-docker pull ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v2.0.0
+docker pull ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v2.1.0
 
 docker run -d --name ling32-radiance \
   --device=/dev/kfd --device=/dev/dri \
@@ -84,24 +85,20 @@ docker run -d --name ling32-radiance \
   --ipc=host --ulimit memlock=-1 \
   --security-opt seccomp=unconfined \
   --cpuset-cpus=0-95 \
-  -e GPU_MAX_HW_QUEUES=1 \
-  -e RADIANCE_PLE_NUMA_THP=1 \
-  -e RADIANCE_HOST_WAIT_SPIN_US=150 \
-  -e RADIANCE_KFD_PREFLIGHT=1 \
   -p 8000:8000 \
   -v /path/to/Ling-3.2-flash-Uncensored-rad:/models \
-  ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v2.0.0 \
+  ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v2.1.0 \
   --config /models/radiance.yaml
 ```
 
-Built-in image defaults (`ENV` in [Dockerfile](Dockerfile)): `GPU_MAX_ALLOC_PERCENT=100`, `GPU_MAX_HEAP_SIZE=100`, `RADIANCE_DRY_GEN_ONLY=1`, `RADIANCE_SPEC_QUAD_PRIOR=1`, `RADIANCE_DRY_RESET_ON_THINK_CLOSE=1`, `RADIANCE_THINK_FREEZE_BREAKER=1`, `RADIANCE_SPEC_RECOVERY_V2=1`, `RADIANCE_ADAPTIVE_COST_RESCALE=1`, `RADIANCE_SUFFIX_GATE_V2=1`, `RADIANCE_RECOVER_UNCLOSED_THINK_JSON=1`, `RADIANCE_THINK_SOFT_CLOSE_FRAC=0.75`.
+Built-in image defaults (`ENV` in [Dockerfile](Dockerfile)): `GPU_MAX_ALLOC_PERCENT=100`, `GPU_MAX_HEAP_SIZE=100`, `GPU_MAX_HW_QUEUES=1`, `RADIANCE_PLE_NUMA_THP=1`, `RADIANCE_HOST_WAIT_SPIN_US=150`, `RADIANCE_KFD_PREFLIGHT=1`, `RADIANCE_DRY_GEN_ONLY=1`, `RADIANCE_SPEC_QUAD_PRIOR=1`, `RADIANCE_DRY_RESET_ON_THINK_CLOSE=1`, `RADIANCE_THINK_FREEZE_BREAKER=1`, `RADIANCE_SPEC_RECOVERY_V2=1`, `RADIANCE_ADAPTIVE_COST_RESCALE=1`, `RADIANCE_SUFFIX_GATE_V2=1`, `RADIANCE_RECOVER_UNCLOSED_THINK_JSON=1`, `RADIANCE_THINK_SOFT_CLOSE_FRAC=0.75`.
 
 ---
 
 ## Building from Source
 
 ```bash
-bash docker/build.sh -t 'gfx1201;gfx12-generic;gfx11-generic;gfx1151' -J 4 -B 10 -E 'dashboard_page|trigger_test'
+bash docker/build.sh -t 'gfx1201;gfx12-generic;gfx11-generic;gfx1151' -J 8 -B 10 -E 'dashboard_page|trigger_test|hostbench_test_perf'
 ```
 
 See [docs/GUIDE.md](docs/GUIDE.md), [docs/DOCKER.md](docs/DOCKER.md), and [CHANGELOG.md](CHANGELOG.md).

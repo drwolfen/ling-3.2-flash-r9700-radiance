@@ -930,4 +930,27 @@ TEST(ling32_fp8_kv_f16_state_and_probe) {
     steps_lint_clean(b, 0, 2);
 }
 
+TEST(ling32_i8_kv_declare) {
+    MetaKV mk = ling32_meta();
+    RadBuilder b;
+    flash_w4nl64_encs(&b);
+    RadBuildCtx ctx = ling_ctx(0, 2);
+    ctx.kv_dtype = RAD_I8;
+    ctx.max_spec = 3;
+    REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const bailing_hybrid::Model& m = bailing_hybrid::g_model[0];
+    CHECK_EQ(std::string(m.g.kv_dtype), std::string("i8"));
+
+    int store_i8 = 0, paged_i8 = 0, exp_i8 = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op == "kv_store" && pstr(&o, "kv_dtype") == "i8") ++store_i8;
+        if (o.op == "mla_attn_paged" && pstr(&o, "kv_dtype") == "i8") ++paged_i8;
+        if (o.op == "mla_expand_paged" && pstr(&o, "kv_dtype") == "i8") ++exp_i8;
+    }
+    CHECK_EQ(store_i8, 10);
+    CHECK_EQ(paged_i8, 10);
+    CHECK_EQ(exp_i8, 10);
+    steps_lint_clean(b, 0, 2);
+}
+
 RAD_TEST_MAIN()

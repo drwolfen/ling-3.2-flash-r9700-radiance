@@ -996,7 +996,12 @@ SHAPE_FN(mla_attn_paged) {
     const char* kvs = gs(p, n_p, "kv_dtype");
     const uint32_t kv = kvs && dt_parse(kvs) != (uint32_t)RAD_DT_INVALID ? dt_parse(kvs) : dtype;
     Opd o;
-    o.t(dtype, { M, H, L }).t(dtype, { M, H, R }).t(kv, { blocks, 1, bs, L + R })
+    const int bits = rad_kvr_bits(kv);
+    if (bits && ((L + R) % 2 || !rad_kv_i4r_hd_ok((L + R) / 2))) return RAD_E_UNSUPPORTED;
+    if (kv == (uint32_t)RAD_I8 && (L + R) % 2) return RAD_E_UNSUPPORTED;
+    const int64_t kv_cols = bits ? rad_kvr_row_bytes((L + R) / 2, bits)
+                                 : L + R + (kv == (uint32_t)RAD_I8 ? 4 : 0);
+    o.t(dtype, { M, H, L }).t(dtype, { M, H, R }).t(kv, { blocks, 1, bs, kv_cols })
      .idx({ 1, blocks }, blocks).idx_c({ 1 }, ctx).t_idx({ 2 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
     return o.skip().t(dtype, { M, H, L }).finish("mla_attn_paged", operand, out);
 }

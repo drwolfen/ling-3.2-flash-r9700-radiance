@@ -53,6 +53,15 @@ int ref_mla_project(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* The two halves are parts of one latent vector, not separate attention K and V vectors.
+ * The i8 KV ABI puts their f16 scales after all D signed codes; base is a byte offset. */
+static inline void mla_i8_scales(const RadTensor& kv, int64_t base, int64_t d, float (&s)[2]) {
+    uint16_t bits[2];
+    std::memcpy(bits, (const uint8_t*)kv.data + base + d, sizeof bits);
+    s[0] = rad_f16_to_f32(bits[0]);
+    s[1] = rad_f16_to_f32(bits[1]);
+}
+
 /* Dense causal latent attention over a paged cache whose token row is the normed latent followed
  * by the rotated key part (Ling-3.0's MLA). A score is scale * (q . latent + q_rope . rope); the
  * value is the latent. Sequences, positions and the causal bound follow attn_paged: sequence s
@@ -70,6 +79,8 @@ int ref_mla_attn_paged(const RadArgs* a, RadStream) {
     const int64_t h = p_int(a, "heads", 0), L = p_int(a, "latent_dim", 0),
                   R = p_int(a, "rope_dim", 0), bs = p_int(a, "block_size", 0);
     const float scale = p_f32(a, "scale", 0);
+    const bool i8 = kv.dtype == RAD_I8;
+    const int64_t need = L + R + (i8 ? 4 : 0);
     auto heads_view = [&](RadTensor& t, int64_t width) {
         if (h > 0 && width > 0 && t.rank == 2 && t.shape[1] == h * width) {
             t.rank = 3;
@@ -83,14 +94,17 @@ int ref_mla_attn_paged(const RadArgs* a, RadStream) {
     heads_view(qr, R);
     heads_view(o, L);
     if (h < 1 || L < 1 || L > 2048 || R < 0 || bs < 1 || !std::isfinite(scale) || scale <= 0 ||
+        (i8 && (L + R) % 2) ||
         q.rank != 3 || q.shape[0] < 1 || q.shape[1] != h || q.shape[2] != L ||
             (R && (qr.rank != 3 ||
         qr.shape[0] != q.shape[0] || qr.shape[1] != h || qr.shape[2] != R)) || kv.rank != 4 ||
-        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < L + R || bt.rank != 2 ||
+        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < need || bt.rank != 2 ||
         su.rank != 1 || cu.rank != 1 || numel(&cu) != numel(&su) + 1 || o.rank != 3 ||
         o.shape[0] != q.shape[0] || o.shape[1] != h || o.shape[2] != L ||
         (gate && (gate->rank != 2 || gate->shape[0] != q.shape[0] || gate->shape[1] < h)))
         return RAD_E_SHAPE;
+    if (i8 && (kv.stride[3] != 1 || kv.stride[2] < need || kv.stride[0] < bs * kv.stride[2]))
+        return RAD_E_STRIDE;
     if (!q.data || (R && !qr.data) || !kv.data || !bt.data || !su.data || !cu.data || !o.data)
         return RAD_E_INVAL;
     const int64_t n_seq = numel(&su), rows = q.shape[0];
@@ -110,14 +124,20 @@ int ref_mla_attn_paged(const RadArgs* a, RadStream) {
                        ? -1
                        : page * kv.stride[0] + (token % bs) * kv.stride[2];
         };
+        auto kv_at = [&](int64_t base, int64_t c, const float (&s)[2]) -> float {
+            if (i8) return (float)((const int8_t*)kv.data)[base + c] * s[c >= (L + R) / 2];
+            return ldt(&kv, base + c * kv.stride[3]);
+        };
         auto score = [&](int64_t base) -> float {
+            float sc[2] = {};
+            if (i8) mla_i8_scales(kv, base, L + R, sc);
             float v = 0;
             for (int64_t c = 0; c < L; ++c)
                 v += ldt(&q, r * q.stride[0] + head * q.stride[1] + c * q.stride[2]) *
-                     ldt(&kv, base + c * kv.stride[3]);
+                     kv_at(base, c, sc);
             for (int64_t c = 0; c < R; ++c)
                 v += ldt(&qr, r * qr.stride[0] + head * qr.stride[1] + c * qr.stride[2]) *
-                     ldt(&kv, base + (L + c) * kv.stride[3]);
+                     kv_at(base, L + c, sc);
             return v * scale;
         };
         float max = -INFINITY;
@@ -131,7 +151,9 @@ int ref_mla_attn_paged(const RadArgs* a, RadStream) {
             if (base < 0) continue;
             const float w = std::exp(score(base) - max);
             den += w;
-            for (int64_t c = 0; c < L; ++c) val[c] += w * ldt(&kv, base + c * kv.stride[3]);
+            float sc[2] = {};
+            if (i8) mla_i8_scales(kv, base, L + R, sc);
+            for (int64_t c = 0; c < L; ++c) val[c] += w * kv_at(base, c, sc);
         }
         const float g = gate ? round_dt(RAD_BF16, act_sigmoid(ldt(gate, r * gate->stride[0] +
                                                                        head * gate->stride[1])))
@@ -143,15 +165,6 @@ int ref_mla_attn_paged(const RadArgs* a, RadStream) {
         }
     }
     return RAD_OK;
-}
-
-/* The two halves are parts of one latent vector, not separate attention K and V vectors.
- * The i8 KV ABI puts their f16 scales after all D signed codes; base is a byte offset. */
-static inline void mla_i8_scales(const RadTensor& kv, int64_t base, int64_t d, float (&s)[2]) {
-    uint16_t bits[2];
-    std::memcpy(bits, (const uint8_t*)kv.data + base + d, sizeof bits);
-    s[0] = rad_f16_to_f32(bits[0]);
-    s[1] = rad_f16_to_f32(bits[1]);
 }
 
 /* One token's latent row `d` wide from the cache at `base` (in the tensor's element units), in the

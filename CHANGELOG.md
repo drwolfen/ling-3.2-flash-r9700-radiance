@@ -2,6 +2,23 @@
 
 All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` + `v2.7–v2.9` upstream ports & [Affinity](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) optimizations, tuned for dual AMD Radeon AI PRO R9700 `gfx1201` + dual Xeon AVX-512 hosts serving **OpenUncensored/Ling-3.2-flash-Uncensored**).
 
+## [v2.1.0] - 2026-12-13
+
+### Pass 2 Retrospective & Fixes (`docs/pass2-retrospective-v2.md`)
+- **Lossless per-row scaled `i8` MLA KV cache (`kv-cache-dtype: i8`):** Implemented `r4d_rad_mla_attn_paged_i8kv`, `r4d_rad_mla_attn_paged_tile_i8kv`, and `r4d_rad_mla_expand_paged_i8kv` (`libr4d/r4d_mla.hip`, `libr4d/r4d_plugin.h`, `libr4d/r4d_rows.cpp`, `libr4d/r4d_shapes.cpp`, `kernelcommon/rad_gpu_shapes.h`, `libref/ref_mla.cpp`, `libref/ref_shapes.cpp`, `arch/bailing_hybrid/bailing_hybrid.cpp`) matching `gen_rad_kv_store_i8` (`580` bytes/row = `[0..287]` scaled by `ks`, `[288..575]` scaled by `vs`). Cuts KV pool from `6.13 -> 3.34 GiB/card` (`5.66 KiB/tok`) and lifts resident routed experts from `7.72 -> 10.45 GiB/card` (`2007 -> 2768` slab slots) while restoring full reasoning fidelity where unscaled `fp8_e4m3` failed `linux_cmd`.
+- **Coalesced 32-bit tile load path (`libr4d/r4d_mla.hip`):** Added 4-byte-aligned `uint32_t` loads + `bf16x2_rne` packing inside `attend_paged_tile<false, int8_t>`, boosting `130,088`-token cold prefill `+49%` (`388.6 -> 579.5 tok/s`, TTFT `334.74s -> 224.47s`) and `130.1K` decode `+75%` (`0.75 -> 1.31 tok/s`).
+- **R9700 runtime ENVs baked into `Dockerfile`:** Added `GPU_MAX_HW_QUEUES=1`, `RADIANCE_PLE_NUMA_THP=1`, `RADIANCE_HOST_WAIT_SPIN_US=150`, and `RADIANCE_KFD_PREFLIGHT=1` to `FROM scratch` defaults so bare `docker run` matches systemd (`143s` boot and `10.44 tok/s` decode vs `327s` and `8.98 tok/s`).
+
+### Profiling & Empirical Findings
+- **`--profile-ops` breakdown (`v2.0.0`):** `moe_gemm_q` = `89.91%`, `gemm_nt_q` = `3.68%`, `kda_update` = `1.61%`, `all_reduce` = `1.21%`, `logits_gemm` = `0.49%` (skipped `lm_head` quantization as `< 5%`).
+- **Speculative depth A/B (`bf16` KV):** Kept `num-speculative-tokens: 3` (`10.36 tok/s` median vs `9.42` at depth `4` and `9.66` at depth `5`).
+
+### Verified
+- `cargo test --offline --workspace` (`0` warnings/failures), `build-hip` CTest (`249/249` passed; standalone `hostbench_test_perf` `2.55s` & `trigger_test` `0.31s` passed), `r4d_emu_mla` `i8kv` (`0` diff on `pow2` & `expand`), `bailing_hybrid_arch_test`, `audit_hip_spills` (`0` spills on `int8_t` kernels), `audit_cpu_isa` (`0` violations), and GPU `r4d_selftest` (`537` rows, `0` failures).
+- `verify_ling32_gpu.py` `9/9`, `bench_verbosity_iq.py` **`10/10` (`4491` tokens, `10.86 tok/s`, `linux_cmd` PASS)**, `ab_decode.py kvi8` **`10.44 tok/s`**, `bench_ling32.py` **100% cold & warm NIAH through `130,088` tok** (`968.8 tok/s` `33.9K` prefill; `11.35 tok/s` `c=2` agg), and **Terminal-Bench Core (`ling32_tb13_v210`) `7/13` (`53.85%`)** (`11.4–12.6 tok/s` live turns). Details: `docs/benchmarks-v2.1.0.md`.
+
+---
+
 ## [v2.0.0] - 2026-12-12
 
 ### Added & Changed

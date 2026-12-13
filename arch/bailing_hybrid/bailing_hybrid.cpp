@@ -338,7 +338,7 @@ struct LingMla {
                        { w.row });
         /* The first op after the group to carry a block size claims it (rad_builder.cpp,
          * find_kv_consumer). */
-        const bool fp8_kv = std::strcmp(g.kv_dtype, "fp8_e4m3") == 0;
+        const bool typed_kv = std::strcmp(g.kv_dtype, "bf16") != 0;
         op_store = rw(b,
                       RAD_OP(b, "kv_store",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", cw / 2),
@@ -365,21 +365,21 @@ struct LingMla {
                                     w.input, w.gate));
         op_attn = rw(
             b,
-            fp8_kv ? RAD_OP(b, "mla_attn_paged",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", heads),
-                                       RAD_INT("latent_dim", s.latent), RAD_INT("rope_dim", s.rope),
-                                       RAD_INT("block_size", kBlock),
-                                       RAD_F64("scale", 1.0 / std::sqrt((double)qw)),
-                                       RAD_STR("dtype", "bf16"),
-                                       RAD_STR("kv_dtype", g.kv_dtype)),
-                            RAD_NOWEIGHTS)
-                   : RAD_OP(b, "mla_attn_paged",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", heads),
-                                       RAD_INT("latent_dim", s.latent), RAD_INT("rope_dim", s.rope),
-                                       RAD_INT("block_size", kBlock),
-                                       RAD_F64("scale", 1.0 / std::sqrt((double)qw)),
-                                       RAD_STR("dtype", "bf16")),
-                            RAD_NOWEIGHTS),
+            typed_kv ? RAD_OP(b, "mla_attn_paged",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", heads),
+                                         RAD_INT("latent_dim", s.latent), RAD_INT("rope_dim", s.rope),
+                                         RAD_INT("block_size", kBlock),
+                                         RAD_F64("scale", 1.0 / std::sqrt((double)qw)),
+                                         RAD_STR("dtype", "bf16"),
+                                         RAD_STR("kv_dtype", g.kv_dtype)),
+                              RAD_NOWEIGHTS)
+                     : RAD_OP(b, "mla_attn_paged",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", heads),
+                                         RAD_INT("latent_dim", s.latent), RAD_INT("rope_dim", s.rope),
+                                         RAD_INT("block_size", kBlock),
+                                         RAD_F64("scale", 1.0 / std::sqrt((double)qw)),
+                                         RAD_STR("dtype", "bf16")),
+                              RAD_NOWEIGHTS),
             { w.q_lat, w.q_rope, w.gate }, { w.attn });
         op_expand = rw(b,
                        RAD_OP(b, "mla_project",
@@ -456,19 +456,19 @@ struct LingMla {
                                                    RAD_NOWEIGHTS);
             if (resolved(op_attn_partial_noncausal))
                 op_expand_paged =
-                    fp8_kv ? RAD_OP(b, "mla_expand_paged",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
-                                               RAD_INT("heads", heads),
-                                               RAD_INT("latent_dim", s.latent),
-                                               RAD_INT("rope_dim", s.rope),
-                                               RAD_INT("block_size", kBlock),
-                                               RAD_INT("offset", worst_off),
-                                               RAD_INT("n_seq", slots),
-                                               RAD_INT("slots", slots),
-                                               RAD_STR("dtype", "bf16"),
-                                               RAD_STR("kv_dtype", g.kv_dtype)),
-                                    RAD_WEIGHTS(kv_b))
-                           : RAD_OP(b, "mla_expand_paged",
+                    typed_kv ? RAD_OP(b, "mla_expand_paged",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                                 RAD_INT("heads", heads),
+                                                 RAD_INT("latent_dim", s.latent),
+                                                 RAD_INT("rope_dim", s.rope),
+                                                 RAD_INT("block_size", kBlock),
+                                                 RAD_INT("offset", worst_off),
+                                                 RAD_INT("n_seq", slots),
+                                                 RAD_INT("slots", slots),
+                                                 RAD_STR("dtype", "bf16"),
+                                                 RAD_STR("kv_dtype", g.kv_dtype)),
+                                      RAD_WEIGHTS(kv_b))
+                             : RAD_OP(b, "mla_expand_paged",
                                     RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
                                                RAD_INT("heads", heads),
                                                RAD_INT("latent_dim", s.latent),
@@ -950,13 +950,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "sequence, so --num-speculative-tokens is at most 31\n");
         return RAD_E_UNSUPPORTED;
     }
-    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_F8E4M3) {
-        fprintf(stderr, "radiance: bailing_hybrid: the latent cache serves bf16 or fp8_e4m3; run "
-                        "with --kv-cache-dtype bf16 or fp8\n");
+    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_F8E4M3 &&
+        ctx->kv_dtype != RAD_I8) {
+        fprintf(stderr, "radiance: bailing_hybrid: the latent cache serves bf16, i8 or fp8_e4m3; "
+                        "run with --kv-cache-dtype bf16, i8 or fp8\n");
         return RAD_E_UNSUPPORTED;
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
-    const uint32_t kv_dt = (ctx->kv_dtype == RAD_F8E4M3) ? RAD_F8E4M3 : RAD_BF16;
+    const uint32_t kv_dt = (ctx->kv_dtype == RAD_F8E4M3 || ctx->kv_dtype == RAD_I8)
+                               ? ctx->kv_dtype
+                               : (uint32_t)RAD_BF16;
     g.kv_dtype = rad_dtype_name(kv_dt);
     m.state_dtype = (ctx->state_dtype == RAD_F16) ? RAD_F16 : RAD_F32;
     RAD_ARCH_TRY(yarn_from(g, meta, "", s.rope));
