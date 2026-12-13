@@ -314,6 +314,14 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
                         const float uv = bf2f(ub[j]);
                         const float ua = ucap > 0.0f ? ucap * tanhf(uv / ucap) : uv;
                         h = f2bf(ga * (1.0f / (1.0f + expf(-g))) * ua);
+                    } else if constexpr (ACT == 4) {
+                        /* Ling-3.x swiglu_step (matching gen_glm.hip swiglu_step_kernel): clip
+                         * SiLU(gate) from above at gcap, clamp up to [-ucap, ucap], one bf16
+                         * rounding before Hadamard/quantisation. */
+                        const float ga = fminf(g / (1.0f + expf(-g)), gcap);
+                        const float uv = bf2f(ub[j]);
+                        const float ua = fminf(fmaxf(uv, -ucap), ucap);
+                        h = f2bf(ga * ua);
                     } else {
                         const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
                         h = f2bf(a * bf2f(ub[j]));
@@ -942,7 +950,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     if (!gu || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % 4) return -3;
-    if (mode != 0 && mode != 1 && mode != 3) return -5;
+    if (mode != 0 && mode != 1 && mode != 3 && mode != 4) return -5;
     if (rot && (n % (int)kGroup)) return -6;
     if (wide && (!rot || !i8 || n % (2 * (int)kGroup))) return -6;
     if (!gu_ld) gu_ld = 2 * n;
@@ -979,7 +987,8 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
          else R4D_GQ_R1(a, false, false); } while (0)
     if (mode == 0)      R4D_GQ(0);
     else if (mode == 1) R4D_GQ(1);
-    else                R4D_GQ(3);
+    else if (mode == 3) R4D_GQ(3);
+    else                R4D_GQ(4);
 #undef R4D_GQ
 #undef R4D_GQ_C
 #undef R4D_GQ_R1
@@ -1262,6 +1271,7 @@ static int act_mode(const RadArgs* a, int dflt) {
     if (!std::strcmp(act, "sigmoid")) return 1;
     if (!std::strcmp(act, "none")) return 2;
     if (!std::strcmp(act, "situ")) return 3;
+    if (!std::strcmp(act, "silu_step")) return 4;
     return -1;
 }
 
@@ -1294,11 +1304,13 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     const long long yp = y ? r4d_row_pitch(y) : 0;
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
     const int mode = act_mode(a, 0);                 /* silu: the gated MLP */
-    if (mode != 0 && mode != 1 && !(mode == 3 && rot && hi8)) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (mode != 0 && mode != 1 && !((mode == 3 || mode == 4) && rot && hi8))
+        return R4D_NO(RAD_E_UNSUPPORTED);
     const double gcap = r4d_getf(a, "gate_cap", 0.0), ucap = r4d_getf(a, "up_cap", 0.0);
     if (!(gcap >= 0.0) || !(ucap >= 0.0) || !std::isfinite(gcap) || !std::isfinite(ucap))
         return R4D_NO(RAD_E_INVAL);
-    if (mode != 3 && (gcap != 0.0 || ucap != 0.0)) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (mode == 4 && (!(gcap > 0.0) || !(ucap > 0.0))) return R4D_NO(RAD_E_INVAL);
+    if (mode != 3 && mode != 4 && (gcap != 0.0 || ucap != 0.0)) return R4D_NO(RAD_E_UNSUPPORTED);
     const int e = gated_quant_fp8_launch(r4d_addr(gu), y ? r4d_addr(y) : 0, r4d_addr(q),
                                          r4d_addr(sc), (int)M, (int)K, mode, (int)gp, (int)yp,
                                          (int)qp, (int)sp, stream, rot, q->dtype == RAD_I8, wide,

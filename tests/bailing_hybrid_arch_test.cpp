@@ -301,8 +301,9 @@ TEST(iq8r_container_declares_the_rotated_int8_trunk) {
             CHECK_EQ(dense, 1);
             CHECK_EQ(shared, 23);
             CHECK_EQ(routed, 23);
+            CHECK_EQ(count_op(b, "ar_rmsnorm_had_quant_i8g"), world == 2 ? 48 : 0);
             for (const char* op : { "rmsnorm_quant_fp8", "ar_rmsnorm_quant_fp8",
-                                    "ar_rmsnorm_had_quant_i8g", "quant_act_fp8", "quant_act_i8g",
+                                    "quant_act_fp8", "quant_act_i8g",
                                     "gated_quant_fp8", "had_quant_act_fp8", "gated_had_quant_fp8",
                                     "swiglu_step", "silu_mul" })
                 CHECK_EQ(count_op(b, op), 0);
@@ -425,21 +426,21 @@ TEST(iq8r_shared_down_sets_its_inputs_group) {
  * the norms, and the four-bit experts reading the norm's E4M3 pair at w4a8. */
 TEST(bf16_and_four_bit_containers_keep_their_graphs) {
     struct Case { bool flash, w4; int world, rank; uint64_t hash; };
-    /* Hash pins reflect mw.ecnt declared with RAD_BUF_PERSIST (upstream v2.9.0 fix) and
-     * world=2 decode decl_prefetch beside all-reduce. */
+    /* Hash pins reflect Step 2A LayerFold + ar_rmsnorm fusion + shared_one_external +
+     * mw.ecnt RAD_BUF_PERSIST + world=2 decode decl_prefetch beside all-reduce. */
     const Case cases[] = {
-        { false, false, 1, 0, (uint64_t)-9042413958470291816LL },
-        { false, false, 2, 0, 1802160654057466326ull },
-        { false, false, 2, 1, 9120857082522897798ull },
-        { false, true,  1, 0, 2520443754971105396ull },
-        { false, true,  2, 0, 2455327900923675911ull },
-        { false, true,  2, 1, (uint64_t)-82168433444097221LL },
-        { true,  false, 1, 0, (uint64_t)-7543802000036306759LL },
-        { true,  false, 2, 0, (uint64_t)-1205835489088111968LL },
-        { true,  false, 2, 1, 2099149826914390859ull },
-        { true,  true,  1, 0, (uint64_t)-8332345211577184321LL },
-        { true,  true,  2, 0, (uint64_t)-401977785101900150LL },
-        { true,  true,  2, 1, (uint64_t)-1348140796938990782LL },
+        { false, false, 1, 0, (uint64_t)-4700925945138860530LL },
+        { false, false, 2, 0, (uint64_t)-7419867418914152261LL },
+        { false, false, 2, 1, (uint64_t)-905901303781644289LL },
+        { false, true,  1, 0, (uint64_t)-1489442742646809166LL },
+        { false, true,  2, 0, 3682719685361882613ull },
+        { false, true,  2, 1, 514316198764836801ull },
+        { true,  false, 1, 0, (uint64_t)-1116790559178785220LL },
+        { true,  false, 2, 0, (uint64_t)-7890520260195389218LL },
+        { true,  false, 2, 1, 4720071027923315049ull },
+        { true,  true,  1, 0, (uint64_t)-2811334933641543840LL },
+        { true,  true,  2, 0, (uint64_t)-628594944683525170LL },
+        { true,  true,  2, 1, 3452116534694025950ull },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();
@@ -665,32 +666,52 @@ TEST(flash_iq8r_clamps_its_gated_products_then_quantises_them_rotated) {
             RadBuildCtx ctx = ling_ctx(rank, world);
             REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
             CHECK(bailing_hybrid::g_model[0].trunk_rot);
-            CHECK_EQ(count_op(b, "swiglu_step"), 15);
-            CHECK_EQ(count_op(b, "had_quant_act_i8g") - count_op(b0, "had_quant_act_i8g"), 15);
-            CHECK_EQ(count_op(b0, "gated_had_quant_i8g") - count_op(b, "gated_had_quant_i8g"), 15);
-            CHECK_EQ(b.ops.size(), b0.ops.size() + 15);
+            CHECK_EQ(count_op(b, "swiglu_step"), 0);
+            CHECK_EQ(count_op(b, "had_quant_act_i8g"), count_op(b0, "had_quant_act_i8g"));
+            CHECK_EQ(count_op(b, "gated_had_quant_i8g"), count_op(b0, "gated_had_quant_i8g"));
+            CHECK_EQ(b.ops.size(), b0.ops.size());
             CHECK_EQ(count_op(b, "quant_act_i8g"), 0);
             CHECK_EQ(count_op(b, "quant_act_fp8"), 0);
             CHECK_EQ(count_op(b, "swiglu_clamped"), 0);
-            for (size_t i = 0; i + 1 < b.ops.size(); ++i) {
-                if (b.ops[i].op != "swiglu_step") continue;
-                const RecOp& q = b.ops[i + 1];
-                CHECK_EQ(q.op, std::string("had_quant_act_i8g"));
-                REQUIRE_EQ(b.ops[i].writes.size(), (size_t)1);
-                CHECK(std::find(q.reads.begin(), q.reads.end(), b.ops[i].writes[0]) !=
-                      q.reads.end());
-                const RecParam* g = param(&q, "group");
-                REQUIRE(g != nullptr);
+            int fused_step = 0;
+            for (const RecOp& o : b.ops) {
+                if (o.op != "gated_had_quant_i8g" || pstr(&o, "act") != "silu_step") continue;
+                ++fused_step;
+                const RecParam* g = param(&o, "group");
+                const RecParam* gc = param(&o, "gate_cap");
+                const RecParam* uc = param(&o, "up_cap");
+                REQUIRE(g && gc && uc);
                 CHECK_EQ(g->ival, 128LL);
+                CHECK(gc->dval > 0.0 && gc->dval == uc->dval);
             }
+            CHECK_EQ(fused_step, 15);
             steps_lint_clean(b, rank, world);
         }
+    }
+    /* When gated_had_quant_i8g is undeclared, clamped layers fall back to swiglu_step +
+     * quantiser (had_quant_act_i8g for the 7 routed layers, quant_act_fp8 for the 8 shared). */
+    {
+        MetaKV mk = flash_meta();
+        RadBuilder b;
+        b.undeclared.insert("gated_had_quant_i8g");
+        iq8r_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 1);
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "swiglu_step"), 15);
+        int fb_i8 = 0, fb_fp8 = 0;
+        for (size_t i = 0; i + 1 < b.ops.size(); ++i) {
+            if (b.ops[i].op != "swiglu_step") continue;
+            if (b.ops[i + 1].op == "had_quant_act_i8g") ++fb_i8;
+            else if (b.ops[i + 1].op == "quant_act_fp8") ++fb_fp8;
+        }
+        CHECK_EQ(fb_i8, 7);
+        CHECK_EQ(fb_fp8, 8);
     }
 }
 
 /* The flash recipe's own container: the routed experts are the w4nl codebook at 64 of K, read
  * against the trunk's rotated int8 codes (moe_gemm_q or moe_gemm_q_mod4 at w4nl64a8i8h). The
- * clamped layers take the same clamp-then-quantise pairs as with int8 experts, at every rank of
+ * clamped layers take the fused gated_had_quant_i8g(act="silu_step") at every rank of
  * one, two and four. */
 TEST(flash_iq8r_with_w4nl64_experts_declares_with_its_clamps) {
     for (int world : { 1, 2, 4 }) {
@@ -702,21 +723,20 @@ TEST(flash_iq8r_with_w4nl64_experts_declares_with_its_clamps) {
             RadBuildCtx ctx = ling_ctx(rank, world);
             REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
             CHECK(bailing_hybrid::g_model[0].trunk_rot);
-            int routed = 0;
+            int routed = 0, fused_step = 0;
             for (const RecOp& o : b.ops) {
                 /* moe_gemm_q, and its four-class form where a rank holds a quarter of K. */
-                if (o.op.rfind("moe_gemm_q", 0) != 0) continue;
-                CHECK_EQ(pstr(&o, "dtype"), std::string("w4nl64a8i8h"));
-                ++routed;
+                if (o.op.rfind("moe_gemm_q", 0) == 0) {
+                    CHECK_EQ(pstr(&o, "dtype"), std::string("w4nl64a8i8h"));
+                    ++routed;
+                }
+                if (o.op == "gated_had_quant_i8g" && pstr(&o, "act") == "silu_step") ++fused_step;
             }
             CHECK(routed > 0);
-            CHECK_EQ(count_op(b, "swiglu_step"), 15);
+            CHECK_EQ(count_op(b, "swiglu_step"), 0);
+            CHECK_EQ(fused_step, 15);
             CHECK_EQ(count_op(b, "quant_act_i8g"), 0);
             CHECK_EQ(count_op(b, "quant_act_fp8"), 0);
-            for (size_t i = 0; i + 1 < b.ops.size(); ++i) {
-                if (b.ops[i].op != "swiglu_step") continue;
-                CHECK_EQ(b.ops[i + 1].op, std::string("had_quant_act_i8g"));
-            }
             steps_lint_clean(b, rank, world);
         }
     }
@@ -841,7 +861,11 @@ TEST(ling32_vl_declares_72_layers_mtp_vit_bmrope_and_linear_proj) {
             }
             CHECK_EQ(bm_ropes, (9 + 1) * 2);
             CHECK_EQ(count_op(b, "scatter_rows"), 2);
-            CHECK_EQ(count_op(b, "swiglu_step"), 16);
+            CHECK_EQ(count_op(b, "swiglu_step"), 0);
+            int ling32_step = 0;
+            for (const RecOp& o : b.ops)
+                if (o.op == "gated_had_quant_i8g" && pstr(&o, "act") == "silu_step") ++ling32_step;
+            CHECK_EQ(ling32_step, 16);
             steps_lint_clean(b, rank, world);
         }
     }

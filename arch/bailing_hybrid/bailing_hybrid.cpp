@@ -176,7 +176,7 @@ struct LingKda {
         op_ar = GlmTp::reduce(b, g, w.out);
         return g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }
-    void step(RadCtx* c, const RadBatch* batch) const {
+    void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false) const {
         const int64_t T = batch->n_tok;
         qkv.step(c, w.input, w.core.qkv, T);
         beta.step(c, w.input, w.core.beta, T);
@@ -186,7 +186,7 @@ struct LingKda {
         out_quant.step(c, T);
         output.step(c, w.core_out, w.out, T);
         if (op_pf && batch->phase == RAD_PHASE_DECODE) prefetch_beside(c, op_pf, pf_w, T);
-        if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
+        if (op_ar && !skip_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
     }
 };
 
@@ -224,6 +224,7 @@ struct LingMla {
     rad_kvgroup kv = 0;
     LinearQ q_a_proj{}, q_rope_proj{}, q_nope_proj{}, kv_a{}, g_proj{}, output{};
     QuantAct value_quant{}, qa_quant{};
+    NormQuantPair qa_norm{};
     rad_weight kv_gain = 0, qa_gain = 0, kv_b = 0;
     rad_op op_qa_norm = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0,
            op_absorb = 0, op_attn = 0, op_expand = 0, op_ar = 0, op_pf = 0;
@@ -300,13 +301,28 @@ struct LingMla {
             qa_gain = decl_w(b, an, RAD_F32, { s.q_lora }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                              grp);
             if (!qa_gain) return RAD_E_INVAL;
-            op_qa_norm = rw(b,
-                            RAD_OP(b, "rmsnorm",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", s.q_lora),
-                                              RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
-                                   RAD_WEIGHTS(qa_gain)),
-                            { w.qa.x }, { w.qa.x });
-            if (!op_qa_norm) return RAD_E_INVAL;
+            /* When q_b (rope/nope) is stored rotated int8 at the trunk's group, fuse q_a_norm
+             * with the Hadamard+int8 quantiser once instead of letting q_rope and q_nope each
+             * quantise mla_q_a separately. */
+            RadEncoding qenc{};
+            const bool qb_w8h =
+                w.qa.q8 && w.qa.s8 &&
+                weight_enc(b, nm.f("blk.%d.attn_q_nope.weight", l), &qenc) &&
+                linear_is_w8h(qenc) && linear_w8h_group(qenc) == w.qa.g8 &&
+                (s.q_lora % w.qa.g8 == 0) &&
+                rad_op_declared(b, "rmsnorm_had_quant_i8g") != 0;
+            if (qb_w8h) {
+                w.qa.q8_fed = w.qa.q8_rot = true;
+                RAD_ARCH_TRY(qa_norm.declare(b, g, qa_gain, w.qa.x, w.qa, s.q_lora));
+            } else {
+                op_qa_norm = rw(b,
+                                RAD_OP(b, "rmsnorm",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", s.q_lora),
+                                                  RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
+                                       RAD_WEIGHTS(qa_gain)),
+                                { w.qa.x }, { w.qa.x });
+                if (!op_qa_norm) return RAD_E_INVAL;
+            }
         }
         q_rope_proj.mapped = q_nope_proj.mapped = true;
         RAD_ARCH_TRY(q_rope_proj.declare(b, nm, g, nm.f("blk.%d.attn_q_rope", l), heads * s.rope,
@@ -507,19 +523,24 @@ struct LingMla {
                 resolved(op_expand_paged) && resolved(op_partial_merge) &&
                 resolved(op_combine) && resolved(op_gate_slice);
             if (prefill_decomp) {
+                /* On decode-band arena probes (max_tok < 64 < real_tok), the decompressed prefill
+                 * path is unreachable (step requires T >= 64). Shrink only shape[0] to 1 so
+                 * plan_level() preserves trailing dimensions while lending ~558 MiB/card to the
+                 * expert VRAM slab during decode. */
+                const bool shrink_decomp = decomp_max_tok > g.max_tok && g.max_tok < 64;
                 w.q_padded = decl_b(b, nm.f("blk.%d.mla_q_padded", l), RAD_BF16,
-                                    { g.max_tok, heads, 256 });
+                                    { shrink_decomp ? 1 : g.max_tok, heads, 256 });
                 w.scratch = decl_b(b, nm.f("blk.%d.mla_scratch", l), RAD_BF16,
-                                   { slots * pages_slot, heads, kBlock, 512 });
+                                   { shrink_decomp ? 1 : slots * pages_slot, heads, kBlock, 512 });
                 w.mla_pages = decl_b(b, nm.f("blk.%d.mla_pages", l), RAD_I32,
-                                     { slots, slots * pages_slot });
+                                     { shrink_decomp ? 1 : slots, slots * pages_slot });
                 w.mla_run = decl_b(b, nm.f("blk.%d.mla_run", l), RAD_F32,
-                                   { g.max_tok, heads, 258 });
+                                   { shrink_decomp ? 1 : g.max_tok, heads, 258 });
                 w.mla_blk = decl_b(b, nm.f("blk.%d.mla_blk", l), RAD_F32,
-                                   { g.max_tok, heads, 258 });
+                                   { shrink_decomp ? 1 : g.max_tok, heads, 258 });
                 w.mla_extent = decl_b(b, nm.f("blk.%d.mla_extent", l), RAD_I32, { slots });
                 w.mla_out = decl_b(b, nm.f("blk.%d.mla_out", l), RAD_BF16,
-                                   { g.max_tok, heads, 256 });
+                                   { shrink_decomp ? 1 : g.max_tok, heads, 256 });
                 rw(b, op_q_pack, { w.q_nope, w.q_rope }, { w.q_padded });
                 rw(b, op_expand_rows, { w.row }, { w.scratch, w.mla_pages });
                 rw(b, op_attn_partial_causal, { w.q_padded, w.scratch, w.mla_pages }, { w.mla_run });
@@ -546,7 +567,7 @@ struct LingMla {
         op_ar = GlmTp::reduce(b, g, w.out);
         return g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }
-    void step(RadCtx* c, const RadBatch* batch) const {
+    void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false) const {
         const auto* kb = kv_batch(batch, kv);
         if (!kb || !kb->slot_mapping || !kb->block_table || !kb->seqused) {
             rad_step_fail(c, "bailing_hybrid MLA requires the latent cache's slot mapping, block "
@@ -558,8 +579,12 @@ struct LingMla {
         const ActQ& qin = s.q_lora ? w.qa : w.input;
         if (s.q_lora) {
             q_a_proj.step(c, w.input, w.qa.x, T);
-            RAD_ISSUE_N(c, op_qa_norm, T, brows(w.qa.x, T), RAD_W(qa_gain), brows(w.qa.x, T));
-            qa_quant.step(c, T);
+            if (qa_norm.fused) {
+                qa_norm.step(c, T, qa_gain, w.qa.x, w.qa);
+            } else {
+                RAD_ISSUE_N(c, op_qa_norm, T, brows(w.qa.x, T), RAD_W(qa_gain), brows(w.qa.x, T));
+                qa_quant.step(c, T);
+            }
         }
         q_rope_proj.step(c, qin, w.q_rope, T);
         q_nope_proj.step(c, qin, w.q_nope, T);
@@ -624,7 +649,7 @@ struct LingMla {
         value_quant.step(c, T);
         output.step(c, w.value, w.out, T);
         if (op_pf && batch->phase == RAD_PHASE_DECODE) prefetch_beside(c, op_pf, pf_w, T);
-        if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
+        if (op_ar && !skip_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
     }
 };
 
@@ -646,7 +671,7 @@ struct Model {
     /* Whether layer 0's probe found a rotated-int8 trunk, and its activation scale group: see
      * rad_linear.h's trunk_rotation. `norm_fed`: the block norms write those codes themselves
      * (rmsnorm_had_quant_i8g is served). */
-    bool trunk_rot = false, norm_fed = false;
+    bool trunk_rot = false, norm_fed = false, fold_ar = false;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     std::vector<Layer> layers;
     rad_kvgroup latent = 0, state = 0, conv = 0;
@@ -658,7 +683,7 @@ struct Model {
     MlpQ::Wire dw{};
     MoeQ::Wire mw{};
     rad_weight token = 0, head = 0, final_gain = 0;
-    rad_op embed = 0, embed_ar = 0, norm = 0, gather = 0, head_op = 0;
+    rad_op embed = 0, embed_ar = 0, norm = 0, gather = 0, head_op = 0, op_shared_one = 0;
     /* The draft head and its layer, declared only when the deployment speculates. */
     bool have_mtp = false;
     GlmMtp mtp{};
@@ -811,7 +836,7 @@ static int buffers(RadBuilder* b, Model& m) {
 
     auto& kw = m.kw;
     kw.input = m.act;
-    kw.out = m.y;
+    kw.out = m.fold_ar ? m.act.x : m.y;
     kw.core.qkv = bf("kda_qkv", { T, 3 * W });
     kw.core.conv = bf("kda_convolved", { T, 3 * W });
     kw.core.a = bf("kda_forget", { T, W });
@@ -826,7 +851,7 @@ static int buffers(RadBuilder* b, Model& m) {
 
     auto& aw = m.aw;
     aw.input = m.act;
-    aw.out = m.y;
+    aw.out = m.fold_ar ? m.act.x : m.y;
     aw.q_rope = bf("mla_q_rope", { T, H * s.rope });
     aw.q_nope = bf("mla_q_nope", { T, H * s.nope });
     aw.row = bf("mla_row", { T, s.latent + s.rope });
@@ -979,6 +1004,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.topk_group = s.topk_groups;
     mc.shared_ungated = 1;
     mc.swiglu_step = 1;
+    mc.swiglu_quant = 1;
     mc.allow_mxfp4 = 1;
     mc.rows = g.max_tok;
     /* GPTQ calibration (RADIANCE_CALIB_DIR): the tap writes each expert's down Hessian over its
@@ -1131,8 +1157,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
     }
+    {
+        const char* dump_env = std::getenv("RADIANCE_LING_DUMP");
+        const bool dump_on = dump_env && *dump_env;
+        const char* fold_env = std::getenv("RADIANCE_LING_FOLD");
+        const bool fold_off = fold_env && !std::strcmp(fold_env, "0");
+        const bool ar_op_ok = g.world != 2 ||
+            rad_op_declared(b, m.norm_fed ? "ar_rmsnorm_had_quant_i8g" : "ar_rmsnorm_quant_fp8") != 0;
+        m.fold_ar = !dump_on && !fold_off && ar_op_ok;
+    }
     RAD_ARCH_TRY(buffers(b, m));
     RAD_ARCH_TRY(moe_buffers(b, m, mc, shared_g8));
+    if (mc.n_ff_shared > 0 && m.mw.sgate) {
+        m.op_shared_one = rw(b,
+                             RAD_OP(b, "fill",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", 1),
+                                               RAD_STR("dtype", g.dtype), RAD_F64("value", 1.0)),
+                                    RAD_NOWEIGHTS),
+                             {}, { m.mw.sgate });
+        if (!m.op_shared_one) return RAD_E_INVAL;
+        for (int l = (int)s.dense_layers; l < (int)s.n_layer + (mtp ? 1 : 0); ++l)
+            msrc[(size_t)l].cfg.shared_one_external = 1;
+    }
 
     /* ---- the caches: the MLA layers' latent rows, the KDA layers' state and convolution
      * history. */
@@ -1212,7 +1258,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                            : nm.ckpt("%s.input_layernorm.weight", pre)));
         lay.gain = decl_w(b, nn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                           grp_layer(l));
-        RAD_ARCH_TRY(lay.norm.declare(b, g, lay.gain, m.x, m.act, g.n_embd));
+        const LayerFold f = m.fold_ar
+            ? layer_fold(g, l, s.n_layer, nullptr, 0, m.embed_ar != 0)
+            : LayerFold{ false, kArNone, false, true, kArNone, false };
+        RAD_ARCH_TRY(lay.norm.declare(b, g, lay.gain, f.mix_fold ? m.act.x : m.x, m.act, g.n_embd,
+                                      f.mix_fold ? m.x : 0, 0, f.mix_ar_in));
         const char* ap = nm.ckpt("%s.attention", pre);
         if (lay.mla) {
             const int64_t real_tok = ctx->shape_probe && g_model[rad_build_slot(ctx)].g.max_tok > 0
@@ -1224,13 +1274,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.conv));
             RAD_ARCH_TRY(lay.kda.declare(b, nm, g, s, l, m.kw, ap, m.state, m.conv, m.state_dtype));
         }
-        lay.op_add = rw(b,
-                        RAD_OP(b, "add",
-                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                          RAD_STR("dtype", "bf16")),
-                               RAD_NOWEIGHTS),
-                        { m.x, m.y }, { m.x });
-        if (!lay.op_add) return RAD_E_INVAL;
+        if (!m.fold_ar) {
+            lay.op_add = rw(b,
+                            RAD_OP(b, "add",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                              RAD_STR("dtype", "bf16")),
+                                   RAD_NOWEIGHTS),
+                            { m.x, m.y }, { m.x });
+            if (!lay.op_add) return RAD_E_INVAL;
+        }
         if (lay.dense) {
             MlpQ::Src ds{ s.gguf ? nm.ckpt("blk.%d.ffn_norm.weight", l)
                                    : nm.ckpt("%s.post_attention_layernorm.weight", pre),
@@ -1240,9 +1292,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   : nm.ckpt("%s.mlp.up_proj.weight", pre),
                            s.gguf ? nm.ckpt("blk.%d.ffn_down.weight", l)
                                   : nm.ckpt("%s.mlp.down_proj.weight", pre) };
-            RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, l, m.dw, ds));
+            RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, l, m.dw, ds, m.fold_ar, f.mlp_add, f.mlp_ar_in,
+                                         f.mlp_ar_out));
         } else {
-            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.mw, msrc[(size_t)l]));
+            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.mw, msrc[(size_t)l], m.fold_ar, f.mlp_add,
+                                         f.mlp_ar_in, f.mlp_ar_out));
         }
     }
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
@@ -1314,7 +1368,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const int64_t real_tok = ctx->shape_probe && g_model[rad_build_slot(ctx)].g.max_tok > 0
                                      ? g_model[rad_build_slot(ctx)].g.max_tok
                                      : g.max_tok;
-        RAD_ARCH_TRY(d.attn.declare(b, nm, g, s, l, m.aw, nm.ckpt("%s.attention", pre), m.latent,
+        LingMla::Wire daw = m.aw;
+        daw.out = m.y;
+        RAD_ARCH_TRY(d.attn.declare(b, nm, g, s, l, daw, nm.ckpt("%s.attention", pre), m.latent,
                                     real_tok));
         RAD_ARCH_TRY(mt.declare_join(b, m.y));
         auto mw = m.mw;
@@ -1397,7 +1453,9 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     l.attn.step(c, batch);
     if (batch->draft_pass < 0 && batch->n_draft_out <= 0) return;
     m.mtp.step_join(c, batch, m.y);
-    l.moe.step_rows(c, GlmMtp::head_rows(batch));
+    const int64_t hr = GlmMtp::head_rows(batch);
+    if (m.op_shared_one && hr > 0) RAD_ISSUE_N(c, m.op_shared_one, hr, brows(m.mw.sgate, hr));
+    l.moe.step_rows(c, hr);
     m.mtp.step_head(c, batch);
 }
 
@@ -1418,15 +1476,19 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x, T));
     if (m.media) m.mrows.step(c, batch, m.x, T);
-    if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.x, T), RAD_NONE);
+    if (m.embed_ar && (!m.fold_ar || !m.layers[0].norm.takes_ar(T)))
+        RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.x, T), RAD_NONE);
+    if (m.op_shared_one) RAD_ISSUE_N(c, m.op_shared_one, T, brows(m.mw.sgate, T));
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const Layer& l = m.layers[i];
         l.norm.step(c, T);
+        const bool skip_ar =
+            m.fold_ar && (l.dense ? l.mlp.nq_h.takes_ar(T) : l.moe.nq_h.takes_ar(T));
         if (l.mla)
-            l.attn.step(c, batch);
+            l.attn.step(c, batch, skip_ar);
         else
-            l.kda.step(c, batch);
-        RAD_ISSUE_N(c, l.op_add, T, brows(m.x, T), brows(m.y, T), brows(m.x, T));
+            l.kda.step(c, batch, skip_ar);
+        if (l.op_add) RAD_ISSUE_N(c, l.op_add, T, brows(m.x, T), brows(m.y, T), brows(m.x, T));
         dump(c, batch, m.x, E, (int)i, "attn");
         if (l.dense)
             l.mlp.step(c, batch);
@@ -1451,6 +1513,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->shape_probe_ok = 1;      /* declare() writes scratch under shape_probe */
     out->kv_fp8_ok = 1;
     out->state_f16_ok = 1;
+    const char* ch = std::getenv("RADIANCE_LING_CHAIN");
+    if (!ch || std::strcmp(ch, "0") != 0) out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
 }
 
