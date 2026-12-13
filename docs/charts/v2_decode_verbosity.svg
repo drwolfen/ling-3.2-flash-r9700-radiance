@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" font-family="ui-sans-serif, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
   <rect width="960" height="400" rx="12" fill="#0d1117"/>
-  <text x="32" y="38" fill="#f0f6fc" font-size="19" font-weight="700">Ling-3.2-Flash Uncensored v2.0.0 — VRAM Experts, Decode Speed &amp; Verbosity</text>
-  <text x="32" y="60" fill="#8b949e" font-size="13">IQ8R KDA compression + MTP Layer-72 pinning + reasoning_effort budget &amp; soft-close (Dual R9700 gfx1201)</text>
+  <text x="32" y="38" fill="#f0f6fc" font-size="19" font-weight="700">Ling-3.2-Flash Uncensored v2.1.0 — VRAM Experts, Decode Speed &amp; Verbosity</text>
+  <text x="32" y="60" fill="#8b949e" font-size="13">IQ8R KDA + Lossless Scaled i8 MLA KV + MTP Layer-72 pin + soft-close thinking (Dual R9700 gfx1201)</text>
 
   <!-- Panel 1: Per-Card VRAM Split -->
   <rect x="28" y="80" width="290" height="292" rx="8" fill="#161b22" stroke="#30363d"/>
@@ -16,38 +16,38 @@
   <text x="102" y="134" text-anchor="middle" fill="#79c0ff" font-size="10">1.7</text>
 
   <!-- v2.0.0 bf16 KV: static 8.36 (94px), experts 7.72 (87px) -->
-  <text x="180" y="130" text-anchor="middle" fill="#c9d1d9" font-size="11" font-weight="600">v2.0 bf16</text>
+  <text x="180" y="130" text-anchor="middle" fill="#8b949e" font-size="11">v2.0 bf16</text>
   <rect x="152" y="222" width="56" height="94" rx="3" fill="#6e7681"/>
   <text x="180" y="274" text-anchor="middle" fill="#f0f6fc" font-size="11" font-weight="600">8.36</text>
-  <rect x="152" y="135" width="56" height="87" rx="3" fill="#3fb950"/>
-  <text x="180" y="182" text-anchor="middle" fill="#0d1117" font-size="11" font-weight="700">7.72</text>
+  <rect x="152" y="135" width="56" height="87" rx="3" fill="#388bfd"/>
+  <text x="180" y="182" text-anchor="middle" fill="#f0f6fc" font-size="11" font-weight="700">7.72</text>
 
-  <!-- v2.0.0 fp8 opt: static 8.36 (94px), experts 10.61 (119px) -->
-  <text x="256" y="130" text-anchor="middle" fill="#8b949e" font-size="11">v2.0 fp8*</text>
+  <!-- v2.1.0 i8 KV: static 8.36 (94px), experts 10.45 (118px) -->
+  <text x="256" y="130" text-anchor="middle" fill="#c9d1d9" font-size="11" font-weight="600">v2.1 i8</text>
   <rect x="228" y="222" width="56" height="94" rx="3" fill="#6e7681"/>
   <text x="256" y="274" text-anchor="middle" fill="#f0f6fc" font-size="11" font-weight="600">8.36</text>
-  <rect x="228" y="103" width="56" height="119" rx="3" fill="#a371f7"/>
-  <text x="256" y="166" text-anchor="middle" fill="#0d1117" font-size="11" font-weight="700">10.61</text>
-  <text x="173" y="340" text-anchor="middle" fill="#8b949e" font-size="11">Gray: static weights · Green/Purple: VRAM experts</text>
-  <text x="173" y="356" text-anchor="middle" fill="#8b949e" font-size="10">*fp8 KV is opt-in (KV 6.13 -&gt; 3.32 GiB)</text>
+  <rect x="228" y="104" width="56" height="118" rx="3" fill="#3fb950"/>
+  <text x="256" y="166" text-anchor="middle" fill="#0d1117" font-size="11" font-weight="700">10.45</text>
+  <text x="173" y="340" text-anchor="middle" fill="#8b949e" font-size="11">Gray: static weights · Blue/Green: VRAM experts</text>
+  <text x="173" y="356" text-anchor="middle" fill="#8b949e" font-size="10">v2.1 scaled i8 KV cuts KV 6.13 -&gt; 3.34 GiB/card</text>
 
   <!-- Panel 2: Decode Speed -->
   <rect x="334" y="80" width="290" height="292" rx="8" fill="#161b22" stroke="#30363d"/>
   <text x="350" y="106" fill="#c9d1d9" font-size="14" font-weight="600">Decode Throughput (tok/s ↑)</text>
   <line x1="354" y1="316" x2="604" y2="316" stroke="#30363d"/>
   <!-- Scale 14 tok/s = 175px (12.5 px per tok/s) -->
-  <!-- c=1: 8.81 (110px) vs 10.36 (130px) -->
-  <rect x="380" y="206" width="38" height="110" rx="3" fill="#388bfd"/><rect x="424" y="186" width="38" height="130" rx="3" fill="#3fb950"/>
+  <!-- c=1: 8.81 (110px) vs 10.44 (131px) -->
+  <rect x="380" y="206" width="38" height="110" rx="3" fill="#388bfd"/><rect x="424" y="185" width="38" height="131" rx="3" fill="#3fb950"/>
   <text x="399" y="199" text-anchor="middle" fill="#79c0ff" font-size="11">8.81</text>
-  <text x="443" y="179" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">10.36</text>
-  <text x="421" y="335" text-anchor="middle" fill="#c9d1d9" font-size="12">c=1 (+18%)</text>
+  <text x="443" y="178" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">10.44</text>
+  <text x="421" y="335" text-anchor="middle" fill="#c9d1d9" font-size="12">c=1 (+19%)</text>
 
-  <!-- c=2 agg: 9.17 (115px) vs 11.42 (143px) -->
-  <rect x="498" y="201" width="38" height="115" rx="3" fill="#388bfd"/><rect x="542" y="173" width="38" height="143" rx="3" fill="#3fb950"/>
+  <!-- c=2 agg: 9.17 (115px) vs 11.35 (142px) -->
+  <rect x="498" y="201" width="38" height="115" rx="3" fill="#388bfd"/><rect x="542" y="174" width="38" height="142" rx="3" fill="#3fb950"/>
   <text x="517" y="194" text-anchor="middle" fill="#79c0ff" font-size="11">9.17</text>
-  <text x="561" y="166" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">11.42</text>
-  <text x="539" y="335" text-anchor="middle" fill="#c9d1d9" font-size="12">c=2 (+25%)</text>
-  <text x="479" y="356" text-anchor="middle" fill="#8b949e" font-size="11">Blue: v1.1.0 · Green: v2.0.0</text>
+  <text x="561" y="167" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">11.35</text>
+  <text x="539" y="335" text-anchor="middle" fill="#c9d1d9" font-size="12">c=2 (+24%)</text>
+  <text x="479" y="356" text-anchor="middle" fill="#8b949e" font-size="11">Blue: v1.1.0 · Green: v2.1.0 (i8 KV)</text>
 
   <!-- Panel 3: 10-Prompt Verbosity Bench -->
   <rect x="640" y="80" width="292" height="292" rx="8" fill="#161b22" stroke="#30363d"/>
@@ -60,16 +60,16 @@
   <text x="722" y="232" text-anchor="middle" fill="#0d1117" font-size="10" font-weight="700">9/10</text>
   <text x="722" y="335" text-anchor="middle" fill="#8b949e" font-size="11">v1.1.0</text>
 
-  <!-- v2.0 low: 4530 (100px), reasoning 3433 -->
-  <rect x="774" y="216" width="56" height="100" rx="3" fill="#3fb950"/>
-  <text x="802" y="209" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">4,530</text>
+  <!-- v2.1 i8 low: 4491 (99px), reasoning 3596 -->
+  <rect x="774" y="217" width="56" height="99" rx="3" fill="#3fb950"/>
+  <text x="802" y="210" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">4,491</text>
   <text x="802" y="268" text-anchor="middle" fill="#0d1117" font-size="11" font-weight="700">10/10</text>
-  <text x="802" y="335" text-anchor="middle" fill="#c9d1d9" font-size="11" font-weight="600">v2.0 low</text>
+  <text x="802" y="335" text-anchor="middle" fill="#c9d1d9" font-size="11" font-weight="600">v2.1 i8</text>
 
   <!-- v2.0 fp8 low: 3900 (86px) -->
   <rect x="854" y="230" width="44" height="86" rx="3" fill="#a371f7"/>
   <text x="876" y="223" text-anchor="middle" fill="#d2a8ff" font-size="10" font-weight="600">3,900</text>
   <text x="876" y="276" text-anchor="middle" fill="#0d1117" font-size="10" font-weight="700">9/10</text>
-  <text x="876" y="335" text-anchor="middle" fill="#8b949e" font-size="10">fp8 low</text>
-  <text x="786" y="356" text-anchor="middle" fill="#8b949e" font-size="11">-41.4% total tokens &amp; higher pass rate</text>
+  <text x="876" y="335" text-anchor="middle" fill="#8b949e" font-size="10">fp8</text>
+  <text x="786" y="356" text-anchor="middle" fill="#8b949e" font-size="11">-41.9% tokens, linux_cmd &amp; 10/10 restored</text>
 </svg>

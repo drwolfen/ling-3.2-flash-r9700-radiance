@@ -990,6 +990,114 @@ int run_paged_fp8kv(const char* name, int heads, int bs, const std::vector<int>&
     return fails;
 }
 
+int run_paged_i8kv(const char* name, int heads, int bs, const std::vector<int>& qlen,
+                   const std::vector<int>& used, bool gated, std::mt19937& rng,
+                   bool exact_pow2 = false) {
+    constexpr int RD = 64, W_B = D + RD, W_I8 = W_B + 4;
+    const int S = (int)qlen.size();
+    int M = 0, bmax = 0, pages = 0;
+    for (int s = 0; s < S; ++s) {
+        M += qlen[s];
+        bmax = std::max(bmax, (used[s] + bs - 1) / bs);
+        pages += (used[s] + bs - 1) / bs;
+    }
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    std::vector<int8_t> kvi((size_t)pages * bs * W_I8, 0);
+    std::vector<uint16_t> kvb((size_t)pages * bs * W_B), qb((size_t)M * heads * D),
+        rb((size_t)M * heads * RD), gb((size_t)M * heads);
+    for (auto& v : qb) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    for (auto& v : rb) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    for (auto& v : gb) v = rad_f32_to_bf16(nrm(rng));
+    for (int r = 0; r < pages * bs; ++r) {
+        const float ks = exact_pow2 ? 0.25f : (0.01f + 0.02f * std::fabs(nrm(rng)));
+        const float vs = exact_pow2 ? 0.50f : (0.01f + 0.02f * std::fabs(nrm(rng)));
+        const uint16_t kh = rad_f32_to_f16(ks), vh = rad_f32_to_f16(vs);
+        const float ksf = rad_f16_to_f32(kh), vsf = rad_f16_to_f32(vh);
+        int8_t* dst = kvi.data() + (size_t)r * W_I8;
+        uint16_t* bdst = kvb.data() + (size_t)r * W_B;
+        for (int c = 0; c < W_B; ++c) {
+            const int q = std::clamp((int)std::lrint(nrm(rng) * 32.0f), -127, 127);
+            dst[c] = (int8_t)q;
+            bdst[c] = rad_f32_to_bf16((float)q * (c < W_B / 2 ? ksf : vsf));
+        }
+        std::memcpy(dst + W_B, &kh, 2);
+        std::memcpy(dst + W_B + 2, &vh, 2);
+    }
+    std::vector<int> page(pages);
+    for (int i = 0; i < pages; ++i) page[i] = i;
+    std::shuffle(page.begin(), page.end(), rng);
+    std::vector<int> bt((size_t)S * bmax, -1), su(used), cu(S + 1);
+    int nextpage = 0;
+    for (int s = 0; s < S; ++s) {
+        for (int b = 0; b < (used[s] + bs - 1) / bs; ++b) bt[(size_t)s * bmax + b] = page[nextpage++];
+        cu[s] = s ? cu[s - 1] + qlen[s - 1] : 0;
+    }
+    cu[S] = M;
+    auto launch = [&](int (*fn)(const RadArgs*, RadStream), bool i8, std::vector<uint16_t>& out) {
+        RadTensor t[8] = { tens(qb.data(), RAD_BF16, { M, heads, D }),
+                           tens(rb.data(), RAD_BF16, { M, heads, RD }),
+                           i8 ? tens(kvi.data(), RAD_I8, { pages, 1, bs, W_I8 })
+                              : tens(kvb.data(), RAD_BF16, { pages, 1, bs, W_B }),
+                           tens(bt.data(), RAD_I32, { S, bmax }),
+                           tens(su.data(), RAD_I32, { S }),
+                           tens(cu.data(), RAD_I32, { S + 1 }),
+                           gated ? tens(gb.data(), RAD_BF16, { M, heads }) : RadTensor{},
+                           tens(out.data(), RAD_BF16, { M, heads, D }) };
+        RadParam p[6]{};
+        const char* keys[5] = { "M", "heads", "latent_dim", "rope_dim", "block_size" };
+        const long long vals[5] = { M, heads, D, RD, bs };
+        for (int i = 0; i < 5; ++i) {
+            p[i].key = keys[i];
+            p[i].kind = RAD_P_INT;
+            p[i].ival = vals[i];
+        }
+        p[5].key = "scale";
+        p[5].kind = RAD_P_F64;
+        p[5].dval = 1.0 / std::sqrt(192.0);
+        RadArgs a{};
+        a.t = t;
+        a.n_t = 8;
+        a.p = p;
+        a.n_p = 6;
+        if (fn == r4d_rad_mla_attn_paged || fn == r4d_rad_mla_attn_paged_i8kv) {
+            const int64_t need = r4d_rad_mla_attn_paged_scratch(&a);
+            std::vector<char> scratch((size_t)need + 16, 0);
+            a.scratch = scratch.data() + ((16 - ((uintptr_t)scratch.data() & 15)) & 15);
+            a.scratch_bytes = need;
+            return fn(&a, nullptr);
+        }
+        return fn(&a, nullptr);
+    };
+    int fails = 0;
+    const struct {
+        const char* kind;
+        int (*bf16)(const RadArgs*, RadStream);
+        int (*i8)(const RadArgs*, RadStream);
+        bool run;
+    } ops[] = {
+        { "decode", r4d_rad_mla_attn_paged, r4d_rad_mla_attn_paged_i8kv, true },
+        { "tile", r4d_rad_mla_attn_paged_tile, r4d_rad_mla_attn_paged_tile_i8kv, M >= 64 },
+    };
+    for (const auto& op : ops) {
+        if (!op.run) continue;
+        std::vector<uint16_t> want((size_t)M * heads * D, 0xffff), got(want.size(), 0xffff);
+        const int rb_rc = launch(op.bf16, false, want), ri_rc = launch(op.i8, true, got);
+        float max_diff = 0.0f;
+        size_t differ = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            differ += got[i] != want[i];
+            max_diff = std::max(max_diff, std::fabs(rad_bf16_to_f32(got[i]) - rad_bf16_to_f32(want[i])));
+        }
+        const float tol = exact_pow2 ? 0.0f : 1e-2f;
+        const bool ok = rb_rc == RAD_OK && ri_rc == RAD_OK &&
+                        (exact_pow2 ? differ == 0 : max_diff <= tol);
+        std::printf("%-40s i8kv   %-6s rc %d/%d, max_diff %.6g (%zu differ)  %s\n", name,
+                    op.kind, rb_rc, ri_rc, max_diff, differ, ok ? "PASS" : "FAIL");
+        fails += !ok;
+    }
+    return fails;
+}
+
 /* mla_attn_paged (Ling-3.0's MLA) under speculation: the k + 1 rows of a verify, launched
  * together, against k + 1 single-row decodes at the same positions, each with the table its own
  * step carries and scratch as the hook sizes it. Greedy output equals the run without
@@ -2011,6 +2119,14 @@ int main(int argc, char** argv) {
         fails += run_paged_fp8kv("paged fp8kv: decode M=5", 8, 16, { 2, 3 }, { 40, 35 }, true, rng_fp8d);
         std::mt19937 rng_fp8t(20261111u);
         fails += run_paged_fp8kv("paged fp8kv: tile M=64", 8, 16, { 64 }, { 80 }, true, rng_fp8t);
+        std::mt19937 rng_i8d_p2(20261112u);
+        fails += run_paged_i8kv("paged i8kv (pow2): decode M=5", 8, 16, { 2, 3 }, { 40, 35 }, true, rng_i8d_p2, true);
+        std::mt19937 rng_i8t_p2(20261113u);
+        fails += run_paged_i8kv("paged i8kv (pow2): tile M=64", 8, 16, { 64 }, { 80 }, true, rng_i8t_p2, true);
+        std::mt19937 rng_i8d(20261114u);
+        fails += run_paged_i8kv("paged i8kv (scaled): decode M=5", 8, 16, { 2, 3 }, { 40, 35 }, true, rng_i8d, false);
+        std::mt19937 rng_i8t(20261115u);
+        fails += run_paged_i8kv("paged i8kv (scaled): tile M=64", 8, 16, { 64 }, { 80 }, true, rng_i8t, false);
     }
     /* The decompressed prefill's two ops (the note's steps 1 and 3): the expand against an f64
      * GEMM, the gate + slice against its own chain. */
@@ -2069,6 +2185,56 @@ int main(int argc, char** argv) {
             const bool ok = rcb == RAD_OK && rcf == RAD_OK && eob == eof && differ == 0;
             std::printf("expand fp8kv: rc %d/%d extent %d/%d %zu differ  %s\n",
                         rcb, rcf, eob, eof, differ, ok ? "PASS" : "FAIL");
+            fails += !ok;
+        }
+        /* Verify mla_expand_paged_i8kv with odd-aligned 580-byte rows against BF16 expand. */
+        {
+            std::mt19937 rng(20261134u);
+            const int H = 8, bs = 16, rows = 64, blocks = 4, pages = 5, P = 4, W_B = D + 64,
+                      W_I8 = W_B + 4;
+            std::normal_distribution<float> nrm(0.f, 1.f);
+            std::vector<int8_t> kvi((size_t)pages * bs * W_I8, 0);
+            std::vector<uint16_t> kvb((size_t)pages * bs * W_B), w((size_t)H * 256 * D),
+                out_b((size_t)P * H * bs * 512, 0x8000), out_i((size_t)P * H * bs * 512, 0x8000);
+            for (int r = 0; r < pages * bs; ++r) {
+                const uint16_t kh = rad_f32_to_f16(0.01f + 0.02f * std::fabs(nrm(rng)));
+                const uint16_t vh = rad_f32_to_f16(0.01f + 0.02f * std::fabs(nrm(rng)));
+                const float ksf = rad_f16_to_f32(kh), vsf = rad_f16_to_f32(vh);
+                int8_t* dst = kvi.data() + (size_t)r * W_I8;
+                uint16_t* bdst = kvb.data() + (size_t)r * W_B;
+                for (int c = 0; c < W_B; ++c) {
+                    const int q = std::clamp((int)std::lrint(nrm(rng) * 32.0f), -127, 127);
+                    dst[c] = (int8_t)q;
+                    bdst[c] = rad_f32_to_bf16((float)q * (c < W_B / 2 ? ksf : vsf));
+                }
+                std::memcpy(dst + W_B, &kh, 2);
+                std::memcpy(dst + W_B + 2, &vh, 2);
+            }
+            for (auto& v : w) v = rad_f32_to_bf16(0.25f * nrm(rng));
+            std::vector<int> bt = { 2, 0, 4, 1 }, su = { rows };
+            int offv[2] = { 0, rows }, eob = 0, eoi = 0;
+            RadParam p[8]{};
+            const char* keys[7] = { "M", "heads", "latent_dim", "rope_dim", "block_size", "n_seq", "slots" };
+            const long long vals[7] = { rows, H, D, 64, bs, 1, 1 };
+            for (int i = 0; i < 7; ++i) { p[i].key = keys[i]; p[i].kind = RAD_P_INT; p[i].ival = vals[i]; }
+            p[7].key = "dtype"; p[7].kind = RAD_P_STR; p[7].sval = "bf16";
+            auto run_ep = [&](int (*fn)(const RadArgs*, RadStream), bool i8, std::vector<uint16_t>& out, int* eo) {
+                RadTensor t[7] = {
+                    i8 ? tens(kvi.data(), RAD_I8, { pages, 1, bs, W_I8 }) : tens(kvb.data(), RAD_BF16, { pages, 1, bs, W_B }),
+                    tens(bt.data(), RAD_I32, { 1, blocks }), tens(su.data(), RAD_I32, { 1 }),
+                    tens(w.data(), RAD_BF16, { H * 256, D }), tens(out.data(), RAD_BF16, { P, H, bs, 512 }),
+                    tens(offv, RAD_I32, { 2 }), tens(eo, RAD_I32, { 1 })
+                };
+                RadArgs a{}; a.t = t; a.n_t = 7; a.p = p; a.n_p = 8;
+                return fn(&a, nullptr);
+            };
+            const int rcb = run_ep(r4d_rad_mla_expand_paged, false, out_b, &eob);
+            const int rci = run_ep(r4d_rad_mla_expand_paged_i8kv, true, out_i, &eoi);
+            size_t differ = 0;
+            for (size_t i = 0; i < out_b.size(); ++i) differ += out_b[i] != out_i[i];
+            const bool ok = rcb == RAD_OK && rci == RAD_OK && eob == eoi && differ == 0;
+            std::printf("expand i8kv:  rc %d/%d extent %d/%d %zu differ  %s\n",
+                        rcb, rci, eob, eoi, differ, ok ? "PASS" : "FAIL");
             fails += !ok;
         }
     }
