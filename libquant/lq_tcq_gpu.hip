@@ -624,7 +624,6 @@ static Scales slice_scales(const Grid& g, const Scales& s, int64_t ra, int64_t n
     o.nc = s.nc;
     o.r0 = ra;
     const int64_t b0 = s.br > 0 ? ra / s.br : 0;
-    o.b0 = b0;
     const int64_t b1 = s.br > 0 ? (ra + nl + s.br - 1) / s.br : 1;
     o.nr = b1 - b0;
     o.b.assign(s.b.begin() + (size_t)(b0 * s.nc), s.b.begin() + (size_t)(b1 * s.nc));

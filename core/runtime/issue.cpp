@@ -494,7 +494,8 @@ void Ctx::sync_residency() {
             /* Unissued or already-full tables resolve every entry at their next issue. */
             if (!t.checked || t.full) continue;
             if ((int64_t)t.pend.size() >= t.n) { t.full = true; t.pend.clear(); continue; }
-            t.pend.push_back(wmemb_[(size_t)m].entry);
+            const int32_t ent = wmemb_[(size_t)m].entry;
+            if (t.pend.empty() || t.pend.back() != ent) t.pend.push_back(ent);
         }
     }
     residency_->clear_changes();

@@ -481,6 +481,10 @@ int rad_rust_yaml_main(int argc, const char* const* argv,
                                                  RadRustToolBytesCb, void*),
                        int (*fleet_parse_cb)(void*, const uint8_t*, size_t), void* ctx);
 
+/* ---- rad_schemas --------------------------------------------------------------------------- */
+int rad_rust_schemas_main(int argc, const char* const* argv, uint32_t abi_version,
+                          uint64_t abi_layout);
+
 /* ---- rad_sidecar --------------------------------------------------------------------------- */
 typedef struct RadRustSidecarJobSortKey {
     size_t         idx;
