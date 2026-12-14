@@ -10,7 +10,9 @@
 #include "rad_abi.h"
 #include "gen_plugin.h"
 #include "rad_plugin.h"
+#if !defined(RAD_EMU_BACKEND_HALO)
 #include "r4d_plugin.h"
+#endif
 #include "emu_backend.h"
 #include "emu_test_util.h"
 #include "../plugin_loader.h"
@@ -270,7 +272,8 @@ int main() {
     }
     std::printf("kda_update against libref: %d of %d within bounds\n", checks - fails, checks);
 
-    /* ---- r4d_kda.hip: r4d_rad_ple_conv_bf16 vs gen_rad_ple_conv_bf16 (vec8 + scalar, resid, warm, nacc, chain) ---- */
+#if !defined(RAD_EMU_BACKEND_HALO)
+    /* ---- r4d_kda.hip: r4d_rad_ple_conv_bf16 vs gen_rad_ple_conv (vec8 + scalar, resid, warm, nacc, chain) ---- */
     {
         auto check_ple = [&](const char* label, int64_t M, int64_t n, bool with_resid, bool with_nacc, int chain) {
             ++checks;
@@ -422,5 +425,6 @@ int main() {
             }
         }
     }
+#endif
     return fails ? 1 : 0;
 }
