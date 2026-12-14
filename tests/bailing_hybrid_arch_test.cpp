@@ -273,7 +273,8 @@ TEST(iq8r_container_declares_the_rotated_int8_trunk) {
                     CHECK_EQ(pint(&o, "group"), 256);
                     CHECK_EQ(pint(&o, "n"), 1536);
                     CHECK(in(o.writes, nq) && in(o.writes, ns) && in(o.writes, normed));
-                } else if (o.op == "had_quant_act_i8g") {
+                } else if (o.op == "had_quant_act_i8g" ||
+                           o.op == "gdn_gated_rmsnorm_had_quant_i8g") {
                     ++outq;
                     CHECK_EQ(pint(&o, "group"), 256);
                     const bool kda = in(o.writes, kq);

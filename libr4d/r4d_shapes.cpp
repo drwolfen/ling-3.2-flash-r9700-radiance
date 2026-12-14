@@ -128,4 +128,30 @@ extern "C" int r4d_shape_kda_update(const RadParam* p, int n_p, int operand, Rad
     };
     R4D_PICK(list);
 }
+extern "C" int r4d_shape_gdn_gated_rmsnorm(const RadParam* p, int n_p, int operand,
+                                           RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), ch = pi(p, n_p, "channels");
+    if (M <= 0 || ch <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, M, ch),
+        opd((uint32_t)RAD_BF16, M, ch),
+        opd((uint32_t)RAD_F32, ch),
+        opd((uint32_t)RAD_BF16, M, ch),
+    };
+    R4D_PICK(list);
+}
+extern "C" int r4d_shape_gdn_gated_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                         RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), ch = pi(p, n_p, "channels"),
+                  g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || ch <= 0 || g <= 0 || n % g) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32, ch),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, n / g),
+    };
+    R4D_PICK(list);
+}
 #undef R4D_PICK

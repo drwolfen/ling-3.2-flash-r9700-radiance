@@ -190,13 +190,20 @@ struct LingKda {
                           ck("%s.A_log", "blk.%d.ssm_a_raw"),
                           ck("%s.dt_bias", "blk.%d.ssm_dt.bias"),
                           ck("%s.o_norm.weight", "blk.%d.ssm_norm.weight") };
-        RAD_ARCH_TRY(core.declare(b, nm, g, l, state, history, kc, w.core, ks));
         const char* on = nm.f("blk.%d.attn_output", l);
         RAD_ARCH_TRY(output.probe(b, nm, g, on, { ck("%s.o_proj.weight", "blk.%d.attn_output.weight") }));
+        KdaState::Wire cw = w.core;
+        if (w.core_out.q8_fed && output.probed_i8 && w.core_out.q8 && w.core_out.s8 &&
+            (w.core_out.g8 == 128 || w.core_out.g8 == 256)) {
+            cw.q8 = w.core_out.q8;
+            cw.s8 = w.core_out.s8;
+            cw.g8 = w.core_out.g8;
+        }
+        RAD_ARCH_TRY(core.declare(b, nm, g, l, state, history, kc, cw, ks));
         /* The out projection's input codes: on a rotated int8 trunk (ActQ::q8_fed) an int8 out
-         * projection reads had_quant_act_i8g's, written here; otherwise a quantiser runs only for
-         * a weight that does not read the bf16 plane. */
-        if (w.core_out.q8_fed ? output.probed_i8 : !output.reads_x)
+         * projection reads had_quant_act_i8g's, written here (unless fused into core.op_norm_q);
+         * otherwise a quantiser runs only for a weight that does not read the bf16 plane. */
+        if (!core.op_norm_q && (w.core_out.q8_fed ? output.probed_i8 : !output.reads_x))
             RAD_ARCH_TRY(out_quant.declare(b, g, w.core_out, width));
         RAD_ARCH_TRY(output.declare(b, nm, g, on, g.n_embd, width, RAD_SHARD_COL, grp,
                                     { ck("%s.o_proj.weight", "blk.%d.attn_output.weight") }, w.core_out, w.out));
@@ -223,7 +230,7 @@ struct LingKda {
             gate.step(c, w.input, w.core.gate, T);
         }
         core.step(c, batch);
-        out_quant.step(c, T);
+        if (!core.op_norm_q) out_quant.step(c, T);
         output.step(c, w.core_out, w.out, T);
         if (op_pf && batch->phase == RAD_PHASE_DECODE) prefetch_beside(c, op_pf, pf_w, T);
         if (op_ar && !skip_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);

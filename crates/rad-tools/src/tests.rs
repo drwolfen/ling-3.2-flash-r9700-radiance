@@ -1,7 +1,7 @@
 //! Unit tests for `rad-tools` pure-host tooling modules.
 
 use std::collections::BTreeSet;
-use std::ffi::CString;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -15,9 +15,13 @@ use rad_format::{
 };
 
 use crate::abi::{
-    RadConstraint, RadOpdDesc, RadParam, RadSampleParams, RAD_C_DIV, RAD_C_IN,
+    params_get_i, RadConstraint, RadOpdDesc, RadParam, RadSampleParams, RAD_C_DIV, RAD_C_IN,
     RAD_FILL_INDEX, RAD_NORM_NFC, RAD_OPD_F_ABSENT, RAD_OPD_IN, RAD_OPD_OUT, RAD_OPD_WEIGHT,
     RAD_TOK_BPE,
+};
+use crate::gen_tokenizer_ucd::{
+    canonicalize_case_orbits, coalesce_ranges, emit_tokenizer_ucd_source, encode_utf8,
+    format_ranges, is_surrogate, rad_rust_gen_tokenizer_ucd_emit, UcdCaseFoldItemCb,
 };
 use crate::kbench_core::{
     bandwidth_refusal, batch_launches, batch_target_us, cap_key, case_bytes, compare,
@@ -49,6 +53,11 @@ use crate::rad_gbnf_check::{
 use crate::rad_info::{format_header, format_meta, format_unreferenced, shape_str, step_name, tok_kind, vis};
 use crate::rad_sidecar::{basename_of as sidecar_basename, plan_entry_bytes, validate_plain_entry};
 use crate::rad_tokcheck::{basename_of as tok_basename, build_conversation, format_diff, printable};
+use crate::rad_tune::{
+    compute_tune_stats, enumerate_candidates, parse_tune_args, rad_rust_tune_enumerate,
+    rad_rust_tune_parse_args, rad_rust_tune_stats, split_kernel_list, RadTunable,
+    RadRustTuneOpts, TunableAxis, K_MAX_TUNE_CANDIDATES, RAD_TUNE_USAGE,
+};
 use crate::rad_yaml::yaml_run;
 
 struct TmpDir(PathBuf);
@@ -614,4 +623,511 @@ fn cli_helpers_for_remaining_tools() {
         "inkling2_vision"
     )
     .is_ok());
+}
+
+#[test]
+fn gen_tokenizer_ucd_utf8_ranges_orbits_and_emitter() {
+    // UTF-8 encoding across 1-, 2-, 3-, and 4-byte boundaries
+    assert_eq!(encode_utf8(0x00), vec![0x00]);
+    assert_eq!(encode_utf8(0x41), vec![0x41]);
+    assert_eq!(encode_utf8(0x7F), vec![0x7F]);
+    assert_eq!(encode_utf8(0x80), vec![0xC2, 0x80]);
+    assert_eq!(encode_utf8(0xDF), vec![0xC3, 0x9F]);
+    assert_eq!(encode_utf8(0x7FF), vec![0xDF, 0xBF]);
+    assert_eq!(encode_utf8(0x800), vec![0xE0, 0xA0, 0x80]);
+    assert_eq!(encode_utf8(0xD7FF), vec![0xED, 0x9F, 0xBF]);
+    assert_eq!(encode_utf8(0xE000), vec![0xEE, 0x80, 0x80]);
+    assert_eq!(encode_utf8(0xFFFF), vec![0xEF, 0xBF, 0xBF]);
+    assert_eq!(encode_utf8(0x10000), vec![0xF0, 0x90, 0x80, 0x80]);
+    assert_eq!(encode_utf8(0x10FFFF), vec![0xF4, 0x8F, 0xBF, 0xBF]);
+    assert!(is_surrogate(0xD800));
+    assert!(is_surrogate(0xDFFF));
+    assert!(!is_surrogate(0xD7FF));
+    assert!(!is_surrogate(0xE000));
+
+    // Range coalescing skips surrogates and splits on gaps
+    let ranges = coalesce_ranges(|c| (0x41..=0x43).contains(&c) || (0xD7FE..=0xE001).contains(&c));
+    assert_eq!(
+        ranges,
+        vec![(0x41, 0x43), (0xD7FE, 0xD7FF), (0xE000, 0xE001)]
+    );
+
+    let formatted = format_ranges(
+        "k_test",
+        &[
+            (0x1, 0x2),
+            (0x4, 0x4),
+            (0x6, 0x9),
+            (0x10, 0x11),
+            (0x20, 0x22),
+            (0x30, 0x30),
+            (0x40, 0x41),
+        ],
+    );
+    assert_eq!(
+        formatted,
+        "const CpRange k_test[] = {\n\
+         \x20   {0x1,0x2}, {0x4,0x4}, {0x6,0x9}, {0x10,0x11}, {0x20,0x22}, {0x30,0x30},\n\
+         \x20   {0x40,0x41},\n\
+         };\nconst size_t k_test_n = sizeof(k_test) / sizeof(k_test[0]);\n\n"
+    );
+
+    // Case-folding orbit canonicalization + multi-codepoint tracking
+    let (orbits, multi) = canonicalize_case_orbits(|c, utf8| match c {
+        0x41 => vec![(utf8.len() as i32, 1, 0x61)],
+        0x61 => vec![(utf8.len() as i32, 1, 0x41)],
+        0x4B => vec![(utf8.len() as i32, 1, 0x6B), (utf8.len() as i32, 1, 0x212A)],
+        0x212A => vec![(utf8.len() as i32, 1, 0x6B)],
+        0xDF => vec![(utf8.len() as i32, 2, 0x73)],
+        // Wrong byte_len must be ignored
+        0x42 => vec![(99, 1, 0x62)],
+        _ => Vec::new(),
+    });
+    assert_eq!(orbits, vec![vec![0x41, 0x61], vec![0x4B, 0x6B, 0x212A]]);
+    assert_eq!(multi, vec![0xDF]);
+
+    // End-to-end emission with synthetic category/script callbacks + C FFI test
+    let mock_match = |pat: &str, utf8: &[u8]| -> Result<bool, String> {
+        let s = std::str::from_utf8(utf8).map_err(|e| e.to_string())?;
+        let cp = s.chars().next().unwrap() as u32;
+        Ok(match pat {
+            "\\p{Lu}" => (0x41..=0x5A).contains(&cp),
+            "\\p{Ll}" => (0x61..=0x7A).contains(&cp),
+            "\\p{Nd}" => (0x30..=0x39).contains(&cp),
+            "\\p{Zs}" => cp == 0x20,
+            "\\p{Cn}" => !(0x41..=0x5A).contains(&cp)
+                && !(0x61..=0x7A).contains(&cp)
+                && !(0x30..=0x39).contains(&cp)
+                && cp != 0x20,
+            p if p.starts_with("\\p{") => false,
+            "\\s" | "[\\s]" => cp == 0x20,
+            "\\d" | "[\\d]" => (0x30..=0x39).contains(&cp),
+            "\\h" | "[\\h]" => (0x30..=0x39).contains(&cp) || (0x41..=0x46).contains(&cp),
+            "\\w" => (0x30..=0x39).contains(&cp) || (0x41..=0x5A).contains(&cp) || cp == 0xB2,
+            "[\\w]" => (0x30..=0x39).contains(&cp) || (0x41..=0x5A).contains(&cp),
+            _ => false,
+        })
+    };
+    let mock_fold = |c: u32, utf8: &[u8]| -> Vec<(i32, i32, u32)> {
+        if c == 0x41 {
+            vec![(utf8.len() as i32, 1, 0x61)]
+        } else if c == 0xDF {
+            vec![(utf8.len() as i32, 2, 0x73)]
+        } else {
+            Vec::new()
+        }
+    };
+    let (cpp, summary) = emit_tokenizer_ucd_source(6, 9, 10, mock_match, mock_fold).unwrap();
+    assert!(cpp.contains("Oniguruma 6.9.10"));
+    assert!(cpp.contains("const GcRun k_gc_runs[] = {"));
+    assert!(cpp.contains("const CpRange k_white_space[] = {\n    {0x20,0x20},"));
+    assert!(cpp.contains("const CpRange k_word[] = {\n    {0x30,0x39}, {0x41,0x5A}, {0xB2,0xB2},"));
+    assert!(cpp.contains("const CpRange k_word_class[] = {\n    {0x30,0x39}, {0x41,0x5A},"));
+    assert!(cpp.contains("const ScriptTable k_scripts[] = {"));
+    assert!(cpp.contains("2, 0x41, 0x61,"));
+    assert!(cpp.contains("0xDF,"));
+    assert_eq!(summary, "1 case orbits, 1 multi-codepoint folds\n");
+
+    // Error paths: duplicate category, missing category, shorthand mismatch
+    let dup_err = emit_tokenizer_ucd_source(
+        6,
+        9,
+        10,
+        |pat, _| Ok(pat == "\\p{Lu}" || pat == "\\p{Ll}"),
+        |_, _| Vec::new(),
+    )
+    .unwrap_err();
+    assert!(dup_err.contains("is in two categories"));
+
+    let missing_err =
+        emit_tokenizer_ucd_source(6, 9, 10, |_, _| Ok(false), |_, _| Vec::new()).unwrap_err();
+    assert!(missing_err.contains("is in no category"));
+
+    let mismatch_err = emit_tokenizer_ucd_source(
+        6,
+        9,
+        10,
+        |pat, utf8| {
+            if pat == "\\s" {
+                return Ok(utf8 == b" ");
+            }
+            if pat == "[\\s]" {
+                return Ok(false);
+            }
+            mock_match(pat, utf8)
+        },
+        |_, _| Vec::new(),
+    )
+    .unwrap_err();
+    assert!(mismatch_err.contains("\\s differs inside a class"));
+
+    // C ABI wrapper roundtrip
+    extern "C" fn ffi_match(
+        _ctx: *mut c_void,
+        pat: *const c_char,
+        utf8: *const u8,
+        utf8_len: usize,
+    ) -> bool {
+        let p = unsafe { CStr::from_ptr(pat) }.to_str().unwrap();
+        let b = unsafe { std::slice::from_raw_parts(utf8, utf8_len) };
+        let cp = std::str::from_utf8(b).unwrap().chars().next().unwrap() as u32;
+        match p {
+            "\\p{Lu}" => cp == 0x41,
+            "\\p{Cn}" => cp != 0x41,
+            "\\s" | "[\\s]" => cp == 0x20,
+            _ => false,
+        }
+    }
+    extern "C" fn ffi_fold(
+        _ctx: *mut c_void,
+        utf8: *const u8,
+        utf8_len: usize,
+        on_item: UcdCaseFoldItemCb,
+        emit_ctx: *mut c_void,
+    ) {
+        let b = unsafe { std::slice::from_raw_parts(utf8, utf8_len) };
+        if b == b"A" {
+            if let Some(cb) = on_item {
+                cb(emit_ctx, 1, 1, 0x61);
+            }
+        }
+    }
+    extern "C" fn collect_buf(ctx: *mut c_void, ptr: *const u8, len: usize) {
+        let out = unsafe { &mut *(ctx as *mut Vec<u8>) };
+        let s = unsafe { std::slice::from_raw_parts(ptr, len) };
+        out.extend_from_slice(s);
+    }
+    #[derive(Default)]
+    struct FfiOut {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    }
+    extern "C" fn collect_stdout(ctx: *mut c_void, ptr: *const u8, len: usize) {
+        let o = unsafe { &mut *(ctx as *mut FfiOut) };
+        collect_buf(&mut o.stdout as *mut Vec<u8> as *mut c_void, ptr, len);
+    }
+    extern "C" fn collect_stderr(ctx: *mut c_void, ptr: *const u8, len: usize) {
+        let o = unsafe { &mut *(ctx as *mut FfiOut) };
+        collect_buf(&mut o.stderr as *mut Vec<u8> as *mut c_void, ptr, len);
+    }
+    let mut ffi_out = FfiOut::default();
+    let rc = rad_rust_gen_tokenizer_ucd_emit(
+        6,
+        9,
+        10,
+        Some(ffi_match),
+        Some(ffi_fold),
+        std::ptr::null_mut(),
+        Some(collect_stdout),
+        Some(collect_stderr),
+        &mut ffi_out as *mut FfiOut as *mut c_void,
+    );
+    assert_eq!(rc, 0);
+    let out_str = String::from_utf8(ffi_out.stdout).unwrap();
+    let err_str = String::from_utf8(ffi_out.stderr).unwrap();
+    assert!(out_str.contains("2, 0x41, 0x61,"));
+    assert_eq!(err_str, "1 case orbits, 0 multi-codepoint folds\n");
+}
+
+#[test]
+fn rad_tune_cli_candidates_and_stats() {
+    assert_eq!(
+        split_kernel_list("libr4d:libgeneric,,libref:"),
+        vec!["libr4d", "libgeneric", "libref"]
+    );
+
+    // Help and missing -m
+    let help = parse_tune_args(&["rad-tune".into(), "--help".into()], "/def").unwrap_err();
+    assert_eq!(help.0, 1);
+    assert_eq!(help.1, RAD_TUNE_USAGE);
+    assert_eq!(help.2, "");
+
+    let no_model = parse_tune_args(&["rad-tune".into()], "/def").unwrap_err();
+    assert_eq!(no_model.0, 2);
+    assert_eq!(no_model.1, RAD_TUNE_USAGE);
+
+    // Full flag coverage
+    let parsed = parse_tune_args(
+        &[
+            "rad-tune".into(),
+            "-m".into(),
+            "ling32.rad".into(),
+            "--home".into(),
+            "/opt/rad".into(),
+            "--kernels".into(),
+            "libr4d,libgeneric:libref".into(),
+            "--op".into(),
+            "moe_".into(),
+            "--machine".into(),
+            "gfx1201-x2".into(),
+            "--reps".into(),
+            "7".into(),
+            "--iters".into(),
+            "64".into(),
+            "--max-tok".into(),
+            "16384".into(),
+            "--max-seqs".into(),
+            "128".into(),
+            "--max-ctx".into(),
+            "65536".into(),
+            "--tp".into(),
+            "2".into(),
+            "--kv-cache-dtype".into(),
+            "i8".into(),
+            "--tp-wire".into(),
+            "wht6".into(),
+            "--tp-wire-min-kb".into(),
+            "256".into(),
+            "--num-speculative-tokens".into(),
+            "3".into(),
+            "--dry-run".into(),
+            "-v".into(),
+        ],
+        "/def",
+    )
+    .unwrap();
+    assert_eq!(parsed.model, "ling32.rad");
+    assert_eq!(parsed.home, "/opt/rad");
+    assert_eq!(parsed.kernels, vec!["libr4d", "libgeneric", "libref"]);
+    assert_eq!(parsed.op_filter, "moe_");
+    assert_eq!(parsed.machine, "gfx1201-x2");
+    assert_eq!(parsed.opts.reps, 7);
+    assert_eq!(parsed.opts.iters, 64);
+    assert_eq!(parsed.opts.max_tok, 16384);
+    assert_eq!(parsed.opts.max_seqs, 128);
+    assert_eq!(parsed.opts.max_ctx, 65536);
+    assert_eq!(parsed.opts.tp, 2);
+    assert_eq!(parsed.opts.kv_dtype, RAD_I8 as i32);
+    assert_eq!(parsed.opts.wire_lossy, 1);
+    assert_eq!(parsed.opts.wire_min_kb, 256);
+    assert_eq!(parsed.opts.spec, 3);
+    assert!(parsed.opts.dry);
+    assert!(parsed.opts.verbose);
+    assert!(parsed.opts.has_kernels);
+
+    // Defaults + auto speculative tokens + bf16 + exact
+    let defs = parse_tune_args(
+        &[
+            "rad-tune".into(),
+            "--model".into(),
+            "m.rad".into(),
+            "--kv-cache-dtype".into(),
+            "bf16".into(),
+            "--tp-wire".into(),
+            "exact".into(),
+            "--num-speculative-tokens".into(),
+            "auto".into(),
+            "--verbose".into(),
+        ],
+        "/def_home",
+    )
+    .unwrap();
+    assert_eq!(defs.home, "/def_home");
+    assert!(!defs.opts.has_kernels);
+    assert_eq!(defs.opts.reps, 5);
+    assert_eq!(defs.opts.iters, 32);
+    assert_eq!(defs.opts.max_tok, 8192);
+    assert_eq!(defs.opts.max_seqs, 256);
+    assert_eq!(defs.opts.max_ctx, 0);
+    assert_eq!(defs.opts.tp, 1);
+    assert_eq!(defs.opts.kv_dtype, 0);
+    assert_eq!(defs.opts.wire_lossy, 0);
+    assert_eq!(defs.opts.wire_min_kb, 128);
+    assert_eq!(defs.opts.spec, -1);
+    assert!(defs.opts.verbose);
+
+    // Error validations
+    assert!(parse_tune_args(&["rad-tune".into(), "--reps".into(), "0".into()], "/d").is_err());
+    assert!(parse_tune_args(&["rad-tune".into(), "--iters".into(), "abc".into()], "/d").is_err());
+    assert!(
+        parse_tune_args(&["rad-tune".into(), "--kv-cache-dtype".into(), "fp8".into()], "/d")
+            .is_err()
+    );
+    assert!(
+        parse_tune_args(&["rad-tune".into(), "--tp-wire".into(), "bad".into()], "/d").is_err()
+    );
+    assert!(parse_tune_args(&["rad-tune".into(), "--unknown".into()], "/d").is_err());
+    assert!(parse_tune_args(&["rad-tune".into(), "-m".into()], "/d").is_err());
+
+    // C FFI parse_args
+    let c_args = [
+        CString::new("rad-tune").unwrap(),
+        CString::new("-m").unwrap(),
+        CString::new("model.rad").unwrap(),
+        CString::new("--kernels").unwrap(),
+        CString::new("libr4d:libgeneric").unwrap(),
+        CString::new("--op").unwrap(),
+        CString::new("gemm").unwrap(),
+    ];
+    let c_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+    let def_home_c = CString::new("/var/rad").unwrap();
+    #[derive(Default)]
+    struct TuneFfiParsed {
+        model: String,
+        home: String,
+        kernels: Vec<String>,
+        op: String,
+        machine: String,
+    }
+    extern "C" fn on_s_model(ctx: *mut c_void, p: *const u8, n: usize) {
+        let s = unsafe { std::slice::from_raw_parts(p, n) };
+        unsafe { &mut *(ctx as *mut TuneFfiParsed) }.model =
+            String::from_utf8_lossy(s).into_owned();
+    }
+    extern "C" fn on_s_home(ctx: *mut c_void, p: *const u8, n: usize) {
+        let s = unsafe { std::slice::from_raw_parts(p, n) };
+        unsafe { &mut *(ctx as *mut TuneFfiParsed) }.home =
+            String::from_utf8_lossy(s).into_owned();
+    }
+    extern "C" fn on_s_kernel(ctx: *mut c_void, p: *const u8, n: usize) {
+        let s = unsafe { std::slice::from_raw_parts(p, n) };
+        unsafe { &mut *(ctx as *mut TuneFfiParsed) }
+            .kernels
+            .push(String::from_utf8_lossy(s).into_owned());
+    }
+    extern "C" fn on_s_op(ctx: *mut c_void, p: *const u8, n: usize) {
+        let s = unsafe { std::slice::from_raw_parts(p, n) };
+        unsafe { &mut *(ctx as *mut TuneFfiParsed) }.op = String::from_utf8_lossy(s).into_owned();
+    }
+    extern "C" fn on_s_machine(ctx: *mut c_void, p: *const u8, n: usize) {
+        let s = unsafe { std::slice::from_raw_parts(p, n) };
+        unsafe { &mut *(ctx as *mut TuneFfiParsed) }.machine =
+            String::from_utf8_lossy(s).into_owned();
+    }
+    let mut ffi_opts = RadRustTuneOpts::default();
+    let mut ffi_parsed = TuneFfiParsed::default();
+    let rc = rad_rust_tune_parse_args(
+        c_ptrs.len() as c_int,
+        c_ptrs.as_ptr(),
+        def_home_c.as_ptr(),
+        &mut ffi_opts,
+        Some(on_s_model),
+        Some(on_s_home),
+        Some(on_s_kernel),
+        Some(on_s_op),
+        Some(on_s_machine),
+        &mut ffi_parsed as *mut TuneFfiParsed as *mut c_void,
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(ffi_parsed.model, "model.rad");
+    assert_eq!(ffi_parsed.home, "/var/rad");
+    assert_eq!(ffi_parsed.kernels, vec!["libr4d", "libgeneric"]);
+    assert_eq!(ffi_parsed.op, "gemm");
+    assert!(ffi_opts.has_kernels);
+
+    // Cross-product candidate enumeration and default-at-index-0 ordering
+    let axes = vec![
+        TunableAxis { key: "bm".into(), values: vec![32, 64], deflt: 64 },
+        TunableAxis { key: "sk".into(), values: vec![1, 2, 4], deflt: 2 },
+    ];
+    let set = enumerate_candidates(&axes, |pt| pt[0] * pt[1] <= 128);
+    assert_eq!(set.space_size, 6);
+    assert!(set.has_defaults);
+    assert_eq!(set.candidates[0], vec![64, 2]);
+    assert_eq!(set.candidates.len(), 5); // (64, 4) = 256 pruned
+
+    // When defaults are pruned, has_defaults is false
+    let no_def = enumerate_candidates(&axes, |pt| pt[1] == 1);
+    assert!(!no_def.has_defaults);
+    assert_eq!(no_def.candidates, vec![vec![32, 1], vec![64, 1]]);
+
+    // Over-cap space (> 4096) returns empty with space_size recorded
+    let huge = vec![
+        TunableAxis { key: "a".into(), values: (0..65).collect(), deflt: 0 },
+        TunableAxis { key: "b".into(), values: (0..65).collect(), deflt: 0 },
+    ];
+    let huge_set = enumerate_candidates(&huge, |_| true);
+    assert_eq!(huge_set.space_size, 65 * 65);
+    assert!(huge_set.space_size > K_MAX_TUNE_CANDIDATES);
+    assert!(huge_set.candidates.is_empty());
+    assert!(!huge_set.has_defaults);
+
+    // C FFI candidate enumeration
+    let k_bm = CString::new("bm").unwrap();
+    let k_sk = CString::new("sk").unwrap();
+    let k_lim = CString::new("lim").unwrap();
+    let v_bm = [32i64, 64];
+    let v_sk = [1i64, 2, 4];
+    let tunables = [
+        RadTunable {
+            key: k_bm.as_ptr(),
+            values: v_bm.as_ptr(),
+            n_values: v_bm.len() as c_int,
+            deflt: 64,
+            doc: std::ptr::null(),
+        },
+        RadTunable {
+            key: k_sk.as_ptr(),
+            values: v_sk.as_ptr(),
+            n_values: v_sk.len() as c_int,
+            deflt: 2,
+            doc: std::ptr::null(),
+        },
+    ];
+    let geom = [RadParam {
+        key: k_lim.as_ptr(),
+        kind: RAD_P_INT as c_int,
+        ival: 128,
+        ihi: 0,
+        sval: std::ptr::null(),
+        dval: 0.0,
+    }];
+    extern "C" fn tune_valid_cb(
+        gp: *const RadParam,
+        ngp: c_int,
+        cp: *const RadParam,
+        ncp: c_int,
+    ) -> c_int {
+        let g_slice = unsafe { std::slice::from_raw_parts(gp, ngp as usize) };
+        let c_slice = unsafe { std::slice::from_raw_parts(cp, ncp as usize) };
+        let lim = params_get_i(g_slice, "lim").unwrap();
+        let bm = params_get_i(c_slice, "bm").unwrap();
+        let sk = params_get_i(c_slice, "sk").unwrap();
+        if bm * sk <= lim { 1 } else { 0 }
+    }
+    extern "C" fn collect_cand(ctx: *mut c_void, vals: *const i64, n_vals: usize) {
+        let out = unsafe { &mut *(ctx as *mut Vec<Vec<i64>>) };
+        let s = unsafe { std::slice::from_raw_parts(vals, n_vals) };
+        out.push(s.to_vec());
+    }
+    let mut ffi_cands: Vec<Vec<i64>> = Vec::new();
+    let mut space_sz = 0i64;
+    let mut has_def = false;
+    let count = rad_rust_tune_enumerate(
+        tunables.as_ptr(),
+        tunables.len() as c_int,
+        geom.as_ptr(),
+        geom.len() as c_int,
+        Some(tune_valid_cb),
+        &mut space_sz,
+        &mut has_def,
+        Some(collect_cand),
+        &mut ffi_cands as *mut Vec<Vec<i64>> as *mut c_void,
+    );
+    assert_eq!(count, 5);
+    assert_eq!(space_sz, 6);
+    assert!(has_def);
+    assert_eq!(ffi_cands[0], vec![64, 2]);
+
+    // Median & spread summary stats
+    let st_odd = compute_tune_stats(&[50.0, 10.0, 30.0, 20.0, 40.0]);
+    assert_eq!(st_odd.n, 5);
+    assert_eq!(st_odd.median_us, 30.0);
+    assert_eq!(st_odd.min_us, 10.0);
+    assert_eq!(st_odd.max_us, 50.0);
+    assert!((st_odd.spread_pct - (4000.0 / 30.0)).abs() < 1e-9);
+
+    let st_even = compute_tune_stats(&[40.0, 10.0, 30.0, 20.0]);
+    assert_eq!(st_even.median_us, 30.0); // sorted[4/2] = sorted[2] = 30.0
+
+    let st_empty = rad_rust_tune_stats(std::ptr::null(), 0);
+    assert_eq!(st_empty.n, 0);
+    assert_eq!(st_empty.median_us, 0.0);
+    assert_eq!(st_empty.spread_pct, 0.0);
+
+    let samples = [12.0, 10.0, 14.0];
+    let st_ffi = rad_rust_tune_stats(samples.as_ptr(), samples.len());
+    assert_eq!(st_ffi.n, 3);
+    assert_eq!(st_ffi.median_us, 12.0);
+    assert!((st_ffi.spread_pct - (400.0 / 12.0)).abs() < 1e-9);
 }

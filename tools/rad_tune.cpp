@@ -13,6 +13,7 @@
  */
 #include "kfixture.h"
 #include "opshapes.h"
+#include "tools_rust_ffi.h"
 #include "format/tunecache.h"
 
 #include "rad_device.h"
@@ -30,42 +31,25 @@ using namespace rad;
 
 namespace {
 
-void usage() {
-    std::printf(
-        "rad-tune -- benchmark each kernel's tunable space at this model's shapes, "
-        "on this machine\n"
-        "\n"
-        "usage: rad-tune -m <model.rad> [options]\n"
-        "\n"
-        "  -m, --model FILE   the .rad whose declared graph supplies the shapes\n"
-        "      --home DIR     $RADIANCE_HOME; the cache is written to <home>/tune/<machine>.tune\n"
-        "      --kernels A:B  the kernel libraries to load, first wins; default every "
-        "library found\n"
-        "      --op NAME      tune only ops whose name starts with NAME\n"
-        "      --machine KEY  override the machine key (for writing a cache for another box)\n"
-        "      --reps N       timing reps, median reported (default 5)\n"
-        "      --iters N      launches per rep (default 32). One launch is short enough that\n"
-        "                     launch overhead and clock ramp would otherwise dominate.\n"
-        "      --max-tok N    the max_tok declare is run at (default 8192)\n"
-        "      --max-seqs N   the max_seqs declare is run at (default 256)\n"
-        "      --max-ctx N    the max_ctx declare is run at (default the container's\n"
-        "                     n_ctx_train, else its model_max_length). A container with\n"
-        "                     neither declares at 0, which windowed-decode scratch refuses;\n"
-        "                     pass the served --max-model-len there.\n"
-        "      --tp N         tensor-parallel width to declare at (default 1). The shapes a\n"
-        "                     sharded deployment runs are not the shapes tp=1 runs.\n"
-        "      --kv-cache-dtype T  bf16 (default) or i8 -- attention bands are gated on it.\n"
-        "                     Declare what the served engine runs, or the tune rows will not\n"
-        "                     match the bands it selects.\n"
-        "      --tp-wire MODE exact (default) or wht6 -- selects the all-reduce family.\n"
-        "      --tp-wire-min-kb N  the message size from which the lossy wire is used.\n"
-        "      --num-speculative-tokens N|auto\n"
-        "                     draft depth to declare at (default auto: the container's "
-        "own). It puts\n"
-        "                     the drafter's kernels in the measured graph.\n"
-        "      --dry-run      list what would be measured and stop\n"
-        "  -v, --verbose      print every candidate, not just the winner\n"
-        "  -h, --help\n");
+struct TuneArgs {
+    std::string model, home, op_filter, machine;
+    std::vector<std::string> kernels;
+};
+
+void on_model_cb(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<TuneArgs*>(ctx)->model.assign(reinterpret_cast<const char*>(p), n);
+}
+void on_home_cb(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<TuneArgs*>(ctx)->home.assign(reinterpret_cast<const char*>(p), n);
+}
+void on_kernel_cb(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<TuneArgs*>(ctx)->kernels.emplace_back(reinterpret_cast<const char*>(p), n);
+}
+void on_op_cb(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<TuneArgs*>(ctx)->op_filter.assign(reinterpret_cast<const char*>(p), n);
+}
+void on_machine_cb(void* ctx, const uint8_t* p, size_t n) {
+    static_cast<TuneArgs*>(ctx)->machine.assign(reinterpret_cast<const char*>(p), n);
 }
 
 /* A device allocation that frees itself, because the timing path has several ways out. Neither
@@ -94,50 +78,33 @@ constexpr double kVariantTol = 1e-3;
  * The all-defaults point, the baseline an untuned install runs, is moved to index 0 and
  * `*has_defaults` set. It is absent only when tune_valid pruned it.
  */
-enum { kMaxCandidates = 4096 };
+struct TuneCandCollectCtx {
+    const RadKernelInfo* k = nullptr;
+    std::vector<std::vector<std::pair<std::string, int64_t>>>* out = nullptr;
+};
+
+void on_tune_cand_cb(void* ctx, const int64_t* vals, size_t n_vals) {
+    auto* c = static_cast<TuneCandCollectCtx*>(ctx);
+    std::vector<std::pair<std::string, int64_t>> pt(n_vals);
+    for (size_t i = 0; i < n_vals; ++i) {
+        pt[i].first  = c->k->tunables[i].key;
+        pt[i].second = vals[i];
+    }
+    c->out->push_back(std::move(pt));
+}
 
 static std::vector<std::vector<std::pair<std::string, int64_t>>>
 tune_candidates(const RadKernelInfo* k, const Geometry& g, int64_t* space_size,
                 bool* has_defaults) {
     std::vector<std::vector<std::pair<std::string, int64_t>>> out;
-    *has_defaults = false;
+    if (has_defaults) *has_defaults = false;
+    if (space_size) *space_size = 0;
     if (!k || k->n_tunables <= 0) return out;
 
-    int64_t total = 1;
-    for (int i = 0; i < k->n_tunables; ++i) total *= (int64_t)k->tunables[i].n_values;
-    if (space_size) *space_size = total;
-    if (total <= 0 || total > (int64_t)kMaxCandidates) return out;
-
-    std::vector<RadParam> cp((size_t)k->n_tunables);
-    std::vector<int> idx((size_t)k->n_tunables, 0);
-    std::vector<std::pair<std::string, int64_t>> point((size_t)k->n_tunables);
-
-    for (int64_t n = 0; n < total; ++n) {
-        int64_t rem = n;
-        for (int i = k->n_tunables - 1; i >= 0; --i) {
-            idx[(size_t)i] = (int)(rem % k->tunables[i].n_values);
-            rem /= k->tunables[i].n_values;
-        }
-        for (int i = 0; i < k->n_tunables; ++i) {
-            point[(size_t)i].first  = k->tunables[i].key;
-            point[(size_t)i].second = k->tunables[i].values[idx[(size_t)i]];
-            cp[(size_t)i].key  = k->tunables[i].key;
-            cp[(size_t)i].kind = RAD_P_INT;
-            cp[(size_t)i].ival = point[(size_t)i].second;
-        }
-        if (k->tune_valid &&
-            k->tune_valid(g.params(), g.n_params(), cp.data(), (int)cp.size()) != 1) continue;
-        out.push_back(point);
-    }
-
-    /* The loader requires each default to be one of its axis's values, so the all-defaults point
-     * is in the product unless tune_valid pruned it. */
-    for (size_t i = 0; i < out.size(); ++i) {
-        bool all_default = true;
-        for (int a = 0; a < k->n_tunables; ++a)
-            if (out[i][(size_t)a].second != k->tunables[a].deflt) { all_default = false; break; }
-        if (all_default) { std::swap(out[0], out[i]); *has_defaults = true; break; }
-    }
+    TuneCandCollectCtx cctx{ k, &out };
+    rad_rust_tune_enumerate(
+        k->tunables, k->n_tunables, g.params(), g.n_params(), k->tune_valid,
+        space_size, has_defaults, on_tune_cand_cb, &cctx);
     return out;
 }
 
@@ -324,11 +291,9 @@ double time_point(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g
         const auto t1 = std::chrono::steady_clock::now();
         us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / iters);
     }
-    std::sort(us.begin(), us.end());
-    if (spread_pct)
-        *spread_pct = us[us.size() / 2] > 0
-                    ? 100.0 * (us.back() - us.front()) / us[us.size() / 2] : 0.0;
-    return us[us.size() / 2];
+    const RadRustTuneStats st = rad_rust_tune_stats(us.data(), us.size());
+    if (spread_pct) *spread_pct = st.spread_pct;
+    return st.median_us;
 }
 
 }  /* namespace */
@@ -359,65 +324,33 @@ static long long tune_max_ctx(const RadModelMeta& meta, long long override_ctx,
 }
 
 int main(int argc, char** argv) {
-    std::string model, home = rad_home(), op_filter, machine;
-    std::vector<std::string> hierarchy = rad_hierarchy_from_env();
-    int      reps = 5, iters = 32;
-    int64_t  max_tok = 8192;
-    int64_t  max_seqs = 256;
-    int64_t  max_ctx = 0;               /* 0 = the container's own training context */
-    int      tp = 1, spec = -1;          /* -1 = the container's own drafter depth */
-    int      kv_dtype = RAD_DT_INVALID;  /* RAD_I8 = the engine's --kv-cache-dtype i8 */
-    int      wire_lossy = 0;             /* the engine's --tp-wire wht6 */
-    int64_t  wire_min_kb = 128;          /* the engine's --tp-wire-min-kb */
-    bool     dry = false, verbose = false;
+    TuneArgs parsed;
+    const std::string def_home = rad_home();
+    RadRustTuneOpts opts{};
+    const int prc = rad_rust_tune_parse_args(
+        argc, argv, def_home.c_str(), &opts,
+        on_model_cb, on_home_cb, on_kernel_cb, on_op_cb, on_machine_cb, &parsed);
+    if (prc == 1) return 0;
+    if (prc != 0) return prc;
 
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        auto next = [&](const char* w) { return rad_flag_value("rad-tune", argc, argv, &i, w); };
-        auto num = [&](const char* w, int64_t lo, int64_t hi) {
-            return rad_flag_int("rad-tune", w, next(w), lo, hi);
-        };
-        if (a == "-h" || a == "--help") { usage(); return 0; }
-        else if (a == "-m" || a == "--model") model = next("--model");
-        else if (a == "--home")    home = next("--home");
-        else if (a == "--kernels") hierarchy = rad_split_list(next("--kernels"));
-        else if (a == "--op")      op_filter = next("--op");
-        else if (a == "--machine") machine = next("--machine");
-        else if (a == "--reps")    reps = (int)num("--reps", 1, INT32_MAX);
-        else if (a == "--iters")   iters = (int)num("--iters", 1, INT32_MAX);
-        else if (a == "--max-tok") max_tok = num("--max-tok", 1, INT64_MAX);
-        else if (a == "--max-seqs") max_seqs = num("--max-seqs", 1, INT64_MAX);
-        else if (a == "--max-ctx") max_ctx = num("--max-ctx", 0, INT64_MAX);
-        else if (a == "--tp")      tp   = (int)num("--tp", 1, INT32_MAX);
-        else if (a == "--kv-cache-dtype") {
-            const char* v = next("--kv-cache-dtype");
-            if (!std::strcmp(v, "i8"))       kv_dtype = RAD_I8;
-            else if (!std::strcmp(v, "bf16")) kv_dtype = RAD_DT_INVALID;
-            else { std::fprintf(stderr, "rad-tune: --kv-cache-dtype: '%s' is not one of "
-                                "bf16, i8 (the tuner tunes the bands it declares; other "
-                                "encodings are the engine's)\n", v); return 2; }
-        }
-        else if (a == "--tp-wire") {
-            const char* v = next("--tp-wire");
-            if (!std::strcmp(v, "wht6"))        wire_lossy = 1;
-            else if (!std::strcmp(v, "exact"))  wire_lossy = 0;
-            else { std::fprintf(stderr, "rad-tune: --tp-wire: '%s' is not one of exact, wht6\n",
-                                v); return 2; }
-        }
-        else if (a == "--tp-wire-min-kb") wire_min_kb = num("--tp-wire-min-kb", 0, INT64_MAX);
-        else if (a == "--num-speculative-tokens") {
-            /* `auto` is the container's own depth, as the engine's flag of this name reads it. */
-            const char* v = next("--num-speculative-tokens");
-            spec = std::string(v) == "auto"
-                       ? -1 : (int)rad_flag_int("rad-tune", "--num-speculative-tokens", v, 0,
-                                                INT32_MAX);
-        }
-        else if (a == "--dry-run") dry = true;
-        else if (a == "-v" || a == "--verbose") verbose = true;
-        else { std::fprintf(stderr, "rad-tune: unrecognised argument '%s'. Try --help.\n",
-                            a.c_str()); return 2; }
-    }
-    if (model.empty()) { usage(); return 2; }
+    const std::string& model = parsed.model;
+    const std::string& home = parsed.home;
+    const std::string& op_filter = parsed.op_filter;
+    std::string machine = parsed.machine;
+    std::vector<std::string> hierarchy =
+        opts.has_kernels ? std::move(parsed.kernels) : rad_hierarchy_from_env();
+    const int     reps = opts.reps;
+    const int     iters = opts.iters;
+    const int64_t max_tok = opts.max_tok;
+    const int64_t max_seqs = opts.max_seqs;
+    const int64_t max_ctx = opts.max_ctx;
+    const int     tp = opts.tp;
+    const int     spec = opts.spec;
+    const int     kv_dtype = opts.kv_dtype;
+    const int     wire_lossy = opts.wire_lossy;
+    const int64_t wire_min_kb = opts.wire_min_kb;
+    const bool    dry = opts.dry;
+    const bool    verbose = opts.verbose;
 
     RadFile f;
     if (f.open(model.c_str()) < 0) return 1;

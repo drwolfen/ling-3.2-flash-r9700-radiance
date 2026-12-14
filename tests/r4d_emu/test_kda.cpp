@@ -10,6 +10,7 @@
 #include "rad_abi.h"
 #include "gen_plugin.h"
 #include "rad_plugin.h"
+#include "r4d_plugin.h"
 #include "emu_backend.h"
 #include "emu_test_util.h"
 #include "../plugin_loader.h"
@@ -268,5 +269,158 @@ int main() {
         }
     }
     std::printf("kda_update against libref: %d of %d within bounds\n", checks - fails, checks);
+
+    /* ---- r4d_kda.hip: r4d_rad_ple_conv_bf16 vs gen_rad_ple_conv_bf16 (vec8 + scalar, resid, warm, nacc, chain) ---- */
+    {
+        auto check_ple = [&](const char* label, int64_t M, int64_t n, bool with_resid, bool with_nacc, int chain) {
+            ++checks;
+            const int64_t W = 4, slots = 2, S = 6;
+            const std::vector<int32_t> cu = (M == 1) ? std::vector<int32_t>{ 0, 1 }
+                                                     : std::vector<int32_t>{ 0, 2, (int32_t)M };
+            const int64_t N = (int64_t)cu.size() - 1;
+            std::vector<int32_t> cidx(N), hini(N), nacc_v(N);
+            for (int64_t s = 0; s < N; ++s) { cidx[s] = (int32_t)(N - 1 - s); hini[s] = (s == 0 ? 1 : 0); nacc_v[s] = 2; }
+            std::vector<uint16_t> x((size_t)(M * n)), w((size_t)(n * W)), resid((size_t)(M * n));
+            std::vector<uint16_t> cs_ref((size_t)(slots * n * S)), cs_got;
+            for (auto& v : x) v = f2b(u(rng));
+            for (auto& v : w) v = f2b(0.5f * u(rng));
+            for (auto& v : resid) v = f2b(u(rng));
+            for (auto& v : cs_ref) v = f2b(u(rng));
+            cs_got = cs_ref;
+            std::vector<uint16_t> y_ref((size_t)(M * n), 0x7777), y_got((size_t)(M * n), 0x7777);
+            auto run_ple = [&](RadLaunchFn fn, std::vector<uint16_t>& cs, std::vector<uint16_t>& y, int ch) {
+                RadTensor t[9] = {
+                    tens(x.data(), RAD_BF16, { M, n }),
+                    tens(w.data(), RAD_BF16, { n, W }),
+                    tens(cs.data(), RAD_BF16, { slots, n, S }),
+                    tens(const_cast<int32_t*>(cu.data()), RAD_I32, { N + 1 }),
+                    with_resid ? tens(resid.data(), RAD_BF16, { M, n }) : RadTensor{},
+                    tens(cidx.data(), RAD_I32, { N }),
+                    tens(hini.data(), RAD_I32, { N }),
+                    with_nacc ? tens(nacc_v.data(), RAD_I32, { N }) : RadTensor{},
+                    tens(y.data(), RAD_BF16, { M, n }),
+                };
+                emu_test::Params P;
+                P.i("M", M); P.i("n", n); P.i("width", W); P.i("dilation", 1); P.str("dtype", "bf16");
+                if (ch) P.i("chain", 1);
+                RadArgs a{}; a.t = t; a.n_t = 9; a.p = P.p.data(); a.n_p = (int)P.p.size();
+                return fn(&a, nullptr);
+            };
+            const int rc0 = run_ple(gen_rad_ple_conv, cs_ref, y_ref, 0);
+            const int rc1 = run_ple(r4d_rad_ple_conv_bf16, cs_got, y_got, chain);
+            size_t bad = (rc0 != RAD_OK || rc1 != RAD_OK) ? 1 : 0;
+            for (size_t i = 0; !bad && i < y_ref.size(); ++i)
+                if (y_ref[i] != y_got[i]) ++bad;
+            for (size_t i = 0; !bad && i < cs_ref.size(); ++i)
+                if (cs_ref[i] != cs_got[i]) ++bad;
+            std::printf("ple_conv %-28s bad=%zu %s\n", label, bad, bad ? "FAIL" : "PASS");
+            if (bad) ++fails;
+        };
+        check_ple("vec8 no-resid prefill", 5, 64, false, false, 0);
+        check_ple("vec8 resid verify nacc chain", 4, 64, true, true, 1);
+        check_ple("vec8 decode M=1 chain", 1, 128, false, false, 1);
+        check_ple("scalar unaligned n=12", 5, 12, true, false, 0);
+    }
+
+    /* ---- r4d_kda.hip: r4d_rad_gdn_gated_rmsnorm & fused r4d_rad_gdn_gated_rmsnorm_had_quant_i8g ---- */
+    {
+        auto fwht128_host = [](float* v) {
+            for (int h = 1; h < 128; h <<= 1)
+                for (int i = 0; i < 128; i += 2 * h)
+                    for (int j = i; j < i + h; ++j) {
+                        const float a = v[j], b = v[j + h];
+                        v[j] = a + b;
+                        v[j + h] = a - b;
+                    }
+        };
+        for (const char* act : { "silu", "sigmoid" }) {
+            for (int64_t grp : { (int64_t)128, (int64_t)256 }) {
+                ++checks;
+                const int64_t M = 3, K = 512, ch = 128, nkb = K / grp;
+                const float eps = 1e-6f;
+                std::vector<uint16_t> x((size_t)(M * K)), z((size_t)(M * K)), o((size_t)(M * K), 0x7777);
+                std::vector<float> w((size_t)ch);
+                for (auto& v : x) v = f2b(u(rng));
+                for (auto& v : z) v = f2b(2.0f * u(rng));
+                for (auto& v : w) v = 0.5f + 0.5f * u(rng);
+
+                /* 1. Unfused r4d_rad_gdn_gated_rmsnorm */
+                RadTensor t0[4] = {
+                    tens(x.data(), RAD_BF16, { M, K / ch, ch }),
+                    tens(z.data(), RAD_BF16, { M, K / ch, ch }),
+                    tens(w.data(), RAD_F32, { ch }),
+                    tens(o.data(), RAD_BF16, { M, K / ch, ch }),
+                };
+                emu_test::Params P0;
+                P0.i("M", M * (K / ch)); P0.i("channels", ch); P0.f("eps", eps);
+                P0.str("act", act); P0.str("dtype", "bf16"); P0.i("chain", 1);
+                RadArgs a0{}; a0.t = t0; a0.n_t = 4; a0.p = P0.p.data(); a0.n_p = (int)P0.p.size();
+                const int rc0 = r4d_rad_gdn_gated_rmsnorm(&a0, nullptr);
+
+                /* 2. Reference FWHT128 + per-group int8 quant from bf16 `o` */
+                std::vector<int8_t> q_ref((size_t)(M * K), 0), q_got((size_t)(M * K), 0x55);
+                std::vector<float> s_ref((size_t)(M * nkb), 0.f), s_got((size_t)(M * nkb), -1.f);
+                const bool is_sig = !std::strcmp(act, "sigmoid");
+                size_t norm_bad = 0;
+                for (int64_t r = 0; r < M; ++r) {
+                    for (int64_t h = 0; h < K / ch; ++h) {
+                        double ss = 0.0;
+                        for (int64_t d = 0; d < ch; ++d) {
+                            const double xv = bf16_value(x[(size_t)(r * K + h * ch + d)]);
+                            ss += xv * xv;
+                        }
+                        const double inv = 1.0 / std::sqrt(ss / (double)ch + (double)eps);
+                        for (int64_t d = 0; d < ch; ++d) {
+                            const double xv = bf16_value(x[(size_t)(r * K + h * ch + d)]);
+                            const double zv = bf16_value(z[(size_t)(r * K + h * ch + d)]);
+                            const double sig = 1.0 / (1.0 + std::exp(-zv));
+                            const double ref_v = xv * inv * (double)w[(size_t)d] * (is_sig ? sig : zv * sig);
+                            const double got_v = bf16_value(o[(size_t)(r * K + h * ch + d)]);
+                            if (std::fabs(got_v - ref_v) > 2e-3 + 0.01 * std::fabs(ref_v)) ++norm_bad;
+                        }
+                    }
+                    for (int64_t kb = 0; kb < nkb; ++kb) {
+                        std::vector<float> buf((size_t)grp);
+                        for (int64_t d = 0; d < grp; ++d)
+                            buf[(size_t)d] = bf16_value(o[(size_t)(r * K + kb * grp + d)]);
+                        for (int64_t off = 0; off < grp; off += 128) fwht128_host(buf.data() + off);
+                        float mx = 0.f;
+                        for (int64_t d = 0; d < grp; ++d) mx = std::max(mx, std::fabs(buf[(size_t)d]));
+                        const float sc = mx > 0.f ? mx * (1.0f / 127.0f) : 1.0f;
+                        s_ref[(size_t)(r * nkb + kb)] = sc;
+                        const float inv_sc = 1.0f / sc;
+                        for (int64_t d = 0; d < grp; ++d) {
+                            const float c = std::min(127.f, std::max(-127.f, buf[(size_t)d] * inv_sc));
+                            q_ref[(size_t)(r * K + kb * grp + d)] = (int8_t)std::nearbyint(c);
+                        }
+                    }
+                }
+
+                /* 3. Fused r4d_rad_gdn_gated_rmsnorm_had_quant_i8g */
+                RadTensor t1[5] = {
+                    tens(x.data(), RAD_BF16, { M, K }),
+                    tens(z.data(), RAD_BF16, { M, K }),
+                    tens(w.data(), RAD_F32, { ch }),
+                    tens(q_got.data(), RAD_I8, { M, K }),
+                    tens(s_got.data(), RAD_F32, { M, nkb }),
+                };
+                emu_test::Params P1;
+                P1.i("M", M); P1.i("n", K); P1.i("channels", ch); P1.i("group", grp);
+                P1.f("eps", eps); P1.str("act", act); P1.str("dtype", "bf16"); P1.i("chain", 1);
+                RadArgs a1{}; a1.t = t1; a1.n_t = 5; a1.p = P1.p.data(); a1.n_p = (int)P1.p.size();
+                const int rc1 = r4d_rad_gdn_gated_rmsnorm_had_quant_i8g(&a1, nullptr);
+
+                size_t q_bad = 0, s_bad = 0;
+                for (size_t i = 0; i < q_ref.size(); ++i)
+                    if (std::abs((int)q_got[i] - (int)q_ref[i]) > 0) ++q_bad;
+                for (size_t i = 0; i < s_ref.size(); ++i)
+                    if (std::fabs(s_got[i] - s_ref[i]) > 1e-6f * (1.f + std::fabs(s_ref[i]))) ++s_bad;
+                const bool fail = (rc0 != RAD_OK || rc1 != RAD_OK || norm_bad || q_bad || s_bad);
+                std::printf("gdn_gated_rmsnorm_had_quant %-7s g=%lld norm_bad=%zu q_bad=%zu s_bad=%zu %s\n",
+                            act, (long long)grp, norm_bad, q_bad, s_bad, fail ? "FAIL" : "PASS");
+                if (fail) ++fails;
+            }
+        }
+    }
     return fails ? 1 : 0;
 }

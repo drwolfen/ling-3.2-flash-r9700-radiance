@@ -34,6 +34,9 @@ struct KdaState {
     };
     struct Wire {
         rad_buf qkv = 0, conv = 0, a = 0, beta = 0, gate = 0, out = 0;
+        /* Optional fused gated-rmsnorm + FWHT128 + int8 quant outputs (Ling-3.2 IQ8R KDA). */
+        rad_buf q8 = 0, s8 = 0;
+        int64_t g8 = 0;
     };
     Geom g{};
     Config c{};
@@ -41,7 +44,7 @@ struct KdaState {
     int layer = 0;
     rad_kvgroup state = 0, history = 0;
     rad_weight taps = 0, alog = 0, bias = 0, norm = 0;
-    rad_op op_conv = 0, op_verify = 0, op_prefill = 0, op_norm = 0;
+    rad_op op_conv = 0, op_verify = 0, op_prefill = 0, op_norm = 0, op_norm_q = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup st, rad_kvgroup cv,
                 const Config& cfg, const Wire& wire, const Src& src) {
@@ -100,13 +103,27 @@ struct KdaState {
             else
                 op_prefill = op;
         }
-        op_norm = rw(b,
-                     RAD_OP(b, "gdn_gated_rmsnorm",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", c.dim),
-                                       RAD_F64("eps", g.eps), RAD_STR("act", "sigmoid")),
-                            RAD_WEIGHTS(norm)),
-                     { w.out, w.gate }, { w.out });
-        return op_conv && op_verify && op_prefill && op_norm ? RAD_OK : RAD_E_INVAL;
+        op_norm_q = 0;
+        if (w.q8 && w.s8 && (w.g8 == 128 || w.g8 == 256) && (width % w.g8) == 0 &&
+            rad_op_declared(b, "gdn_gated_rmsnorm_had_quant_i8g")) {
+            op_norm_q = rw(b,
+                           RAD_OP(b, "gdn_gated_rmsnorm_had_quant_i8g",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", width),
+                                             RAD_INT("channels", c.dim), RAD_INT("group", w.g8),
+                                             RAD_F64("eps", g.eps), RAD_STR("act", "sigmoid"),
+                                             RAD_STR("dtype", "bf16")),
+                                  RAD_WEIGHTS(norm)),
+                           { w.out, w.gate }, { w.q8, w.s8 });
+        }
+        if (!op_norm_q) {
+            op_norm = rw(b,
+                         RAD_OP(b, "gdn_gated_rmsnorm",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", c.dim),
+                                           RAD_F64("eps", g.eps), RAD_STR("act", "sigmoid")),
+                                RAD_WEIGHTS(norm)),
+                         { w.out, w.gate }, { w.out });
+        }
+        return op_conv && op_verify && op_prefill && (op_norm_q || op_norm) ? RAD_OK : RAD_E_INVAL;
     }
     void step(RadCtx* ctx, const RadBatch* batch) const {
         const auto *st = kv_batch(batch, state), *cv = kv_batch(batch, history);
@@ -163,8 +180,13 @@ struct KdaState {
                             init, brows(w.out, rows));
             }
         }
-        RAD_ISSUE_N(ctx, op_norm, T, brows(w.out, T), brows(w.gate, T), RAD_W(norm),
-                    brows(w.out, T));
+        if (op_norm_q) {
+            RAD_ISSUE_N(ctx, op_norm_q, T, brows(w.out, T), brows(w.gate, T), RAD_W(norm),
+                        brows(w.q8, T), brows(w.s8, T));
+        } else {
+            RAD_ISSUE_N(ctx, op_norm, T, brows(w.out, T), brows(w.gate, T), RAD_W(norm),
+                        brows(w.out, T));
+        }
     }
 };
 
