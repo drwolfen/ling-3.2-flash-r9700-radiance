@@ -2,12 +2,16 @@
 """Deterministic 10-task verbosity & intelligence benchmark for Ling-3.2-Flash."""
 import argparse
 import base64
+import concurrent.futures
+import http.client
 import io
 import json
 import os
 import re
+import threading
 import time
-import urllib.request
+import urllib.error
+import urllib.parse
 
 import gi
 gi.require_version("Rsvg", "2.0")
@@ -136,6 +140,39 @@ def check_knights(content: str) -> bool:
     return ("both" in low and "lie" in low) or ("alice lies" in low and "bob lies" in low) or ("neither" in low)
 
 
+_thread_local = threading.local()
+
+
+def _get_conn(scheme: str, netloc: str, timeout: float = 600.0) -> http.client.HTTPConnection:
+    conns = getattr(_thread_local, "conns", None)
+    if conns is None:
+        conns = {}
+        _thread_local.conns = conns
+    key = (scheme, netloc)
+    conn = conns.get(key)
+    if conn is None:
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(netloc, timeout=timeout)
+        elif scheme == "http":
+            conn = http.client.HTTPConnection(netloc, timeout=timeout)
+        else:
+            raise ValueError(f"Unsupported URL scheme: {scheme!r}")
+        conns[key] = conn
+    return conn
+
+
+def _drop_conn(scheme: str, netloc: str) -> None:
+    conns = getattr(_thread_local, "conns", None)
+    if not conns:
+        return
+    conn = conns.pop((scheme, netloc), None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def call_chat(base: str, model: str, messages, system_prompt: str | None, extra: dict):
     msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + messages
     payload = {
@@ -145,15 +182,41 @@ def call_chat(base: str, model: str, messages, system_prompt: str | None, extra:
         "max_tokens": 4096,
         **extra,
     }
-    req = urllib.request.Request(
-        f"{base}/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    parsed = urllib.parse.urlsplit(base)
+    scheme = parsed.scheme or "http"
+    netloc = parsed.netloc
+    base_path = parsed.path.rstrip("/")
+    path = f"{base_path}/v1/chat/completions"
+    url = f"{base}/v1/chat/completions"
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    for attempt in range(2):
+        conn = _get_conn(scheme, netloc, timeout=600)
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            reason = resp.reason
+            resp_headers = resp.headers
+            will_close = resp.will_close
+            break
+        except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+            _drop_conn(scheme, netloc)
+            if attempt == 1:
+                raise
+        except Exception:
+            _drop_conn(scheme, netloc)
+            raise
+
+    if will_close:
+        _drop_conn(scheme, netloc)
+    if status < 200 or status >= 300:
+        raise urllib.error.HTTPError(url, status, reason, resp_headers, io.BytesIO(raw))
+
+    data = json.loads(raw.decode("utf-8"))
     dt = time.monotonic() - t0
     return data, dt
 
@@ -165,8 +228,11 @@ def main():
     ap.add_argument("--reasoning-effort", default=None)
     ap.add_argument("--thinking-budget", type=int, default=None)
     ap.add_argument("--system", default=None)
+    ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.concurrency < 1:
+        ap.error("--concurrency must be >= 1")
 
     extra = {"chat_template_kwargs": {"enable_thinking": True}}
     if args.reasoning_effort is not None:
@@ -175,6 +241,10 @@ def main():
         extra["thinking_token_budget"] = args.thinking_budget
 
     tasks = build_tasks()
+    resolved_tasks = [
+        (name, messages, check_knights if name == "logic_knights" else verifier)
+        for name, messages, verifier in tasks
+    ]
     results = []
     tot_comp = 0
     tot_reas = 0
@@ -182,38 +252,53 @@ def main():
     tot_dt = 0.0
     passed = 0
 
-    for name, messages, verifier in tasks:
-        if name == "logic_knights":
-            verifier = check_knights
-        res, dt = call_chat(args.base, args.model, messages, args.system, extra)
-        msg = res["choices"][0]["message"]
-        content = msg.get("content") or ""
-        reasoning = msg.get("reasoning_content") or ""
-        usage = res.get("usage") or {}
-        comp = int(usage.get("completion_tokens", 0))
-        details = usage.get("completion_tokens_details") or {}
-        reas = int(details.get("reasoning_tokens", 0))
-        if reas == 0 and reasoning:
-            reas = max(1, len(reasoning) // 4)
-        cont = max(0, comp - reas)
-        ok = bool(verifier(content))
-        passed += int(ok)
-        tot_comp += comp
-        tot_reas += reas
-        tot_cont += cont
-        tot_dt += dt
-        tgs = comp / dt if dt > 0 else 0.0
-        print(f"[{name:14s}] ok={ok!s:5s} comp={comp:4d} reas={reas:4d} cont={cont:3d} dt={dt:5.2f}s tgs={tgs:5.2f}", flush=True)
-        results.append({
-            "name": name,
-            "ok": ok,
-            "completion_tokens": comp,
-            "reasoning_tokens": reas,
-            "content_tokens": cont,
-            "dt_s": round(dt, 3),
-            "tg_s": round(tgs, 3),
-            "content_preview": content[:240],
-        })
+    executor = None
+    try:
+        if args.concurrency == 1:
+            pairs = (
+                (task, call_chat(args.base, args.model, task[1], args.system, extra))
+                for task in resolved_tasks
+            )
+        else:
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency)
+            futures = [
+                executor.submit(call_chat, args.base, args.model, messages, args.system, extra)
+                for _, messages, _ in resolved_tasks
+            ]
+            pairs = ((task, fut.result()) for task, fut in zip(resolved_tasks, futures))
+
+        for (name, _, verifier), (res, dt) in pairs:
+            msg = res["choices"][0]["message"]
+            content = msg.get("content") or ""
+            reasoning = msg.get("reasoning_content") or ""
+            usage = res.get("usage") or {}
+            comp = int(usage.get("completion_tokens", 0))
+            details = usage.get("completion_tokens_details") or {}
+            reas = int(details.get("reasoning_tokens", 0))
+            if reas == 0 and reasoning:
+                reas = max(1, len(reasoning) // 4)
+            cont = max(0, comp - reas)
+            ok = bool(verifier(content))
+            passed += int(ok)
+            tot_comp += comp
+            tot_reas += reas
+            tot_cont += cont
+            tot_dt += dt
+            tgs = comp / dt if dt > 0 else 0.0
+            print(f"[{name:14s}] ok={ok!s:5s} comp={comp:4d} reas={reas:4d} cont={cont:3d} dt={dt:5.2f}s tgs={tgs:5.2f}", flush=True)
+            results.append({
+                "name": name,
+                "ok": ok,
+                "completion_tokens": comp,
+                "reasoning_tokens": reas,
+                "content_tokens": cont,
+                "dt_s": round(dt, 3),
+                "tg_s": round(tgs, 3),
+                "content_preview": content[:240],
+            })
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
 
     summary = {
         "passed": passed,
@@ -231,7 +316,9 @@ def main():
         },
         "tasks": results,
     }
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    out_dir = os.path.dirname(args.out)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     print(f"SUMMARY: {passed}/{len(tasks)} passed | comp={tot_comp} (reas={tot_reas}, cont={tot_cont}) | {summary['overall_tg_s']} tok/s | saved {args.out}")

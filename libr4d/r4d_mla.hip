@@ -206,8 +206,38 @@ __device__ __forceinline__ float f16_bits_to_f32(const uint8_t* p) {
     const uint16_t bits = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
     return (float)__builtin_bit_cast(_Float16, bits);
 }
+/* Load the packed (k_scale, v_scale) f16 pair at row + 576 in one 32-bit load when 4-byte
+ * aligned (always true for 580-byte i8 MLA rows). */
+__device__ __forceinline__ void f16_scale_pair(const uint8_t* sp, float& ks, float& vs) {
+    if (!((uintptr_t)sp & 3u)) {
+        const uint32_t sb = *(const uint32_t*)sp;
+        ks = (float)__builtin_bit_cast(_Float16, (uint16_t)(sb & 0xffffu));
+        vs = (float)__builtin_bit_cast(_Float16, (uint16_t)(sb >> 16));
+    } else {
+        ks = f16_bits_to_f32(sp);
+        vs = f16_bits_to_f32(sp + 2);
+    }
+}
 __device__ __forceinline__ void load_latent_i8(const int8_t* p, float scale, float (&v)[16]) {
-    if (!((uintptr_t)p & 3u)) {
+    const uintptr_t addr = (uintptr_t)p;
+    if (!(addr & 15u)) {
+        const uint4 a = *(const uint4*)p;
+        const uint32_t w[4] = { a.x, a.y, a.z, a.w };
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) v[4 * k + b] = (float)(int8_t)(w[k] >> (8 * b)) * scale;
+        }
+    } else if (!(addr & 7u)) {
+        const uint2 a0 = *(const uint2*)p;
+        const uint2 a1 = *(const uint2*)(p + 8);
+        const uint32_t w[4] = { a0.x, a0.y, a1.x, a1.y };
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) v[4 * k + b] = (float)(int8_t)(w[k] >> (8 * b)) * scale;
+        }
+    } else if (!(addr & 3u)) {
         const uint32_t* w = (const uint32_t*)p;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -283,13 +313,22 @@ void attend(const uint16_t* q, const uint16_t* qrot, const K* kv,
         if constexpr (std::is_same_v<K, int8_t>) {
             constexpr int kRope = Paged ? RD : 0;
             constexpr int kHalf = (D + kRope) / 2;
-            const uint8_t* sp = (const uint8_t*)(row + D + kRope);
-            const float ks = f16_bits_to_f32(sp);
-            const float vs = f16_bits_to_f32(sp + 2);
+            float ks, vs;
+            f16_scale_pair((const uint8_t*)(row + D + kRope), ks, vs);
             load_latent_i8(row + lane * 16, (lane * 16 < kHalf) ? ks : vs, key);
-            if constexpr (Paged)
-                score = rq0 * ((float)row[D + lane * 2] * vs) +
-                        rq1 * ((float)row[D + lane * 2 + 1] * vs);
+            if constexpr (Paged) {
+                const int8_t* rp = row + D + lane * 2;
+                int8_t r0, r1;
+                if (!((uintptr_t)rp & 1u)) {
+                    const uint16_t rw = *(const uint16_t*)rp;
+                    r0 = (int8_t)(rw & 0xffu);
+                    r1 = (int8_t)(rw >> 8);
+                } else {
+                    r0 = rp[0];
+                    r1 = rp[1];
+                }
+                score = rq0 * ((float)r0 * vs) + rq1 * ((float)r1 * vs);
+            }
         } else {
             load_latent(row + lane * 16, key);
             if constexpr (Paged)
@@ -465,10 +504,10 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
                                                          const uint16_t* gate, uint16_t* out,
                                                          PagedMeta m) {
     __shared__ __align__(16) uint16_t query[16 * 520], rope[16 * 72], keys[16 * 584],
-        prob_hi[16 * 24], prob_lo[16 * 24];
+        keys_t[512 * 16], prob_hi[16 * 24], prob_lo[16 * 24];
     __shared__ float score[16 * 16], maximum[16], denominator[16], alpha[16], kscale[16],
         vscale[16];
-    __shared__ int live[16], seq_of[16], pass_seq[16], passes;
+    __shared__ int live[16], seq_of[16], pass_seq[16], passes, contig_page;
     __shared__ long source[16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int t0 = blockIdx.x * 16, head = blockIdx.y;
@@ -529,48 +568,103 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
                                   : -1;
                 if constexpr (std::is_same_v<K, int8_t>) {
                     float ks = 0.0f, vs = 0.0f;
-                    if (source[tid] >= 0) {
-                        const uint8_t* sp = (const uint8_t*)(kv + source[tid] + D + RD);
-                        ks = f16_bits_to_f32(sp);
-                        vs = f16_bits_to_f32(sp + 2);
-                    }
+                    if (source[tid] >= 0)
+                        f16_scale_pair((const uint8_t*)(kv + source[tid] + D + RD), ks, vs);
                     kscale[tid] = ks;
                     vscale[tid] = vs;
                 }
             }
             __syncthreads();
-            /* Unconditional loads (an absent row reads row 0 and is zeroed after) so all nine
-             * are in flight before the first wait. */
-            if constexpr (WIDE) {
-                uint4 part[9];
-#pragma unroll
-                for (int j = 0; j < 9; ++j) {
-                    const int flat = tid + j * 128;
-                    const long at = source[flat / 72];
-                    part[j] = load8(kv + (at >= 0 ? at : 0) + (flat % 72) * 8);
-                    if (at < 0) part[j] = make_uint4(0, 0, 0, 0);
+            if constexpr (std::is_same_v<K, int8_t>) {
+                if (!tid) {
+                    int ok = (m.bs == 16 && m.kt == 580 && source[0] >= 0 &&
+                              !((uintptr_t)(kv + source[0]) & 15u))
+                                 ? 1
+                                 : 0;
+                    if (ok) {
+                        const long s0 = source[0];
+                        for (int r = 1; r < 16; ++r)
+                            if (source[r] != s0 + (long)r * 580) { ok = 0; break; }
+                    }
+                    contig_page = ok;
                 }
+                __syncthreads();
+            }
+            /* Unconditional loads (an absent row reads row 0 and is zeroed after) in bounded
+             * 3-load batches so loads overlap without blowing the VGPR budget. */
+            if constexpr (WIDE) {
 #pragma unroll
-                for (int j = 0; j < 9; ++j) {
-                    const int flat = tid + j * 128;
-                    *(uint4*)(keys + (flat / 72) * 584 + (flat % 72) * 8) = part[j];
+                for (int b0 = 0; b0 < 9; b0 += 3) {
+                    uint4 part[3];
+#pragma unroll
+                    for (int k = 0; k < 3; ++k) {
+                        const int flat = tid + (b0 + k) * 128;
+                        const long at = source[flat / 72];
+                        part[k] = load8(kv + (at >= 0 ? at : 0) + (flat % 72) * 8);
+                        if (at < 0) part[k] = make_uint4(0, 0, 0, 0);
+                    }
+#pragma unroll
+                    for (int k = 0; k < 3; ++k) {
+                        const int flat = tid + (b0 + k) * 128;
+                        *(uint4*)(keys + (flat / 72) * 584 + (flat % 72) * 8) = part[k];
+                    }
                 }
             } else if constexpr (std::is_same_v<K, int8_t>) {
-                if (!((uintptr_t)kv & 3u) && !(m.kp & 3) && !(m.kt & 3)) {
+                if (contig_page) {
+                    /* Fast path: a full 16-token i8 page is 9,280 B = 580 x 16 B (64B-aligned).
+                     * Stage all 580 uint4s into keys_t (free until the V-transpose below) with
+                     * 5 coalesced global_load_b128 per thread, then dequantize from LDS. */
+                    const uint4* const pg = (const uint4*)(kv + source[0]);
+                    uint4* const raw4 = (uint4*)keys_t;
+#pragma unroll
+                    for (int k = 0; k < 5; ++k) {
+                        const int idx = tid + k * 128;
+                        if (idx < 580) raw4[idx] = pg[idx];
+                    }
+                    __syncthreads();
+                    const uint8_t* const raw = (const uint8_t*)keys_t;
                     for (int j = tid; j < 16 * 144; j += 128) {
                         const int token = j / 144, col = (j % 144) * 4;
-                        const long at = source[token];
-                        uint32_t lo = 0, hi = 0;
-                        if (at >= 0) {
-                            const uint32_t w = *(const uint32_t*)(kv + at + col);
-                            const float s = (col < (D + RD) / 2) ? kscale[token] : vscale[token];
-                            lo = bf16x2_rne((float)(int8_t)(w & 0xffu) * s,
-                                            (float)(int8_t)((w >> 8) & 0xffu) * s);
-                            hi = bf16x2_rne((float)(int8_t)((w >> 16) & 0xffu) * s,
-                                            (float)(int8_t)(w >> 24) * s);
-                        }
+                        const uint32_t w = *(const uint32_t*)(raw + token * 580 + col);
+                        const float s = (col < (D + RD) / 2) ? kscale[token] : vscale[token];
+                        const uint32_t lo = bf16x2_rne((float)(int8_t)(w & 0xffu) * s,
+                                                       (float)(int8_t)((w >> 8) & 0xffu) * s);
+                        const uint32_t hi = bf16x2_rne((float)(int8_t)((w >> 16) & 0xffu) * s,
+                                                       (float)(int8_t)(w >> 24) * s);
                         *(uint32_t*)(keys + token * 584 + col) = lo;
                         *(uint32_t*)(keys + token * 584 + col + 2) = hi;
+                    }
+                } else if (!((uintptr_t)kv & 3u) && !(m.kp & 3) && !(m.kt & 3)) {
+                    /* Unconditional in-flight 32-bit loads in 3-load batches (zero branch
+                     * serialization, bounded VGPR footprint). */
+                    for (int b0 = 0; b0 < 18; b0 += 3) {
+                        uint32_t ws[3];
+#pragma unroll
+                        for (int k = 0; k < 3; ++k) {
+                            const int j = tid + (b0 + k) * 128;
+                            const int token = j / 144, col = (j % 144) * 4;
+                            const long at = source[token];
+                            ws[k] = *(const uint32_t*)(kv + (at >= 0 ? at : 0) + col);
+                            if (at < 0) ws[k] = 0u;
+                        }
+#pragma unroll
+                        for (int k = 0; k < 3; ++k) {
+                            const int j = tid + (b0 + k) * 128;
+                            const int token = j / 144, col = (j % 144) * 4;
+                            const long at = source[token];
+                            uint32_t lo = 0, hi = 0;
+                            if (at >= 0) {
+                                const uint32_t w = ws[k];
+                                const float s =
+                                    (col < (D + RD) / 2) ? kscale[token] : vscale[token];
+                                lo = bf16x2_rne((float)(int8_t)(w & 0xffu) * s,
+                                                (float)(int8_t)((w >> 8) & 0xffu) * s);
+                                hi = bf16x2_rne((float)(int8_t)((w >> 16) & 0xffu) * s,
+                                                (float)(int8_t)(w >> 24) * s);
+                            }
+                            *(uint32_t*)(keys + token * 584 + col) = lo;
+                            *(uint32_t*)(keys + token * 584 + col + 2) = hi;
+                        }
                     }
                 } else {
                     for (int j = tid; j < 16 * 576; j += 128) {
@@ -623,26 +717,17 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
                 denominator[tid] = den;
                 alpha[tid] = a;
             }
-            // Read before the in-place transpose overwrites keys. Query remains resident.
-            uint16_t held[64];
-#pragma unroll
-            for (int j = 0; j < 64; ++j) {
-                const int flat = tid + j * 128;
-                held[j] = keys[(flat / 512) * 584 + flat % 512];
-            }
-            __syncthreads();
-#pragma unroll
-            for (int j = 0; j < 64; ++j) {
-                const int flat = tid + j * 128;
-                keys[(flat % 512) * 16 + flat / 512] = held[j];
-            }
+            // Transpose keys [16, 512] -> keys_t [512, 16] directly in LDS (eliminates the
+            // 64-element VGPR held[] array that caused 256-VGPR / 116B scratch spills).
+            for (int flat = tid; flat < 16 * 512; flat += 128)
+                keys_t[(flat % 512) * 16 + flat / 512] = keys[(flat / 512) * 584 + flat % 512];
             __syncthreads();
             const auto hi = frag(prob_hi, 24, 0, 0, lane), lo = frag(prob_lo, 24, 0, 0, lane);
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) value[nt][j] *= alpha[(lane >> 4) * 8 + j];
-                const auto v = frag(keys, 16, wave * 128 + nt * 16, 0, lane);
+                const auto v = frag(keys_t, 16, wave * 128 + nt * 16, 0, lane);
                 value[nt] = mma(hi, v, value[nt]);
                 value[nt] = mma(lo, v, value[nt]);
             }
@@ -809,7 +894,15 @@ __device__ __forceinline__ v8s expand_ld8_kv(const uint8_t* p) {
 
 __device__ __forceinline__ v8s expand_ld8_kv_i8(const int8_t* p, float scale) {
     v8s v;
-    if (!((uintptr_t)p & 3u)) {
+    const uintptr_t addr = (uintptr_t)p;
+    if (!(addr & 7u)) {
+        const uint2 q = *(const uint2*)p;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            v[b] = (short)f32_to_bf16((float)(int8_t)(q.x >> (8 * b)) * scale);
+            v[4 + b] = (short)f32_to_bf16((float)(int8_t)(q.y >> (8 * b)) * scale);
+        }
+    } else if (!(addr & 3u)) {
         const uint32_t w0 = *(const uint32_t*)p;
         const uint32_t w1 = *(const uint32_t*)(p + 4);
 #pragma unroll
@@ -1033,11 +1126,8 @@ __global__ __launch_bounds__(256) void expand_kv_wmma(const K* __restrict__ kv,
         }
         if constexpr (std::is_same_v<K, int8_t>) {
             float ks = 0.0f, vs = 0.0f;
-            if (sm.xptr[tid]) {
-                const uint8_t* sp = (const uint8_t*)(sm.xptr[tid] + D + RD);
-                ks = f16_bits_to_f32(sp);
-                vs = f16_bits_to_f32(sp + 2);
-            }
+            if (sm.xptr[tid])
+                f16_scale_pair((const uint8_t*)(sm.xptr[tid] + D + RD), ks, vs);
             sm.ks[tid] = ks;
             sm.vs[tid] = vs;
         }

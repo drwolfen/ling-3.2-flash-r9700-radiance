@@ -2,6 +2,35 @@
 
 All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` + `v2.7–v2.9` upstream ports & [Affinity](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) optimizations, tuned for dual AMD Radeon AI PRO R9700 `gfx1201` + dual Xeon AVX-512 hosts serving **OpenUncensored/Ling-3.2-flash-Uncensored**).
 
+## [v3.0.0] - 2026-12-13
+
+### Holistic R9700 + Dual-NUMA AVX-512BW Optimization (`docs/pass3-holistic-retrospective-v3.md`, `docs/benchmarks-v3.0.0.md`)
+- **Dual-NUMA Host Pool + `2 MiB` THP + AVX-512BW `CPU-TAIL` (`core/device/aql.cpp`, `core/runtime/cputail.cpp`, `core/place/mover.cpp`):**
+  - Enabled Dual-NUMA host pool splitting (`RADIANCE_DUAL_NUMA_POOL=1`) with `2 MiB` Transparent HugePages (`MADV_HUGEPAGE`) and adaptive `32 GiB` KFD lock window, eliminating single-socket NUMA-0 saturation and the `36 GiB` KFD lock cliff (cold boot cut `143s -> 88–96s`).
+  - Implemented `AVX-512BW` (no AVX-512 VNNI required on Skylake-SP) `w4nl64` and `i8` routed-expert GEMV/GEMM kernels inside `CPU-TAIL` (`RADIANCE_CPU_TAIL=1`, Pass-2 tuned `RADIANCE_CPU_TAIL_THREADS=22` sustaining `136.4–138.8 GB/s` across 12 DDR4 channels at `469–493 us/layer`, `0` merge timeouts) + fixed `Mover::host_pool_ranges()` reporting.
+  - Lifted single-stream decode **`3.47x`** (`10.44 -> 36.20 tok/s` median, **`39.99 tok/s`** peak), `c=2` aggregate **`2.73x`** (`10.73 -> 29.33 tok/s`), and `10/10` IQ average **`2.88x`** (`10.86 -> 31.34 tok/s`, `39.55 tok/s` peak).
+- **GPU Graph Fusion & `32`-Token Decode Arena Lending (`arch/bailing_hybrid/bailing_hybrid.cpp`, `libr4d/r4d_fused_quant.hip`, `libref/ref_quant.cpp`, `core/engine_bringup.cpp`):**
+  - Added native `act="silu_step"` (`ACT == 4`) to `gated_had_quant_i8g`, enabled `LayerFold` + `ar_rmsnorm_had_quant_i8g` across all 72 trunk layers (`add` ops cut `146 -> 3`), fused `LingMla` `q_a_norm` via `NormQuantPair`, hoisted `shared_one` into a single `fill` per pass (`69 -> 1`), and enabled `RAD_CHAIN_ALWAYS`.
+  - Added `32`-token decode arena probe + `shrink_decomp` (`shape[0] = 1` when `max_tok < 64`), shrinking decode arena from **`739.02 -> 138.94 MiB/card`** and lending **`7.03 GiB` (`1,862` slots/card)** back to the VRAM expert slab (`5,365` total decode resident slots/card including `740` KV-lent slots).
+- **Native RDNA4 KDA Kernel & Multi-Output IQ8R GEMM (`libr4d/r4d_kda.hip`, `libr4d/r4d_gemm_i8a8.hip`, `libr4d/r4d_rows.cpp`):**
+  - Implemented native `libr4d/r4d_kda.hip` (`kda_update_k128_v128_bf16`) with Wave32 DPP reductions, non-temporal `128x128` state loads/stores (preserving `64 MiB` MALL for active VRAM experts), and `r4dchain` AQL chaining (`0 B` scratch spills, `0 B` LDS, `46–95` VGPRs), promoting all `126` KDA bands out of `libgeneric` (`libgeneric` cut `568 -> 425`, `-25.2%`).
+  - Added `gemm_iq8r_multi_m16` (`group=256`) fusing `LingKda::op_qfg` (`{qkv, forget, gate}`) and `LingMla::op_qb` (`{q_rope, q_nope}`) at `T <= 16` (`-136` GEMM launches/pass; total trunk decode pass dispatches cut `~2,191 -> 1,762`, `-19.6%`).
+- **Zero-Spill `r4d_mla.hip`, `128`-Bit Coalesced `i8` Page Path, Prefill Acceleration & Upstream `v2.9` Ports (`libr4d/r4d_mla.hip`, `libgeneric/gen_model_kv_rope.hip`, `libquant/lq_{tcq,ggml}_gpu.hip`, `libr4d/r4d_gemm_{iqr,mxfp4a8_tiled,w4a8_prefill}.hip`):**
+  - Eliminated `attend_paged_tile<false, int8_t>`'s `uint16_t held[64]` register spill (`256` VGPRs / `116 B` spill -> **`146` VGPRs / `0 B` spill**) using `16 KiB` LDS `keys_t`, single `32`-bit aligned `f16_scale_pair` `(ks, vs)` load/store, and a zero-ABI-break `128`-bit coalesced `9,280 B` (`580 x uint4`, `64 B`-aligned) page fast path -> **`130.1K` decode jumped `11.05x` (`0.75 -> 8.29 tok/s`)**.
+  - Unclamped `8,192`-token prefill chunks (`checkpoint-interval: 8192`, `prefill-tail-snapshot: off`) + `tp-wire: wht6` (`exact_rows = 15` keeps decode bit-exact `bf16` while compressing prefill TP2 all-reduce `2.67x`) -> **`2.0x–2.45x` faster true 0%-cached cold prefill** (`698.4 tok/s` at 19.6K, `659.2 tok/s` at 33.9K, `609.0 tok/s` at 67.7K, `472.1 tok/s` at 130.1K; `12/12` cold & warm NIAH PASS; `4.33–5.12 s` warm TTFT).
+  - Ported upstream `v2.7–v2.9` fixes: `hip_submit_mu()` multi-GPU deadlock fix in `lq_tcq_gpu.hip`/`lq_ggml_gpu.hip`, `r4d_gemm_iqr.hip` chain flag, and 64-bit `size_t` byte offsets in `r4d_gemm_mxfp4a8_tiled.hip` & `r4d_gemm_w4a8_prefill.hip`.
+- **Rust CLI Port, Multi-Threaded Host Caches & Python Concurrency (`crates/rad-tools/src/rad_schemas.rs`, `crates/rad-sched/src/suffix.rs`, `core/server/adapters.h`, `core/runtime/issue.cpp`, `scripts/`):**
+  - Ported the last pure-C++ CLI checker (`tools/rad_schemas.cpp`) into Rust (`crates/rad-tools/src/rad_schemas.rs`, linked via `rad_simd` without `rad_core`, 4 unit tests).
+  - Added `DigitVocabTable` + stride-1 arithmetic progression predictor (`RADIANCE_SAM_PROGRESSION=1`) in `crates/rad-sched/src/suffix.rs`, multi-threaded `TokenizerBridge::prewarm_token_caches()` (`O(1)` lock-free SSE detokenization lookup) in `core/server/adapters.h`, and `t.pend` back-dedup in `core/runtime/issue.cpp`.
+  - Upgraded `scripts/bench_verbosity_iq.py` (thread-local persistent `http.client` keep-alive + `--concurrency N`) and `scripts/expert_stats_report.py` (single-sort `analyze_counts` + `ThreadPoolExecutor` `--workers`), and fixed `scratch/bench_ling32.py` byte-0 nonce so `cold_cached_tokens == 0` is strictly enforced.
+  - Baked `RADIANCE_DUAL_NUMA_POOL=1`, `RADIANCE_CPU_TAIL=1`, `RADIANCE_CPU_TAIL_THREADS=22`, and `RADIANCE_SAM_PROGRESSION=1` into `Dockerfile` `ENV`.
+
+### Verified
+- `cargo test --offline --workspace` (`0` failures across all 15 crates), `audit_cpu_isa.py build-hip` (`0` violations across 7 binaries + `librad_rust.a`), `llvm-readelf --notes` (`0` scratch spills on `r4d_kda.hip.o` & `r4d_mla.hip.o`), `cputail_test` (`13/13`), `ops_doc` PASS, `bailing_hybrid_arch_test` (`15/15`, `9,741` checks), `rad-schemas libr4d.so libgeneric.so` (`12` shared, `0` conflicts).
+- `verify_ling32_gpu.py` `9/9`, `bench_verbosity_iq.py --reasoning-effort low` **`10/10` (`30.84–31.34 tok/s`, peak `39.55 tok/s`)**, `ab_decode` **`36.20 tok/s` median / `39.99 tok/s` peak**, `bench_step3a.json` **`12/12` true 0%-cached cold & warm NIAH through `130,106` tok** (`472–698 tok/s` cold prefill, `8.29 tok/s` 130.1K decode, junction `51–58°C`), and **Terminal-Bench Core (`ling32_tb13_v300`): `8/13` (`61.54%`, `write-compressor` flipped `FAIL -> PASS`, tying `Qwen3.8-Next` `8/13` and beating `DeepSeek-V4.1-Flash-1017` `5/13` in `2h20m` at `21–36.7 tok/s` live multi-turn decode)**.
+
+---
+
 ## [v2.1.0] - 2026-12-13
 
 ### Pass 2 Retrospective & Fixes (`docs/pass2-retrospective-v2.md`)

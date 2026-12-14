@@ -58,11 +58,15 @@ constexpr int kCtMaxPools = 4;
 constexpr int kCtMaxLayers = 128;
 /* The largest layer the merge's on-card fallback serves (its LDS tile); ct_post engages only
  * layers within it, so a timeout always has the fallback. */
-constexpr int kCtFbEmbd = 2560;
-constexpr int kCtFbFf   = 384;
+constexpr int kCtFbEmbd = 4096;
+constexpr int kCtFbFf   = 640;
+
+/* Supported CPU-tail weight formats. */
+constexpr int kCtFmtI8     = 0; /* row-major i8 codes + bf16[1x128] scales */
+constexpr int kCtFmtW4nl64 = 1; /* r4d.moew4nh64.w nibbles + fp8_e4m3[1x64] scales */
 
 struct CtJob {
-    uint64_t gu, gus, dn, dns;      /* host addresses: codes [N, K] int8, scales [N, K/128] bf16 */
+    uint64_t gu, gus, dn, dns;      /* host addresses: codes and scales */
     int32_t  cls, row0, n, pad;     /* parity class; first `edn` row; rows */
 };
 /* The mailbox, pinned host memory; ct_post writes everything, then `seq`. */
@@ -70,8 +74,10 @@ struct CtBox {
     CtJob    jobs[kCtMaxJobs];
     int32_t  slot[kCtMaxSlots];     /* by edn row: the flat (token * top_k + j) slot */
     int32_t  n_jobs, rows, top_k, layer;
-    int32_t  n_embd, a_group, check, pad;
-    int32_t  wq0, wq1, wmax, pad3;
+    int32_t  n_embd, a_group, check, fmt;
+    int32_t  wq0, wq1, wmax, swiglu_step;
+    float    swiglu_limit;
+    int32_t  pad4[3];
     alignas(64) int8_t aq[kCtMaxRows * kCtMaxEmbd];
     alignas(64) float  as[kCtMaxRows * kCtMaxEmbd / 128];
     alignas(64) uint32_t seq;
@@ -154,7 +160,7 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
                                   const float* as, int rows, int n_embd, int n_as, int top_k,
                                   int cap, int check, rad::CtBox* box, const uint32_t* done,
                                   rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
-                                  void* stream);
+                                  int fmt, int swiglu_step, float swiglu_limit, void* stream);
 extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint16_t* plane,
                                    uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,
                                    const rad::CtBox* box, float* fb, unsigned long long limit,

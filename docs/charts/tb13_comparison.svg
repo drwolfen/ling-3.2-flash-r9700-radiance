@@ -1,30 +1,63 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410" font-family="ui-sans-serif, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
-  <rect width="960" height="410" rx="12" fill="#0d1117"/>
-  <text x="32" y="38" fill="#f0f6fc" font-size="19" font-weight="700">Terminal-Bench Core 0.1.1 (13 Tasks, terminus-2, 1800s Agent Budget)</text>
-  <text x="32" y="60" fill="#8b949e" font-size="13">Resolved Tasks &amp; Accuracy (%) on Dual R9700 — Ling-3.2-Flash v2.1.0 (i8 KV) &amp; v2.0.0 Single Run vs v1.1.0, v1.0.0 &amp; DS4.1-1017</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 360" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+  <defs>
+    <linearGradient id="tbg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="tGray" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="tBlue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="tGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="tGold" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+  </defs>
+  <rect width="880" height="360" rx="14" fill="url(#tbg)"/>
+  <text x="32" y="40" fill="#f8fafc" font-size="19" font-weight="700">Terminal-Bench Core 0.1.1 (13 Tasks, terminus-2, 1800s Cap)</text>
+  <text x="32" y="62" fill="#94a3b8" font-size="12">Ling-3.2-Flash v3.0.0 reaches 8/13 (61.54%) in 2h20m — tying Qwen3.8-Next and beating DS4.1-1017 (+23.1 pp)</text>
 
-  <rect x="28" y="80" width="904" height="300" rx="8" fill="#161b22" stroke="#30363d"/>
-  <text x="52" y="118" fill="#c9d1d9" font-size="14" font-weight="600">DeepSeek-V4.1-Flash-1017 (Affinity)</text>
-  <rect x="370" y="98" width="192" height="26" rx="4" fill="#6e7681"/>
-  <text x="574" y="116" fill="#c9d1d9" font-size="13" font-weight="600">5 / 13 (38.46%) — 7 timeouts</text>
+  <!-- Scale: x=255..775 = 520px for 13 tasks (40px/task) -->
+  <g stroke="#1e293b" stroke-width="1">
+    <line x1="255" y1="88" x2="255" y2="305"/>
+    <line x1="455" y1="88" x2="455" y2="305"/>
+    <line x1="535" y1="88" x2="535" y2="305"/>
+    <line x1="575" y1="88" x2="575" y2="305"/>
+    <line x1="775" y1="88" x2="775" y2="305"/>
+  </g>
 
-  <text x="52" y="162" fill="#79c0ff" font-size="14" font-weight="600">Ling-3.2-Flash v1.0.0 (full 13-task)</text>
-  <rect x="370" y="142" width="231" height="26" rx="4" fill="#388bfd"/>
-  <text x="613" y="160" fill="#79c0ff" font-size="13" font-weight="600">6 / 13 (46.15%) — 6 timeouts</text>
+  <!-- DS4.1-1017: 5/13 (200px) -->
+  <text x="242" y="118" text-anchor="end" fill="#cbd5e1" font-size="12.5" font-weight="600">DeepSeek-V4.1-1017</text>
+  <rect x="255" y="100" width="200" height="26" rx="5" fill="url(#tGray)"/>
+  <text x="465" y="118" fill="#cbd5e1" font-size="12.5" font-weight="700">5 / 13 (38.46%)</text>
 
-  <text x="52" y="206" fill="#56d364" font-size="14" font-weight="600">Ling-3.2-Flash v1.1.0 (+6-task retry)</text>
-  <rect x="370" y="186" width="269" height="26" rx="4" fill="#238636"/>
-  <text x="651" y="204" fill="#56d364" font-size="13" font-weight="600">7 / 13 combined (53.85%: 6/13 + 1/6 retry)</text>
+  <!-- Ling-3.2 v1.0.0: 6/13 (240px) -->
+  <text x="242" y="160" text-anchor="end" fill="#cbd5e1" font-size="12.5" font-weight="600">Ling-3.2 v1.0.0</text>
+  <rect x="255" y="142" width="240" height="26" rx="5" fill="url(#tBlue)"/>
+  <text x="505" y="160" fill="#bae6fd" font-size="12.5" font-weight="700">6 / 13 (46.15%)</text>
 
-  <text x="52" y="250" fill="#7ee787" font-size="14" font-weight="700">Ling-3.2-Flash v2.1.0 (i8 KV, full 13)</text>
-  <rect x="370" y="230" width="269" height="26" rx="4" fill="#3fb950"/>
-  <text x="651" y="248" fill="#7ee787" font-size="13" font-weight="700">7 / 13 single run (53.85%) — +2.73 GiB experts</text>
+  <!-- Ling-3.2 v2.1.0: 7/13 (280px) -->
+  <text x="242" y="202" text-anchor="end" fill="#cbd5e1" font-size="12.5" font-weight="600">Ling-3.2 v2.1.0 (i8 KV)</text>
+  <rect x="255" y="184" width="280" height="26" rx="5" fill="url(#tBlue)"/>
+  <text x="545" y="202" fill="#bae6fd" font-size="12.5" font-weight="700">7 / 13 (53.85%) · 3h22m</text>
 
-  <text x="52" y="294" fill="#c9d1d9" font-size="14" font-weight="600">Qwen3.8-Next FP8 (Reference)</text>
-  <rect x="370" y="274" width="308" height="26" rx="4" fill="#a371f7"/>
-  <text x="690" y="292" fill="#d2a8ff" font-size="13" font-weight="600">8 / 13 (61.54%) — 4 timeouts</text>
+  <!-- Ling-3.2 v3.0.0: 8/13 (320px) -->
+  <text x="242" y="244" text-anchor="end" fill="#fde68a" font-size="13" font-weight="700">Ling-3.2 v3.0.0 (New)</text>
+  <rect x="255" y="226" width="320" height="28" rx="5" fill="url(#tGold)"/>
+  <text x="585" y="245" fill="#fde68a" font-size="13" font-weight="800">8 / 13 (61.54%) · 2h20m</text>
 
-  <line x1="52" y1="316" x2="908" y2="316" stroke="#30363d"/>
-  <text x="52" y="338" fill="#8b949e" font-size="12">PASS (7): sqlite-db-truncate, fix-permissions, password-recovery, csv-to-parquet, crack-7z-hash, simple-web-scraper, heterogeneous-dates</text>
-  <text x="52" y="360" fill="#8b949e" font-size="11">v2.1.0 matches v2.0.0 7/13 (only 2 timeouts) with lossless scaled i8 KV (3.34 vs 6.13 GiB/card) and 11.4–12.6 tok/s live turns.</text>
+  <!-- Qwen3.8-Next FP8: 8/13 (320px) -->
+  <text x="242" y="286" text-anchor="end" fill="#a7f3d0" font-size="12.5" font-weight="600">Qwen3.8-Next FP8 (ref)</text>
+  <rect x="255" y="268" width="320" height="26" rx="5" fill="url(#tGreen)"/>
+  <text x="585" y="286" fill="#a7f3d0" font-size="12.5" font-weight="700">8 / 13 (61.54%)</text>
+
+  <text x="32" y="334" fill="#64748b" font-size="11.5">v3.0.0 flipped write-compressor (3/3 PASS) with 21–36.7 tok/s live multi-turn decode (~3x vs v2.1.0) and cut suite wall time -31%.</text>
 </svg>

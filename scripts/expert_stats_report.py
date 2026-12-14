@@ -12,8 +12,10 @@ prefill,decode,mixed; the draft head is reported apart). The self-check line com
 its observed tokens x top_k (exact unless the drain lost histograms).
 """
 import argparse
+import concurrent.futures
 import json
 import math
+import os
 import signal
 import sys
 
@@ -27,17 +29,56 @@ def safe(s):
     return "".join("?" if (c < " " or c == "\x7f" or 0x80 <= ord(c) <= 0x9F) else c for c in str(s))
 
 
+def _gini_from_desc(desc, n, s):
+    if n == 0 or s == 0:
+        return 0.0
+    cum = 0.0
+    for i, x in enumerate(reversed(desc), 1):
+        cum += i * x
+    return (2.0 * cum) / (n * s) - (n + 1.0) / n
+
+
+def _top_share_from_desc(desc, n, s, frac):
+    if n == 0 or s == 0:
+        return float("nan")
+    k = max(1, int(math.ceil(frac * n)))
+    return sum(desc[:k]) / s
+
+
+def analyze_counts(xs, fracs=(0.05, 0.10, 0.20), need_order=False, top_n=0, compute_gini=True):
+    """Single-sort summary returning (total, gini_val, shares, top20_set, hot_indices)."""
+    n = len(xs)
+    s = sum(xs)
+    if n == 0 or s == 0:
+        nan = float("nan")
+        shares = tuple(nan for _ in fracs)
+        tset = set() if need_order else None
+        hot = list(range(min(n, top_n))) if top_n > 0 else None
+        return s, (0.0 if compute_gini else None), shares, tset, hot
+
+    if need_order or top_n > 0:
+        order = sorted(range(n), key=lambda e: (-xs[e], e))
+        desc = [xs[e] for e in order]
+        k20 = max(1, int(math.ceil(0.20 * n)))
+        tset = set(e for e in order[:k20] if xs[e] > 0) if need_order else None
+        hot = order[:top_n] if top_n > 0 else None
+    else:
+        desc = sorted(xs, reverse=True)
+        tset = None
+        hot = None
+
+    shares = tuple(_top_share_from_desc(desc, n, s, f) for f in fracs)
+    g = _gini_from_desc(desc, n, s) if compute_gini else None
+    return s, g, shares, tset, hot
+
+
 def gini(xs):
     """Gini coefficient of non-negative counts: 0 flat, (n-1)/n when one expert takes everything."""
     n = len(xs)
     s = sum(xs)
     if n == 0 or s == 0:
         return 0.0
-    v = sorted(xs)
-    cum = 0.0
-    for i, x in enumerate(v, 1):
-        cum += i * x
-    return (2.0 * cum) / (n * s) - (n + 1.0) / n
+    return _gini_from_desc(sorted(xs, reverse=True), n, s)
 
 
 def top_share(xs, frac):
@@ -46,8 +87,7 @@ def top_share(xs, frac):
     s = sum(xs)
     if n == 0 or s == 0:
         return float("nan")
-    k = max(1, int(math.ceil(frac * n)))
-    return sum(sorted(xs, reverse=True)[:k]) / s
+    return _top_share_from_desc(sorted(xs, reverse=True), n, s, frac)
 
 
 def top_set(xs, frac):
@@ -83,7 +123,10 @@ def main():
     ap.add_argument("--kinds", default="prefill,decode,mixed", help="what the 'all' columns sum")
     ap.add_argument("--json", help="also write the per-layer metrics and the verdict here")
     ap.add_argument("--top", type=int, default=0, help="also list each layer's N hottest experts (all kinds)")
+    ap.add_argument("--workers", type=int, default=0, help="worker threads for per-layer metrics (0 = auto)")
     a = ap.parse_args()
+    if a.workers < 0:
+        ap.error("--workers must be >= 0")
 
     d = json.load(open(a.file))
     if d.get("format") != "radiance-expert-stats/1":
@@ -128,37 +171,78 @@ def main():
     hdr = (f"{'layer':>5} {'n':>4} {'k':>3} {'sel(all)':>11} {'top5%':>6} {'top10%':>6} {'top20%':>6} {'gini':>5} "
            f"{'never':>5} | {'dec top20':>9} {'pf top20':>8} {'d@pfTop':>7} {'jacc':>5} {'tvd':>5} {'dec never':>9}")
     print(hdr)
-    rows = []
-    for l in range(L):
+    workers = (min(8, os.cpu_count() or 1) if L >= 16 else 1) if a.workers == 0 else a.workers
+
+    def compute_layer(l):
         n = lex[l]
-        if n == 0:
-            continue
         head = l >= n_trunk
         allk = ["draft"] if head else kinds
         x = summed(counts, allk, l, n)
         dec = summed(counts, ["decode"], l, n)
         pf = summed(counts, ["prefill"], l, n)
-        r = {"layer": l, "head": head, "n": n, "top_k": topk[l], "selections": sum(x),
-             "top5": top_share(x, 0.05), "top10": top_share(x, 0.10), "top20": top_share(x, 0.20),
-             "gini": gini(x), "never": sum(1 for c in x if c == 0),
-             "dec_top20": top_share(dec, 0.20), "pf_top20": top_share(pf, 0.20),
-             "dec_never": sum(1 for c in dec if c == 0) if sum(dec) else None}
-        if sum(dec) and sum(pf):
-            pt = top_set(pf, 0.20)
-            dt = top_set(dec, 0.20)
-            r["dec_on_pf_top20"] = sum(dec[e] for e in pt) / sum(dec)
+        sx, gx, (t5, t10, t20), _, hot = analyze_counts(
+            x, (0.05, 0.10, 0.20), need_order=False, top_n=a.top, compute_gini=True
+        )
+        s_dec = sum(dec)
+        s_pf = sum(pf)
+        both = bool(s_dec and s_pf)
+        if s_dec:
+            _, _, (dec_top20,), dt, _ = analyze_counts(
+                dec, (0.20,), need_order=both, compute_gini=False
+            )
+        else:
+            dec_top20, dt = float("nan"), None
+        if s_pf:
+            _, _, (pf_top20,), pt, _ = analyze_counts(
+                pf, (0.20,), need_order=both, compute_gini=False
+            )
+        else:
+            pf_top20, pt = float("nan"), None
+
+        r = {
+            "layer": l,
+            "head": head,
+            "n": n,
+            "top_k": topk[l],
+            "selections": sx,
+            "top5": t5,
+            "top10": t10,
+            "top20": t20,
+            "gini": gx,
+            "never": sum(1 for c in x if c == 0),
+            "dec_top20": dec_top20,
+            "pf_top20": pf_top20,
+            "dec_never": sum(1 for c in dec if c == 0) if s_dec else None,
+        }
+        if both:
+            r["dec_on_pf_top20"] = sum(dec[e] for e in pt) / s_dec
             r["jaccard_top20"] = len(pt & dt) / max(1, len(pt | dt))
             r["tvd"] = tvd(dec, pf)
         else:
             r["dec_on_pf_top20"] = r["jaccard_top20"] = r["tvd"] = float("nan")
+        hot_counts = [(e, x[e]) for e in hot] if a.top else None
+        return r, hot_counts
+
+    active_layers = [l for l in range(L) if lex[l] != 0]
+    if workers <= 1 or len(active_layers) <= 1:
+        layer_results = [compute_layer(l) for l in active_layers]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            layer_results = list(ex.map(compute_layer, active_layers))
+
+    rows = []
+    for r, hot_counts in layer_results:
         rows.append(r)
-        print(f"{('H' if head else 'L') + str(l):>5} {n:>4} {topk[l]:>3} {r['selections']:>11} {fmt_pct(r['top5'])} "
+        l = r["layer"]
+        head = r["head"]
+        n = r["n"]
+        print(f"{('H' if head else 'L') + str(l):>5} {n:>4} {r['top_k']:>3} {r['selections']:>11} {fmt_pct(r['top5'])} "
               f"{fmt_pct(r['top10'])} {fmt_pct(r['top20'])} {r['gini']:5.3f} {r['never']:>5} | "
               f"{fmt_pct(r['dec_top20']):>9} {fmt_pct(r['pf_top20']):>8} {fmt_pct(r['dec_on_pf_top20']):>7} "
               f"{r['jaccard_top20']:5.2f} {r['tvd']:5.3f} {('-' if r['dec_never'] is None else r['dec_never']):>9}")
         if a.top:
-            hot = sorted(range(n), key=lambda e: -x[e])[:a.top]
-            print("        hottest: " + " ".join(f"e{e}:{x[e] / max(1, sum(x)) * 100:.1f}%" for e in hot))
+            denom = max(1, r["selections"])
+            print("        hottest: " + " ".join(f"e{e}:{c / denom * 100:.1f}%" for e, c in hot_counts))
 
     trunk = [r for r in rows if not r["head"] and r["selections"] > 0]
     verdict = {"layers": len(trunk)}

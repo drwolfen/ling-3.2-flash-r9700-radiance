@@ -880,6 +880,27 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                 return RAD_OK;
             }
         }
+        /* Rotated int8 post-SiLU step clamp (Ling-3.x): gated_had_quant_i8g with act="silu_step"
+         * fuses swiglu_step + FWHT128 + int8 quantisation into one launch (byte-identical to
+         * swiglu_step + had_quant_act_i8g). */
+        const char* const step_chk = a.cg() == RAD_I8_GROUP_WIDE ? "gated_had_quant_iq8r"
+                                                                 : "gated_had_quant_i8g";
+        if (fuse_clamped && step && !oss && !bf16 && hi8 && a.cq() && a.cs() &&
+            rad_op_declared(b, step_chk)) {
+            op = RAD_OP(b, "gated_had_quant_i8g",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                   RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype),
+                                   RAD_STR("act", "silu_step"), RAD_F64("gate_cap", limit),
+                                   RAD_F64("up_cap", limit)),
+                        RAD_NOWEIGHTS);
+            if (op) {
+                const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
+                rad_op_reads(b, op, &gate_up, 1);
+                rad_op_writes(b, op, wr, want_x ? 3 : 2);
+                clamped_fused = true;
+                return RAD_OK;
+            }
+        }
         want_x = true;
         op = oss
             ? rw(b,

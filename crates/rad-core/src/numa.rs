@@ -188,6 +188,35 @@ fn parse_cpulist(text: &str) -> Option<libc::cpu_set_t> {
     (count > 0).then_some(set)
 }
 
+/// Returns the number of online NUMA nodes under `/sys/devices/system/node/node*` (at least 1).
+pub fn online_numa_nodes() -> usize {
+    let mut n = 0usize;
+    for i in 0..64 {
+        let p = format!("/sys/devices/system/node/node{i}/cpulist");
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            if !s.trim().is_empty() {
+                n += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    n.max(1)
+}
+
+/// Widens the calling thread's CPU affinity to all online CPUs so `mbind(NUMA-1)` or
+/// cross-socket worker pinning is not blocked by an inherited single-node cpuset.
+pub fn unpin_thread_cpuset() -> bool {
+    let Ok(contents) = std::fs::read_to_string("/sys/devices/system/cpu/online") else {
+        return false;
+    };
+    let Some(set) = parse_cpulist(&contents) else {
+        return false;
+    };
+    // SAFETY: `tid = 0` targets the calling thread with a valid `cpu_set_t`.
+    unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) == 0 }
+}
+
 /// Pins the calling thread to the CPUs listed in `/sys/devices/system/node/node{node}/cpulist`.
 pub fn pin_thread_numa_node(node: usize) -> bool {
     let path = format!("/sys/devices/system/node/node{node}/cpulist");
@@ -198,6 +227,11 @@ pub fn pin_thread_numa_node(node: usize) -> bool {
         return false;
     };
     // SAFETY: `tid = 0` targets the calling thread with a valid `cpu_set_t`.
+    if unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) == 0 } {
+        return true;
+    }
+    let _ = unpin_thread_cpuset();
+    // SAFETY: Retry after widening inherited cpuset.
     unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) == 0 }
 }
 

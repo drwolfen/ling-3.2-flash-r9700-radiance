@@ -2,8 +2,162 @@
 
 use std::mem::size_of;
 use std::slice;
+use std::sync::OnceLock;
 
 use crate::ngram::{token_seq_from_raw, NgramIndex, TokenSeq};
+
+/// Cached check for `RADIANCE_SAM_PROGRESSION=1`, enabling stride-1 arithmetic progression
+/// proposals when verbatim suffix matching finds no continuation.
+fn sam_progression_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RADIANCE_SAM_PROGRESSION")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
+    })
+}
+
+/// Optional vocabulary table mapping ASCII single-digit tokens `'0'..'9'` (or small non-negative
+/// integer tokens) to their numeric values and token IDs, used to bound stride-1 arithmetic
+/// progressions safely without overflowing `'9'` into non-digit tokens.
+#[derive(Debug, Clone, Default)]
+pub struct DigitVocabTable {
+    digit_ids: [i32; 10],
+    valid: bool,
+}
+
+impl DigitVocabTable {
+    /// Constructs a validated `'0'..'9'` digit token table.
+    pub fn from_digits(digit_ids: [i32; 10]) -> Self {
+        let valid = digit_ids.iter().all(|&id| id >= 0);
+        Self { digit_ids, valid }
+    }
+
+    /// Returns the numeric value `0..=9` for `id`, if registered.
+    #[inline]
+    pub fn digit_value(&self, id: i32) -> Option<u8> {
+        if !self.valid {
+            return None;
+        }
+        self.digit_ids
+            .iter()
+            .position(|&tok| tok == id)
+            .map(|p| p as u8)
+    }
+
+    /// Returns the next digit token ID (`d + 1`) if `id` is `'0'..'8'`.
+    #[inline]
+    pub fn next_digit(&self, id: i32) -> Option<i32> {
+        let d = self.digit_value(id)?;
+        if d < 9 {
+            Some(self.digit_ids[(d + 1) as usize])
+        } else {
+            None
+        }
+    }
+}
+
+/// Detects a periodic stride-1 arithmetic progression at the tail of `seq`:
+/// three consecutive blocks of period `p` (`2 <= p <= 24`) that are identical at every position
+/// except one counter slot `var_pos` where `t1 == t0 + 1` and `t2 == t1 + 1` (either validated
+/// via `digits` or bounded to a conservative short run of contiguous BPE digit IDs).
+/// When matched, proposes up to `max_rows` continuation tokens for the next period(s).
+pub fn propose_stride1_progression(
+    seq: &TokenSeq<'_>,
+    digits: Option<&DigitVocabTable>,
+    min_match: i32,
+    max_rows: i32,
+    out: &mut [i32],
+) -> SuffixOut {
+    let mut r = SuffixOut::default();
+    let l = seq.size();
+    if l < 6 || max_rows < 1 || out.len() < max_rows as usize {
+        return r;
+    }
+    let max_p = ((l / 3) as usize).min(24);
+    for p in 2..=max_p {
+        let p_i64 = p as i64;
+        let b2 = l - p_i64;
+        let b1 = l - 2 * p_i64;
+        let b0 = l - 3 * p_i64;
+        let mut var_pos: Option<usize> = None;
+        let mut ok = true;
+        for j in 0..p {
+            let j_i64 = j as i64;
+            let t0 = seq.get(b0 + j_i64);
+            let t1 = seq.get(b1 + j_i64);
+            let t2 = seq.get(b2 + j_i64);
+            if t0 == t1 && t1 == t2 {
+                continue;
+            }
+            let step_ok = if let Some(tbl) = digits.filter(|d| d.valid) {
+                tbl.next_digit(t0) == Some(t1) && tbl.next_digit(t1) == Some(t2)
+            } else {
+                t1.checked_sub(t0) == Some(1) && t2.checked_sub(t1) == Some(1)
+            };
+            if step_ok && var_pos.is_none() {
+                var_pos = Some(j);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        let Some(vp) = var_pos else {
+            continue;
+        };
+        if !ok {
+            continue;
+        }
+        // Require the repeating context to satisfy min_match (2 * p - 1 matching template tokens).
+        let match_len = (2 * p - 1) as i32;
+        if match_len < min_match {
+            continue;
+        }
+        // Advance counter one step and emit the next period's tokens.
+        let mut cur_val = seq.get(b2 + vp as i64);
+        let next_val = if let Some(tbl) = digits.filter(|d| d.valid) {
+            match tbl.next_digit(cur_val) {
+                Some(nv) => nv,
+                None => continue,
+            }
+        } else {
+            // Without a DigitVocabTable, avoid stepping past a 7-step contiguous digit run.
+            let mut back_steps = 2i32;
+            let mut probe = b0 - p_i64;
+            while probe >= 0 && back_steps < 7 {
+                let prev = seq.get(probe + vp as i64);
+                if seq.get(probe + p_i64 + vp as i64).checked_sub(prev) == Some(1) {
+                    back_steps += 1;
+                    probe -= p_i64;
+                } else {
+                    break;
+                }
+            }
+            if back_steps >= 7 {
+                continue;
+            }
+            match cur_val.checked_add(1) {
+                Some(nv) => nv,
+                None => continue,
+            }
+        };
+        cur_val = next_val;
+        let emit = (max_rows as usize).min(p);
+        for j in 0..emit {
+            out[j] = if j == vp {
+                cur_val
+            } else {
+                seq.get(b2 + j as i64)
+            };
+        }
+        r.n = emit as i32;
+        r.match_len = match_len;
+        r.score = 0.75;
+        r.expect = 0.75 * (emit as f32);
+        return r;
+    }
+    r
+}
 
 /// Output of a `SuffixIndex::propose` query, matching `rad::SuffixIndex::Out`.
 #[repr(C)]
@@ -393,6 +547,9 @@ impl SuffixIndex {
             64,
         );
         if n <= 0 {
+            if sam_progression_enabled() {
+                return propose_stride1_progression(seq, None, min_match, max_rows, out);
+            }
             return r;
         }
 
@@ -685,5 +842,32 @@ mod tests {
         assert!(!g.last_rejected);
         assert!(g.should_preempt(12, 12, 10.0, 4, 1.5, true, 1.8, 25.0, 32.0, 1.0));
         assert_eq!(g.cooldown, 0);
+    }
+
+    #[test]
+    fn digit_vocab_table_and_stride1_progression() {
+        let digits = DigitVocabTable::from_digits([100, 101, 102, 103, 104, 105, 106, 107, 108, 109]);
+        assert_eq!(digits.digit_value(100), Some(0));
+        assert_eq!(digits.next_digit(103), Some(104));
+        assert_eq!(digits.next_digit(109), None);
+
+        // Numbered list template: "\n 1 . item \n 2 . item \n 3 . item" -> predicts "\n 4 . item"
+        let toks = [10, 101, 20, 30, 10, 102, 20, 30, 10, 103, 20, 30];
+        let seq = TokenSeq::from_slice(&toks);
+        let mut out = [0i32; 4];
+        let res = propose_stride1_progression(&seq, Some(&digits), 4, 4, &mut out);
+        assert_eq!(res.n, 4);
+        assert_eq!(out, [10, 104, 20, 30]);
+
+        // Stops safely at '9' (109) when validated by DigitVocabTable.
+        let toks_nine = [10, 107, 20, 30, 10, 108, 20, 30, 10, 109, 20, 30];
+        let seq_nine = TokenSeq::from_slice(&toks_nine);
+        let res_nine = propose_stride1_progression(&seq_nine, Some(&digits), 4, 4, &mut out);
+        assert_eq!(res_nine.n, 0);
+
+        // Also works without DigitVocabTable for short contiguous BPE digit ID runs.
+        let res_auto = propose_stride1_progression(&seq, None, 4, 4, &mut out);
+        assert_eq!(res_auto.n, 4);
+        assert_eq!(out, [10, 104, 20, 30]);
     }
 }

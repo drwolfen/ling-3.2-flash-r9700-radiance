@@ -59,7 +59,8 @@ set_target_properties(rad-yaml PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINAR
 # rad-schemas links no core: it dlopens plugins and reads their static schema tables, so it works on
 # a plugin the engine cannot load.
 add_executable(rad-schemas rad_schemas.cpp)
-target_link_libraries(rad-schemas PRIVATE rad_abi ${CMAKE_DL_LIBS})
+target_link_libraries(rad-schemas PRIVATE rad_abi rad_simd ${CMAKE_DL_LIBS})
+target_include_directories(rad-schemas PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(rad-schemas PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 rad_add_tool(rad-convert  rad_convert.cpp)
 target_sources(rad-convert PRIVATE rad_add_vision.cpp)

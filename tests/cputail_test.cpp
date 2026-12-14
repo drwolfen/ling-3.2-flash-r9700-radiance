@@ -130,10 +130,14 @@ struct Pool {
         x.hst = &st;
         x.layers.resize(kCtMaxLayers);
         x.a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
+        x.a_q_lo.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 2), 0);
+        x.a_q_hi.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 2), 0);
         x.a_bias.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 8), 0);
         x.a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 128), 0.f);
         x.gbuf.assign((size_t)kCtMaxSlots * 2 * kCtMaxFf, 0.f);
         x.q_q.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
+        x.q_q_lo.assign((size_t)kCtMaxSlots * (kCtMaxFf / 2), 0);
+        x.q_q_hi.assign((size_t)kCtMaxSlots * (kCtMaxFf / 2), 0);
         x.q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
         x.q_sc.assign((size_t)kCtMaxSlots * (kCtMaxFf / 128), 0.f);
         x.last_log_ns = rad_mono_ns();
@@ -185,6 +189,7 @@ void run_pass(Pool& p, const Pass& ps, const std::vector<Expert>& ex, int layer,
     }
     b->rows = ps.rows; b->top_k = ps.top_k; b->layer = layer;
     b->n_embd = (int32_t)E; b->a_group = ps.a_group; b->check = 0;
+    b->fmt = kCtFmtI8; b->swiglu_step = 0; b->swiglu_limit = 0.0f;
     std::memcpy(b->aq, ps.aq.data(), ps.aq.size());
     std::memcpy(b->as, ps.as.data(), ps.as.size() * sizeof(float));
     std::fill(p.plane.begin(), p.plane.end(), (uint16_t)0xFFFF);
@@ -646,6 +651,181 @@ TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
     p.stop();
     std::printf("  int8(-128) weights + negative activations: rel l2 %.3e\n", rel);
     CHECK(rel < 1e-2);
+}
+
+TEST(the_pool_computes_w4nl64_ling32_dimensions_and_swiglu_step) {
+    if (!have_vnni()) SKIP("the host has no supported CPU-tail ISA");
+    /* Exact Ling-3.2 TP=2 dimensions: E=4096, wq={512, 640}, w4nl64 (r4d.moew4nh64.w + fp8_e4m3
+     * 1x64 scales), plus swiglu_step=1, limit=10.0 (layers 64..71) and a_group in {128, 256}. */
+    static constexpr int8_t kMag[8] = { 6, 17, 29, 42, 58, 74, 95, 116 };
+    static constexpr float kUnit = 0x1p-13f * 0.18965f;
+    auto w4_val = [&](uint8_t nib) -> int {
+        const int m = kMag[nib & 7u];
+        return (nib & 8u) ? -m : m;
+    };
+    struct W4Expert {
+        int64_t fc = 0, E = 0;
+        std::vector<uint8_t> gu, dn, gus, dns;
+    };
+    auto make_w4 = [&](int64_t fc, int64_t E) {
+        W4Expert x;
+        x.fc = fc; x.E = E;
+        x.gu.resize((size_t)(2 * fc * (E / 2)));
+        x.dn.resize((size_t)(E * (fc / 2)));
+        x.gus.resize((size_t)(2 * fc * (E / 64)));
+        x.dns.resize((size_t)(E * (fc / 64)));
+        for (auto& c : x.gu) c = (uint8_t)(rnd() & 0xFFu);
+        for (auto& c : x.dn) c = (uint8_t)(rnd() & 0xFFu);
+        /* Positive E4M3 codes in [0x20..0x48] (finite, non-NaN, well-scaled). */
+        for (auto& s : x.gus) s = (uint8_t)(0x24u + (rnd() % 24u));
+        for (auto& s : x.dns) s = (uint8_t)(0x24u + (rnd() % 24u));
+        return x;
+    };
+    auto ref_w4 = [&](const W4Expert& x, const int8_t* a, const float* as, int ag,
+                      int swiglu_step, float swiglu_limit, float* out) {
+        const int64_t E = x.E, fc = x.fc;
+        std::vector<float> g((size_t)(2 * fc));
+        for (int64_t n = 0; n < 2 * fc; ++n) {
+            float acc = 0.f;
+            for (int64_t g64 = 0; g64 < E / 64; ++g64) {
+                int32_t s = 0;
+                const uint8_t* wp = x.gu.data() + (size_t)(n * (E / 2) + g64 * 32);
+                const int8_t* ap = a + g64 * 64;
+                for (int dw = 0; dw < 8; ++dw) {
+                    for (int j = 0; j < 4; ++j) {
+                        const uint8_t by = wp[dw * 4 + j];
+                        s += (int32_t)ap[dw * 8 + j] * w4_val(by & 0xFu);
+                        s += (int32_t)ap[dw * 8 + 4 + j] * w4_val(by >> 4);
+                    }
+                }
+                const float ws = rad_fp8e4m3_to_f32(x.gus[(size_t)(n * (E / 64) + g64)]) * kUnit;
+                acc += (float)s * (as[(g64 * 64) / ag] * ws);
+            }
+            g[(size_t)n] = bfr(acc);
+        }
+        std::vector<float> v((size_t)fc);
+        for (int64_t i = 0; i < fc; ++i) {
+            const float gt = g[(size_t)i], up = g[(size_t)(fc + i)];
+            float gv = gt / (1.0f + std::exp(-gt));
+            float uv = up;
+            if (swiglu_step && swiglu_limit > 0.f) {
+                gv = std::min(gv, swiglu_limit);
+                uv = std::clamp(uv, -swiglu_limit, swiglu_limit);
+            }
+            v[(size_t)i] = bfr(gv * uv);
+        }
+        std::vector<int8_t> q((size_t)fc);
+        std::vector<float> qs((size_t)(fc / 128));
+        for (int64_t b = 0; b < fc / 128; ++b) {
+            float* p = v.data() + b * 128;
+            for (int h = 1; h < 128; h <<= 1)
+                for (int i = 0; i < 128; i += 2 * h)
+                    for (int j = i; j < i + h; ++j) {
+                        const float l = p[j], r = p[j + h];
+                        p[j] = l + r;
+                        p[j + h] = l - r;
+                    }
+            float amax = 0.f;
+            for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(p[i]));
+            const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
+            for (int i = 0; i < 128; ++i) {
+                const float c = std::clamp(p[i] * inv, -127.f, 127.f);
+                q[(size_t)(b * 128 + i)] = (int8_t)std::nearbyint(c);
+            }
+            qs[(size_t)b] = sc;
+        }
+        for (int64_t n = 0; n < E; ++n) {
+            float acc = 0.f;
+            for (int64_t g64 = 0; g64 < fc / 64; ++g64) {
+                int32_t s = 0;
+                const uint8_t* wp = x.dn.data() + (size_t)(n * (fc / 2) + g64 * 32);
+                const int8_t* qp = q.data() + g64 * 64;
+                for (int dw = 0; dw < 8; ++dw) {
+                    for (int j = 0; j < 4; ++j) {
+                        const uint8_t by = wp[dw * 4 + j];
+                        s += (int32_t)qp[dw * 8 + j] * w4_val(by & 0xFu);
+                        s += (int32_t)qp[dw * 8 + 4 + j] * w4_val(by >> 4);
+                    }
+                }
+                const float ws = rad_fp8e4m3_to_f32(x.dns[(size_t)(n * (fc / 64) + g64)]) * kUnit;
+                acc += (float)s * (qs[(size_t)(g64 / 2)] * ws);
+            }
+            out[n] = bfr(acc);
+        }
+    };
+
+    const int64_t E = 4096;
+    std::vector<W4Expert> ex = { make_w4(512, E), make_w4(640, E) };
+    Pool p(4);
+    const int layer = 65;
+    p.x.layers[(size_t)layer].wq[0] = 512;
+    p.x.layers[(size_t)layer].wq[1] = 640;
+    p.x.layers[(size_t)layer].wmax = 640;
+    p.x.layers[(size_t)layer].fmt = kCtFmtW4nl64;
+    p.start();
+
+    uint32_t seq = 0;
+    struct Case { int rows, top_k, a_group, step; float lim; };
+    for (const Case cs : { Case{ 1, 2, 128, 0, 0.f }, Case{ 2, 2, 256, 1, 10.f } }) {
+        const Pass ps = make_pass(cs.rows, cs.top_k, E, cs.a_group, (int)ex.size());
+        CtBox* b = p.box.get();
+        int row = 0;
+        b->n_jobs = (int32_t)ps.jobs.size();
+        for (size_t j = 0; j < ps.jobs.size(); ++j) {
+            const Pass::Job& jb = ps.jobs[j];
+            const W4Expert& e = ex[(size_t)jb.ex];
+            CtJob& o = b->jobs[j];
+            o.gu = (uint64_t)(uintptr_t)e.gu.data();
+            o.gus = (uint64_t)(uintptr_t)e.gus.data();
+            o.dn = (uint64_t)(uintptr_t)e.dn.data();
+            o.dns = (uint64_t)(uintptr_t)e.dns.data();
+            o.cls = jb.cls; o.row0 = row; o.n = (int32_t)jb.slots.size(); o.pad = 0;
+            for (int s : jb.slots) b->slot[row++] = s;
+        }
+        b->rows = ps.rows; b->top_k = ps.top_k; b->layer = layer;
+        b->n_embd = (int32_t)E; b->a_group = ps.a_group; b->check = 0;
+        b->fmt = kCtFmtW4nl64; b->swiglu_step = cs.step; b->swiglu_limit = cs.lim;
+        std::memcpy(b->aq, ps.aq.data(), ps.aq.size());
+        std::memcpy(b->as, ps.as.data(), ps.as.size() * sizeof(float));
+        std::fill(p.plane.begin(), p.plane.end(), (uint16_t)0xFFFF);
+        __atomic_store_n(&b->seq, ++seq, __ATOMIC_RELEASE);
+        REQUIRE(p.wait_done(seq, 5000));
+
+        const int nas = (int)(E / ps.a_group);
+        double d2 = 0, r2 = 0;
+        std::vector<float> want((size_t)E);
+        row = 0;
+        for (const Pass::Job& jb : ps.jobs)
+            for (int s : jb.slots) {
+                const int t = s / ps.top_k;
+                ref_w4(ex[(size_t)jb.ex], ps.aq.data() + (size_t)t * E,
+                       ps.as.data() + (size_t)t * nas, ps.a_group, cs.step, cs.lim, want.data());
+                for (int64_t n = 0; n < E; ++n) {
+                    const double g = rad_bf16_to_f32(p.plane[(size_t)(row * E + n)]), w = want[(size_t)n];
+                    d2 += (g - w) * (g - w);
+                    r2 += w * w;
+                }
+                ++row;
+            }
+        const double rel = r2 > 0 ? std::sqrt(d2 / r2) : 0.0;
+        std::printf("  w4nl64 E=4096 wq={512,640} rows=%d ag=%d step=%d: rel l2 %.3e\n",
+                    cs.rows, cs.a_group, cs.step, rel);
+        CHECK(rel < 1e-2);
+    }
+    p.stop();
+}
+
+TEST(dual_socket_numa_physical_core_pinning_skips_reserved_and_ht_cores) {
+    /* Dual Xeon Platinum 8160 topology: node0 = "0-23,48-71", node1 = "24-47,72-95". */
+    for (int id = 0; id < 20; ++id) {
+        CHECK_EQ(ct_numa_phys_cpu_from_list("0-23,48-71\n", 20, id), 4 + id);
+        CHECK_EQ(ct_numa_phys_cpu_from_list("24-47,72-95\n", 20, id), 28 + id);
+    }
+    /* More threads than physical cores in first range -> -1 (caller falls back). */
+    CHECK_EQ(ct_numa_phys_cpu_from_list("0-23,48-71", 25, 0), -1);
+    CHECK_EQ(ct_numa_phys_cpu_from_list("", 8, 0), -1);
+    CHECK_EQ(ct_numa_phys_cpu_from_list("0-23", 0, 0), -1);
+    CHECK_EQ(ct_numa_phys_cpu_from_list("0-23", 8, 8), -1);
 }
 
 RAD_TEST_MAIN()

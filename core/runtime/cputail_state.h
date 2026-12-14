@@ -16,6 +16,7 @@ struct CtLayer {
     std::vector<int32_t> slots;       /* the weight tables its four parts live in */
     int64_t wq[2] = { 0, 0 };
     int64_t wmax = 0;
+    int     fmt = 0;
     bool    bound = false;
     bool    seen = false;
 };
@@ -84,6 +85,8 @@ struct CtState {
 
     /* The layer being worked (written by thread 0 before `go`). */
     int      n_jobs = 0, rows = 0, top_k = 0, layer = 0, n_embd = 0, a_group = 128;
+    int      fmt = 0, swiglu_step = 0;
+    float    swiglu_limit = 0.0f;
     int64_t  wq[2] = { 0, 0 }, wmax = 0;
     CtJob    jobs[kCtMaxJobs];
     int32_t  job_ti[kCtMaxJobs + 1];      /* first tail index of each job */
@@ -91,14 +94,18 @@ struct CtState {
     int32_t  ti_tok[kCtMaxSlots], ti_row[kCtMaxSlots], ti_job[kCtMaxSlots];
     int      n_tail = 0;
 
-    /* Scratch: the pass's activation rows prepared for VNNI (signed codes + per-lane 128*sum(a)
-     * bias so unsigned-biased weights (w ^ 0x80) never overflow int8_t(-128)), the gate_up output,
-     * and the down input. */
+    /* Scratch: the pass's activation rows prepared for VNNI/AVX-512BW (signed codes + per-lane
+     * 128*sum(a) bias, or w4nl64 lo/hi nibble-paired activation halves), gate_up output, and down
+     * input. */
     std::vector<int8_t>   a_q;         /* [kCtMaxRows][kCtMaxEmbd] */
+    std::vector<int8_t>   a_q_lo;      /* [kCtMaxRows][kCtMaxEmbd / 2] (w4nl64 even 4-elem groups) */
+    std::vector<int8_t>   a_q_hi;      /* [kCtMaxRows][kCtMaxEmbd / 2] (w4nl64 odd 4-elem groups) */
     std::vector<int32_t>  a_bias;      /* [kCtMaxRows][kCtMaxEmbd / 8] (16 lanes per 128-block) */
     std::vector<float>    a_sc;        /* [kCtMaxRows][kCtMaxEmbd / 128] */
     std::vector<float>    gbuf;        /* [kCtMaxSlots][2 * kCtMaxFf] */
     std::vector<int8_t>   q_q;         /* [kCtMaxSlots][kCtMaxFf] */
+    std::vector<int8_t>   q_q_lo;      /* [kCtMaxSlots][kCtMaxFf / 2] */
+    std::vector<int8_t>   q_q_hi;      /* [kCtMaxSlots][kCtMaxFf / 2] */
     std::vector<int32_t>  q_bias;      /* [kCtMaxSlots][kCtMaxFf / 8] */
     std::vector<float>    q_sc;        /* [kCtMaxSlots][kCtMaxFf / 128] */
 
@@ -120,8 +127,9 @@ void ct_stop_workers(CtState& x);
  * `base >= 0` reflects RADIANCE_CPU_TAIL_CPU0; `ncpus > 0` is the host's online CPU count. */
 int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus);
 
-/* The kernels the workers run: 2 AVX-512 F/BW/VNNI, 1 AVX2 + FMA + AVX-VNNI (256-bit), 0 neither
- * (the tail stays off). RADIANCE_CPU_TAIL_ISA=avx2 or avx512 asks for one (0 if the host lacks it). */
+/* The kernels the workers run: 2 AVX-512 F/BW/VNNI, 3 AVX-512 F/BW (no VNNI, e.g. Skylake-SP),
+ * 1 AVX2 + FMA + AVX-VNNI (256-bit), 0 none (the tail stays off). RADIANCE_CPU_TAIL_ISA=avx2,
+ * avx512, or avx512bw asks for one (0 if the host lacks it). */
 int ct_isa();
 
 /* "0-3,8,10-11" -> {0,1,2,3,8,10,11}; stops at the first malformed entry. */
@@ -129,6 +137,11 @@ std::vector<int> ct_parse_cpulist(const std::string& s);
 
 /* Worker `id` of `rank` on `cpus` (a hybrid host's core list), or -1 past its end. */
 int ct_worker_cpu_list(const std::vector<int>& cpus, int rank, int nthr, int id);
+
+/* Extracts the first contiguous range of a NUMA node cpulist (physical cores, e.g. "0-23,48-71"
+ * -> 0..23) and maps worker `id` (`0..nthr-1`) to its top `nthr` cores (`len - nthr + id`), or -1
+ * if the range has fewer than `nthr` cores or args are invalid. */
+int ct_numa_phys_cpu_from_list(const std::string& s, int nthr, int id);
 
 /* Converts watchdog milliseconds (clamped to [1, 5000]) and device wall-clock kHz (fallback 100000
  * when <= 0) into device wall-clock ticks, returning the effective kHz via `*eff_khz` if non-null. */

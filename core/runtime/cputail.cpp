@@ -30,7 +30,7 @@ extern "C" int rad_ct_wall_clock_khz(int) { return 100000; }
 extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int, int, void* const*, rad::CtPools,
                                   const int8_t*, const float*, int, int, int, int, int, int,
                                   rad::CtBox*, const uint32_t*, rad::CtCtl*, int, int, int, int,
-                                  void*) {
+                                  int, int, float, void*) {
     return -1;
 }
 extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint16_t*, uint16_t*, int,
@@ -255,16 +255,205 @@ __attribute__((target("avx2,fma,avxvnni"))) void dot_any_256(
     }
 }
 
+/* AVX-512 F/BW without VNNI (e.g. Skylake-SP Xeon Platinum 8160): widens 32 int8 elements to
+ * int16 via vpmovsxbw and multiplies/adds pairs to int32 via vpmaddwd. Exact across full
+ * [-128, 127] x [-128, 127] with zero int16 saturation and no bias buffer needed. */
+__attribute__((target("avx512f,avx512bw"))) void prep_row_avx512bw(const int8_t* q, int n, int8_t* dst_q) {
+    std::memcpy(dst_q, q, (size_t)n);
+}
+
+template <int R>
+__attribute__((target("avx512f,avx512bw"))) inline void dot_rows_avx512bw(
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const float* const* asc, int ash, float* out) {
+    __m512 f[R];
+    for (int r = 0; r < R; ++r) f[r] = _mm512_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const __m512i w0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(w + b * 128 + 0)));
+        const __m512i w1 = _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(w + b * 128 + 32)));
+        const __m512i w2 = _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(w + b * 128 + 64)));
+        const __m512i w3 = _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(w + b * 128 + 96)));
+        const float wsc = rad_bf16_to_f32(ws[b]);
+        for (int r = 0; r < R; ++r) {
+            const int8_t* a = aq[r] + b * 128;
+            __m512i acc = _mm512_madd_epi16(w0, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(a + 0))));
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(w1, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(a + 32)))));
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(w2, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(a + 64)))));
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(w3, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(a + 96)))));
+            f[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), _mm512_set1_ps(asc[r][b >> ash] * wsc), f[r]);
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = _mm512_reduce_add_ps(f[r]);
+}
+
+__attribute__((target("avx512f,avx512bw"))) void dot_any_avx512bw(
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const float* const* asc, int ash, int nr, float* out) {
+    int r = 0;
+    for (; r + 4 <= nr; r += 4) dot_rows_avx512bw<4>(w, ws, nb, aq + r, asc + r, ash, out + r);
+    switch (nr - r) {
+    case 3: dot_rows_avx512bw<3>(w, ws, nb, aq + r, asc + r, ash, out + r); break;
+    case 2: dot_rows_avx512bw<2>(w, ws, nb, aq + r, asc + r, ash, out + r); break;
+    case 1: dot_rows_avx512bw<1>(w, ws, nb, aq + r, asc + r, ash, out + r); break;
+    default: break;
+    }
+}
+
+/* w4nl64 (`r4d.moew4nh64.w` + `r4d.moew4nh64.s`): each 4-byte dword stores 8 nibbles where
+ * byte b's low nibble is element 8g+b and high nibble is element 8g+b+4. Codes expand to
+ * +/-{6, 17, 29, 42, 58, 74, 95, 116} * kW4nlI8Unit under per-64 FP8 E4M3 scales * kW4G64Scale.
+ * Pre-splitting activation codes into even 4-element groups (`dst_lo`) and odd 4-element groups
+ * (`dst_hi`), clamped to [-127, 127], lets AVX-512BW decode 128 weights per 64-byte load via
+ * vpshufb + masked negation + vpmaddubsw (max pair sum 116*127*2 = 29,464 <= 32,767, zero
+ * int16 saturation) + vpmaddwd, with low 8 lanes in scale group 2b+0 and high 8 in 2b+1. */
+constexpr float kCtW4nlUnit = 0x1p-13f * 0.18965f;
+
+const float* ct_e4m3_w4_lut() {
+    static const struct Lut {
+        float v[256];
+        Lut() {
+            for (int i = 0; i < 256; ++i) v[i] = rad_fp8e4m3_to_f32((uint8_t)i) * kCtW4nlUnit;
+        }
+    } lut;
+    return lut.v;
+}
+
+void prep_row_w4(const int8_t* q, int n, int8_t* dst_lo, int8_t* dst_hi) {
+    for (int g = 0; g < n; g += 8) {
+        for (int j = 0; j < 4; ++j) {
+            const int8_t a0 = q[g + j];
+            const int8_t a1 = q[g + 4 + j];
+            dst_lo[(g >> 1) + j] = a0 == (int8_t)-128 ? (int8_t)-127 : a0;
+            dst_hi[(g >> 1) + j] = a1 == (int8_t)-128 ? (int8_t)-127 : a1;
+        }
+    }
+}
+
+template <int R>
+__attribute__((target("avx512f,avx512bw"))) inline void dot_rows_w4nl64_avx512bw(
+    const uint8_t* w, const uint8_t* ws, int nb, const int8_t* const* aq_lo,
+    const int8_t* const* aq_hi, const float* const* asc, int ash, float* out) {
+    const float* lut_sc = ct_e4m3_w4_lut();
+    __m512 f[R];
+    for (int r = 0; r < R; ++r) f[r] = _mm512_setzero_ps();
+    const __m512i z = _mm512_setzero_si512();
+    const __m512i mask0f = _mm512_set1_epi8(0x0F);
+    const __m512i sign_bit = _mm512_set1_epi8(0x08);
+    const __m512i one16 = _mm512_set1_epi16(1);
+    const __m512i lut_mag = _mm512_broadcast_i32x4(
+        _mm_setr_epi8(6, 17, 29, 42, 58, 74, 95, 116, 6, 17, 29, 42, 58, 74, 95, 116));
+    for (int b = 0; b < nb; ++b) {
+        const __m512i raw = _mm512_loadu_si512((const void*)(w + b * 64));
+        const __m512i lo = _mm512_and_si512(raw, mask0f);
+        const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f);
+        const __m512i mag_lo = _mm512_shuffle_epi8(lut_mag, lo);
+        const __m512i mag_hi = _mm512_shuffle_epi8(lut_mag, hi);
+        const __mmask64 neg_lo = _mm512_test_epi8_mask(lo, sign_bit);
+        const __mmask64 neg_hi = _mm512_test_epi8_mask(hi, sign_bit);
+        const float ws0 = lut_sc[ws[2 * b + 0]];
+        const float ws1 = lut_sc[ws[2 * b + 1]];
+        const __m512 wsc_v = _mm512_mask_mov_ps(_mm512_set1_ps(ws0), (__mmask16)0xFF00u,
+                                                _mm512_set1_ps(ws1));
+        for (int r = 0; r < R; ++r) {
+            const __m512i a0 = _mm512_loadu_si512((const void*)(aq_lo[r] + b * 64));
+            const __m512i a1 = _mm512_loadu_si512((const void*)(aq_hi[r] + b * 64));
+            const __m512i sa0 = _mm512_mask_sub_epi8(a0, neg_lo, z, a0);
+            const __m512i sa1 = _mm512_mask_sub_epi8(a1, neg_hi, z, a1);
+            const __m512i p0 = _mm512_madd_epi16(_mm512_maddubs_epi16(mag_lo, sa0), one16);
+            const __m512i p1 = _mm512_madd_epi16(_mm512_maddubs_epi16(mag_hi, sa1), one16);
+            const __m512i acc = _mm512_add_epi32(p0, p1);
+            const __m512 sc = _mm512_mul_ps(wsc_v, _mm512_set1_ps(asc[r][b >> ash]));
+            f[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), sc, f[r]);
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = _mm512_reduce_add_ps(f[r]);
+}
+
+__attribute__((target("avx512f,avx512bw"))) void dot_any_w4nl64_avx512bw(
+    const uint8_t* w, const uint8_t* ws, int nb, const int8_t* const* aq_lo,
+    const int8_t* const* aq_hi, const float* const* asc, int ash, int nr, float* out) {
+    int r = 0;
+    for (; r + 4 <= nr; r += 4)
+        dot_rows_w4nl64_avx512bw<4>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, ash, out + r);
+    switch (nr - r) {
+    case 3: dot_rows_w4nl64_avx512bw<3>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, ash, out + r); break;
+    case 2: dot_rows_w4nl64_avx512bw<2>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, ash, out + r); break;
+    case 1: dot_rows_w4nl64_avx512bw<1>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, ash, out + r); break;
+    default: break;
+    }
+}
+
+template <int R>
+__attribute__((target("avx2,fma"))) inline void dot_rows_w4nl64_avx2(
+    const uint8_t* w, const uint8_t* ws, int nb, const int8_t* const* aq_lo,
+    const int8_t* const* aq_hi, const float* const* asc, int ash, float* out) {
+    const float* lut_sc = ct_e4m3_w4_lut();
+    __m256 f[R];
+    for (int r = 0; r < R; ++r) f[r] = _mm256_setzero_ps();
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i one16 = _mm256_set1_epi16(1);
+    const __m256i lut_mag = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(6, 17, 29, 42, 58, 74, 95, 116, 6, 17, 29, 42, 58, 74, 95, 116));
+    const __m256i lut_sgn = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1));
+    for (int b = 0; b < nb; ++b) {
+        for (int h = 0; h < 2; ++h) {
+            const __m256i raw = _mm256_loadu_si256((const __m256i*)(w + b * 64 + h * 32));
+            const __m256i lo = _mm256_and_si256(raw, mask0f);
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask0f);
+            const __m256i mag_lo = _mm256_shuffle_epi8(lut_mag, lo);
+            const __m256i mag_hi = _mm256_shuffle_epi8(lut_mag, hi);
+            const __m256i sgn_lo = _mm256_shuffle_epi8(lut_sgn, lo);
+            const __m256i sgn_hi = _mm256_shuffle_epi8(lut_sgn, hi);
+            const float wsc = lut_sc[ws[2 * b + h]];
+            for (int r = 0; r < R; ++r) {
+                const __m256i a0 = _mm256_sign_epi8(
+                    _mm256_loadu_si256((const __m256i*)(aq_lo[r] + b * 64 + h * 32)), sgn_lo);
+                const __m256i a1 = _mm256_sign_epi8(
+                    _mm256_loadu_si256((const __m256i*)(aq_hi[r] + b * 64 + h * 32)), sgn_hi);
+                const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(mag_lo, a0), one16);
+                const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(mag_hi, a1), one16);
+                const __m256i acc = _mm256_add_epi32(p0, p1);
+                f[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc),
+                                       _mm256_set1_ps(asc[r][b >> ash] * wsc), f[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum_256(f[r]);
+}
+
+__attribute__((target("avx2,fma"))) void dot_any_w4nl64_avx2(
+    const uint8_t* w, const uint8_t* ws, int nb, const int8_t* const* aq_lo,
+    const int8_t* const* aq_hi, const float* const* asc, int ash, int nr, float* out) {
+    int r = 0;
+    for (; r + 4 <= nr; r += 4)
+        dot_rows_w4nl64_avx2<4>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, ash, out + r);
+    switch (nr - r) {
+    case 3: dot_rows_w4nl64_avx2<3>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, ash, out + r); break;
+    case 2: dot_rows_w4nl64_avx2<2>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, ash, out + r); break;
+    case 1: dot_rows_w4nl64_avx2<1>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, ash, out + r); break;
+    default: break;
+    }
+}
+
 /* The kernels the host runs (ct_isa()). */
 inline void prep_sel(int isa, const int8_t* q, int n, int8_t* dst_q, int32_t* bias) {
     if (isa == 2) prep_row(q, n, dst_q, bias);
+    else if (isa == 3) prep_row_avx512bw(q, n, dst_q);
     else prep_row_256(q, n, dst_q, bias);
 }
 inline void dot_sel(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
                     const int32_t* const* abias, const float* const* asc, int ash, int nr,
                     float* out) {
     if (isa == 2) dot_any(w, ws, nb, aq, abias, asc, ash, nr, out);
+    else if (isa == 3) dot_any_avx512bw(w, ws, nb, aq, asc, ash, nr, out);
     else dot_any_256(w, ws, nb, aq, abias, asc, ash, nr, out);
+}
+inline void dot_w4_sel(int isa, const uint8_t* w, const uint8_t* ws, int nb,
+                       const int8_t* const* aq_lo, const int8_t* const* aq_hi,
+                       const float* const* asc, int ash, int nr, float* out) {
+    if (isa == 2 || isa == 3) dot_any_w4nl64_avx512bw(w, ws, nb, aq_lo, aq_hi, asc, ash, nr, out);
+    else dot_any_w4nl64_avx2(w, ws, nb, aq_lo, aq_hi, asc, ash, nr, out);
 }
 
 struct CtGroupRegistry {
@@ -280,8 +469,8 @@ CtGroupRegistry& ct_groups() {
 
 int ct_isa() {
     static const int isa = [] {
-        const bool v512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                          __builtin_cpu_supports("avx512vnni");
+        const bool v512_bw = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+        const bool v512 = v512_bw && __builtin_cpu_supports("avx512vnni");
         unsigned a0 = 0, b0 = 0, c0 = 0, d0 = 0;
         const bool has_7_1 = __get_cpuid_count(7, 0, &a0, &b0, &c0, &d0) && a0 >= 1u;
         unsigned a = 0, b = 0, c = 0, d = 0;
@@ -290,7 +479,8 @@ int ct_isa() {
         const char* want = std::getenv("RADIANCE_CPU_TAIL_ISA");
         if (want && std::strcmp(want, "avx2") == 0) return v256 ? 1 : 0;
         if (want && std::strcmp(want, "avx512") == 0) return v512 ? 2 : 0;
-        return v512 ? 2 : v256 ? 1 : 0;
+        if (want && std::strcmp(want, "avx512bw") == 0) return v512_bw ? 3 : 0;
+        return v512 ? 2 : v512_bw ? 3 : v256 ? 1 : 0;
     }();
     return isa;
 }
@@ -321,7 +511,67 @@ int ct_worker_cpu_list(const std::vector<int>& cpus, int rank, int nthr, int id)
     return k < (int64_t)cpus.size() ? cpus[(size_t)k] : -1;
 }
 
+int ct_numa_phys_cpu_from_list(const std::string& s, int nthr, int id) {
+    if (nthr <= 0 || id < 0 || id >= nthr) return -1;
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t')) ++i;
+    if (i >= s.size() || s[i] < '0' || s[i] > '9') return -1;
+    long lo = 0;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') lo = lo * 10 + (s[i++] - '0');
+    long hi = lo;
+    if (i < s.size() && s[i] == '-') {
+        ++i;
+        hi = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') hi = hi * 10 + (s[i++] - '0');
+    }
+    if (hi < lo || hi >= CPU_SETSIZE) return -1;
+    const long len = hi - lo + 1;
+    if ((long)nthr > len) return -1;
+    return (int)(lo + (len - nthr) + id);
+}
+
 namespace {
+int ct_online_numa_nodes() {
+    static const int count = [] {
+        int n = 0;
+        for (int i = 0; i < 64; ++i) {
+            char path[128];
+            std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/cpulist", i);
+            std::ifstream f(path);
+            std::string s;
+            if (!std::getline(f, s) || s.empty()) break;
+            ++n;
+        }
+        return n > 0 ? n : 1;
+    }();
+    return count;
+}
+
+std::string ct_numa_cpulist(int node) {
+    char path[128];
+    std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/cpulist", node);
+    std::ifstream f(path);
+    std::string s;
+    std::getline(f, s);
+    return s;
+}
+
+int ct_numa_phys_count(int node) {
+    const std::string s = ct_numa_cpulist(node);
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t')) ++i;
+    if (i >= s.size() || s[i] < '0' || s[i] > '9') return 0;
+    long lo = 0;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') lo = lo * 10 + (s[i++] - '0');
+    long hi = lo;
+    if (i < s.size() && s[i] == '-') {
+        ++i;
+        hi = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') hi = hi * 10 + (s[i++] - '0');
+    }
+    return hi >= lo ? (int)(hi - lo + 1) : 0;
+}
+
 /* A hybrid Intel host lists its core types under /sys/devices/cpu_core (P) and cpu_atom (E). The
  * tail's workers go on one type (RADIANCE_CPU_TAIL_CORES=e, the default, or p), the engine's own
  * host threads keep the other; empty on a host with one core type. */
@@ -405,9 +655,16 @@ void ct_worker(CtState& x, int id) {
         const long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
         const int ncpus = ncpu_l > 0 ? (int)std::min<long>(ncpu_l, INT_MAX) : 0;
         static const std::vector<int> hybrid = ct_hybrid_cpus();
-        const int cpu = base < 0 && !hybrid.empty()
-                            ? ct_worker_cpu_list(hybrid, x.rank, x.nthr, id)
-                            : ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
+        int cpu = -1;
+        if (base < 0 && !hybrid.empty()) {
+            cpu = ct_worker_cpu_list(hybrid, x.rank, x.nthr, id);
+        } else if (base < 0 && ct_online_numa_nodes() >= 2) {
+            const int node = x.rank % ct_online_numa_nodes();
+            cpu = ct_numa_phys_cpu_from_list(ct_numa_cpulist(node), x.nthr, id);
+            if (cpu < 0) cpu = ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
+        } else {
+            cpu = ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
+        }
         if (cpu >= 0) {
             cpu_set_t s;
             CPU_ZERO(&s);
@@ -469,6 +726,9 @@ void ct_worker(CtState& x, int id) {
             x.top_k = b->top_k; x.layer = b->layer;
             x.n_embd = std::clamp<int>((int)b->n_embd, 0, kCtMaxEmbd);
             x.a_group = b->a_group == 256 ? 256 : 128;
+            x.fmt = b->fmt;
+            x.swiglu_step = b->swiglu_step;
+            x.swiglu_limit = b->swiglu_limit;
             const CtLayer& L = x.layers[(size_t)std::clamp(x.layer, 0, kCtMaxLayers - 1)];
             x.wq[0] = L.wq[0]; x.wq[1] = L.wq[1]; x.wmax = L.wmax;
             int ti = 0, ia = 0, ic = 0;
@@ -494,12 +754,19 @@ void ct_worker(CtState& x, int id) {
             x.item0[0][x.n_jobs] = ia;
             x.item0[2][x.n_jobs] = ic;
             x.n_tail = ti;
-            /* The activation rows, once: signed codes, per-lane bias, and scales. */
+            /* The activation rows, once: signed codes, per-lane bias (or lo/hi halves for w4nl64),
+             * and scales. */
             const int nas = x.n_embd / x.a_group;
             for (int r = 0; r < x.rows; ++r) {
-                prep_sel(isa, b->aq + (size_t)r * x.n_embd, x.n_embd,
-                         x.a_q.data() + (size_t)r * kCtMaxEmbd,
-                         x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
+                if (x.fmt == kCtFmtW4nl64) {
+                    prep_row_w4(b->aq + (size_t)r * x.n_embd, x.n_embd,
+                                x.a_q_lo.data() + (size_t)r * (kCtMaxEmbd / 2),
+                                x.a_q_hi.data() + (size_t)r * (kCtMaxEmbd / 2));
+                } else {
+                    prep_sel(isa, b->aq + (size_t)r * x.n_embd, x.n_embd,
+                             x.a_q.data() + (size_t)r * kCtMaxEmbd,
+                             x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
+                }
                 for (int s = 0; s < nas; ++s)
                     x.a_sc[(size_t)r * (kCtMaxEmbd / 128) + s] = b->as[(size_t)r * nas + s];
             }
@@ -536,6 +803,9 @@ void ct_worker(CtState& x, int id) {
         const int64_t wmax = x.wmax;
         const int n_embd = x.n_embd;
         const int ash = x.a_group == 256 ? 1 : 0;
+        const int fmt = x.fmt;
+        const float swiglu_lim = x.swiglu_limit;
+        const bool swiglu_step = x.swiglu_step != 0 && swiglu_lim > 0.f;
 
         /* Phase A: gate_up, items of kGuChunk weight rows of one job. */
         for (;;) {
@@ -548,29 +818,53 @@ void ct_worker(CtState& x, int id) {
             const int64_t n0 = (k - x.item0[0][j]) * kGuChunk;
             const int64_t n1 = std::min<int64_t>(n0 + kGuChunk, 2 * fc);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
-            const int8_t* aq[kCtMaxSlots];
-            const int32_t* abias[kCtMaxSlots];
-            const float* asc[kCtMaxSlots];
-            for (int r = 0; r < nr; ++r) {
-                const int t = x.ti_tok[x.job_ti[j] + r];
-                aq[r] = x.a_q.data() + (size_t)t * kCtMaxEmbd;
-                abias[r] = x.a_bias.data() + (size_t)t * (kCtMaxEmbd / 8);
-                asc[r] = x.a_sc.data() + (size_t)t * (kCtMaxEmbd / 128);
-            }
-            const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
-            const uint16_t* S = (const uint16_t*)(uintptr_t)jb.gus;
             const int nb = n_embd / 128;
             float out[kCtMaxSlots];
-            for (int64_t n = n0; n < n1; ++n) {
-                dot_sel(isa, W + n * n_embd, S + n * nb, nb, aq, abias, asc, ash, nr, out);
-                const int64_t col = (n / fc) * wmax + (n % fc);
-                for (int r = 0; r < nr; ++r)
-                    x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] = bfr(out[r]);
+            if (fmt == kCtFmtW4nl64) {
+                const int8_t* aq_lo[kCtMaxSlots];
+                const int8_t* aq_hi[kCtMaxSlots];
+                const float* asc[kCtMaxSlots];
+                for (int r = 0; r < nr; ++r) {
+                    const int t = x.ti_tok[x.job_ti[j] + r];
+                    aq_lo[r] = x.a_q_lo.data() + (size_t)t * (kCtMaxEmbd / 2);
+                    aq_hi[r] = x.a_q_hi.data() + (size_t)t * (kCtMaxEmbd / 2);
+                    asc[r] = x.a_sc.data() + (size_t)t * (kCtMaxEmbd / 128);
+                }
+                const uint8_t* W = (const uint8_t*)(uintptr_t)jb.gu;
+                const uint8_t* S = (const uint8_t*)(uintptr_t)jb.gus;
+                const int64_t w_stride = n_embd / 2;
+                const int64_t s_stride = n_embd / 64;
+                for (int64_t n = n0; n < n1; ++n) {
+                    dot_w4_sel(isa, W + n * w_stride, S + n * s_stride, nb, aq_lo, aq_hi, asc, ash,
+                               nr, out);
+                    const int64_t col = (n / fc) * wmax + (n % fc);
+                    for (int r = 0; r < nr; ++r)
+                        x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] = bfr(out[r]);
+                }
+            } else {
+                const int8_t* aq[kCtMaxSlots];
+                const int32_t* abias[kCtMaxSlots];
+                const float* asc[kCtMaxSlots];
+                for (int r = 0; r < nr; ++r) {
+                    const int t = x.ti_tok[x.job_ti[j] + r];
+                    aq[r] = x.a_q.data() + (size_t)t * kCtMaxEmbd;
+                    abias[r] = x.a_bias.data() + (size_t)t * (kCtMaxEmbd / 8);
+                    asc[r] = x.a_sc.data() + (size_t)t * (kCtMaxEmbd / 128);
+                }
+                const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
+                const uint16_t* S = (const uint16_t*)(uintptr_t)jb.gus;
+                for (int64_t n = n0; n < n1; ++n) {
+                    dot_sel(isa, W + n * n_embd, S + n * nb, nb, aq, abias, asc, ash, nr, out);
+                    const int64_t col = (n / fc) * wmax + (n % fc);
+                    for (int r = 0; r < nr; ++r)
+                        x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] = bfr(out[r]);
+                }
             }
         }
         barrier();
 
-        /* Phase B: per tail row, silu(gate) * up, the rotation and the int8 quantiser. */
+        /* Phase B: per tail row, silu(gate) * up (+ optional swiglu_step/clamped limit), the
+         * rotation and the int8 quantiser. */
         for (;;) {
             const int64_t ti = (int64_t)(x.items[1].fetch_add(1, std::memory_order_relaxed) - x.base[1]);
             if (ti >= x.n_items[1]) break;
@@ -579,7 +873,17 @@ void ct_worker(CtState& x, int id) {
             float v[kCtMaxFf];
             for (int64_t i = 0; i < fc; ++i) {
                 const float gt = g[i], up = g[wmax + i];
-                v[i] = bfr(gt / (1.0f + std::exp(-gt)) * up);
+                float gv = gt / (1.0f + std::exp(-gt));
+                float uv = up;
+                if (swiglu_step) {
+                    if (gv > swiglu_lim) gv = swiglu_lim;
+                    uv = std::clamp(uv, -swiglu_lim, swiglu_lim);
+                } else if (swiglu_lim > 0.f) {
+                    const float gc = std::min(gt, swiglu_lim);
+                    gv = gc / (1.0f + std::exp(-gc));
+                    uv = std::clamp(uv, -swiglu_lim, swiglu_lim);
+                }
+                v[i] = bfr(gv * uv);
             }
             int8_t q[kCtMaxFf];
             for (int64_t b0 = 0; b0 < fc; b0 += 128) {
@@ -595,8 +899,13 @@ void ct_worker(CtState& x, int id) {
                 }
                 x.q_sc[(size_t)ti * (kCtMaxFf / 128) + b0 / 128] = sc;
             }
-            prep_sel(isa, q, (int)fc, x.q_q.data() + (size_t)ti * kCtMaxFf,
-                     x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8));
+            if (fmt == kCtFmtW4nl64) {
+                prep_row_w4(q, (int)fc, x.q_q_lo.data() + (size_t)ti * (kCtMaxFf / 2),
+                            x.q_q_hi.data() + (size_t)ti * (kCtMaxFf / 2));
+            } else {
+                prep_sel(isa, q, (int)fc, x.q_q.data() + (size_t)ti * kCtMaxFf,
+                         x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8));
+            }
         }
         barrier();
 
@@ -612,22 +921,46 @@ void ct_worker(CtState& x, int id) {
             const int64_t n0 = (k - x.item0[2][j]) * kDnChunk;
             const int64_t n1 = std::min<int64_t>(n0 + kDnChunk, n_embd);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
-            const int8_t* aq[kCtMaxSlots];
-            const int32_t* abias[kCtMaxSlots];
-            const float* asc[kCtMaxSlots];
-            for (int r = 0; r < nr; ++r) {
-                const int ti = x.job_ti[j] + r;
-                aq[r] = x.q_q.data() + (size_t)ti * kCtMaxFf;
-                abias[r] = x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8);
-                asc[r] = x.q_sc.data() + (size_t)ti * (kCtMaxFf / 128);
-            }
-            const int8_t* W = (const int8_t*)(uintptr_t)jb.dn;
-            const uint16_t* S = (const uint16_t*)(uintptr_t)jb.dns;
             float out[kCtMaxSlots];
-            for (int64_t n = n0; n < n1; ++n) {
-                dot_sel(isa, W + n * fc, S + n * nb, nb, aq, abias, asc, 0, nr, out);
-                for (int r = 0; r < nr; ++r)
-                    x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * n_embd + n] = rad_f32_to_bf16(out[r]);
+            if (fmt == kCtFmtW4nl64) {
+                const int8_t* aq_lo[kCtMaxSlots];
+                const int8_t* aq_hi[kCtMaxSlots];
+                const float* asc[kCtMaxSlots];
+                for (int r = 0; r < nr; ++r) {
+                    const int ti = x.job_ti[j] + r;
+                    aq_lo[r] = x.q_q_lo.data() + (size_t)ti * (kCtMaxFf / 2);
+                    aq_hi[r] = x.q_q_hi.data() + (size_t)ti * (kCtMaxFf / 2);
+                    asc[r] = x.q_sc.data() + (size_t)ti * (kCtMaxFf / 128);
+                }
+                const uint8_t* W = (const uint8_t*)(uintptr_t)jb.dn;
+                const uint8_t* S = (const uint8_t*)(uintptr_t)jb.dns;
+                const int64_t w_stride = fc / 2;
+                const int64_t s_stride = fc / 64;
+                for (int64_t n = n0; n < n1; ++n) {
+                    dot_w4_sel(isa, W + n * w_stride, S + n * s_stride, nb, aq_lo, aq_hi, asc, 0,
+                               nr, out);
+                    for (int r = 0; r < nr; ++r)
+                        x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * n_embd + n] =
+                            rad_f32_to_bf16(out[r]);
+                }
+            } else {
+                const int8_t* aq[kCtMaxSlots];
+                const int32_t* abias[kCtMaxSlots];
+                const float* asc[kCtMaxSlots];
+                for (int r = 0; r < nr; ++r) {
+                    const int ti = x.job_ti[j] + r;
+                    aq[r] = x.q_q.data() + (size_t)ti * kCtMaxFf;
+                    abias[r] = x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8);
+                    asc[r] = x.q_sc.data() + (size_t)ti * (kCtMaxFf / 128);
+                }
+                const int8_t* W = (const int8_t*)(uintptr_t)jb.dn;
+                const uint16_t* S = (const uint16_t*)(uintptr_t)jb.dns;
+                for (int64_t n = n0; n < n1; ++n) {
+                    dot_sel(isa, W + n * fc, S + n * nb, nb, aq, abias, asc, 0, nr, out);
+                    for (int r = 0; r < nr; ++r)
+                        x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * n_embd + n] =
+                            rad_f32_to_bf16(out[r]);
+                }
             }
         }
         barrier();
@@ -641,7 +974,8 @@ void ct_worker(CtState& x, int id) {
             x.n_rows_tot += (uint64_t)x.n_tail;
             for (int j = 0; j < x.n_jobs; ++j) {
                 const int64_t fc = x.wq[x.jobs[j].cls & 1];
-                x.bytes_tot += (uint64_t)(2 * fc * n_embd + (int64_t)n_embd * fc) * 33 / 32;
+                const uint64_t elems = (uint64_t)(2 * fc * n_embd + (int64_t)n_embd * fc);
+                x.bytes_tot += (fmt == kCtFmtW4nl64) ? (elems * 33 / 64) : (elems * 33 / 32);
             }
             x.busy_us += (double)(t1 - t0) * 1e-3;
             if (t1 - x.last_log_ns > 20000000000ull) {
@@ -671,15 +1005,21 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     /* The post/merge kernels are HIP-only. */
     (void)lo; (void)hi; (void)n;
 #else
-    if (ct_isa() == 0) {
-        RAD_WARN("rank %d: cpu tail off: the host has neither AVX-512 VNNI nor AVX-VNNI", rank_);
+    const int isa = ct_isa();
+    if (isa == 0) {
+        RAD_WARN("rank %d: cpu tail off: the host has neither AVX-512 nor AVX-VNNI", rank_);
         return;
     }
     RAD_INFO("rank %d: cpu tail: %s kernels", rank_,
-             ct_isa() == 2 ? "AVX-512 VNNI" : "AVX-VNNI (256-bit)");
+             isa == 2 ? "AVX-512 VNNI" : isa == 3 ? "AVX-512 BW" : "AVX-VNNI (256-bit)");
     auto x = std::make_unique<CtState>();
     x->rank = rank_;
-    x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", 7), 1, 32);
+    int def_thr = 7;
+    if (ct_online_numa_nodes() >= 2) {
+        const int phys = ct_numa_phys_count(rank_ % ct_online_numa_nodes());
+        if (phys >= 12) def_thr = std::clamp(phys - 4, 7, 24);
+    }
+    x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", def_thr), 1, 32);
     x->cap = std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs);
     x->check = env_int("RADIANCE_CPU_TAIL_CHECK", 0) != 0;
     x->idle_ns = (uint64_t)std::max(1, env_int("RADIANCE_CPU_TAIL_IDLE_MS", 50)) * 1000000ull;
@@ -722,17 +1062,21 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     std::memset((void*)x->hst, 0, sizeof(CtStats));
     x->layers.resize(kCtMaxLayers);
     x->a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
+    x->a_q_lo.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 2), 0);
+    x->a_q_hi.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 2), 0);
     x->a_bias.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 8), 0);
     x->a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 128), 0.f);
     x->gbuf.assign((size_t)kCtMaxSlots * 2 * kCtMaxFf, 0.f);
     x->q_q.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
+    x->q_q_lo.assign((size_t)kCtMaxSlots * (kCtMaxFf / 2), 0);
+    x->q_q_hi.assign((size_t)kCtMaxSlots * (kCtMaxFf / 2), 0);
     x->q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
     x->q_sc.assign((size_t)kCtMaxSlots * (kCtMaxFf / 128), 0.f);
     x->last_log_ns = rad_mono_ns();
     x->group_key = registry_;
     x->group_dead = ct_group_dead_acquire(x->group_key);
     CtState* xs = x.get();
-    RAD_INFO("rank %d: cpu tail armed (int8 rotated experts): %d workers once a layer binds, at "
+    RAD_INFO("rank %d: cpu tail armed (int8 / w4nl64 rotated experts): %d workers once a layer binds, at "
              "most %d experts a layer%s, %d pool range(s), "
              "workers block after %llu ms idle, watchdog %llu ms (%llu kHz wall clock) then the "
              "card recomputes, off after %d timeouts%s",
@@ -778,6 +1122,7 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
     CtState& x = *ct_;
     void** map = x.maps + (size_t)layer * kCtMaxNe * 4;
     bool all = true;
+    int64_t n_usable = 0;
     for (int64_t e = 0; e < d.n_reg; ++e) {
         void** ent[4] = {};
         int32_t part_slots[4] = { -1, -1, -1, -1 };
@@ -785,23 +1130,42 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
         bool usable = fc > 0 && d.n_embd > 0 && program_ != nullptr;
         for (int k = 0; k < 4 && usable; ++k) {
             const rad_weight w = d.parts[e * 4 + k];
-            if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0 ||
-                (size_t)w >= program_->weights.size()) {
+            if (!w || (size_t)w >= program_->weights.size()) {
                 usable = false;
                 break;
             }
-            /* Only plain row-major int8 codes + bf16 1x128 scales (no relayout / bit-packed
-             * trellis / f32 scales) are readable by ct_worker and ct_fallback_job. */
-            const WeightInfo& wi = program_->weights[(size_t)w];
-            const uint32_t want_dt = (k == 0 || k == 2) ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
-            const int64_t want_b = (k == 0) ? (2 * fc * d.n_embd)
-                                 : (k == 1) ? (2 * fc * (d.n_embd / 128) * 2)
-                                 : (k == 2) ? (d.n_embd * fc)
-                                            : (d.n_embd * (fc / 128) * 2);
-            const int64_t got_b = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
-            if (!wi.layout_tag.empty() || wi.decl.dtype != want_dt || got_b != want_b) {
+            if ((size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0) {
+                all = false;
                 usable = false;
                 break;
+            }
+            /* Plain row-major int8 codes + bf16 1x128 scales (fmt == 0), or r4d.moew4nh64.w
+             * nibbles + r4d.moew4nh64.s fp8_e4m3 1x64 scales (fmt == 1). */
+            const WeightInfo& wi = program_->weights[(size_t)w];
+            const int64_t got_b = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+            if (d.fmt == kCtFmtW4nl64) {
+                const int64_t want_b = (k == 0) ? (fc * d.n_embd)
+                                     : (k == 1) ? (2 * fc * (d.n_embd / 64))
+                                     : (k == 2) ? (d.n_embd * (fc / 2))
+                                                : (d.n_embd * (fc / 64));
+                const bool ok_part = (k == 0 || k == 2)
+                                         ? (wi.layout_tag == "r4d.moew4nh64.w")
+                                         : (wi.layout_tag == "r4d.moew4nh64.s" &&
+                                            wi.decl.dtype == (uint32_t)RAD_F8E4M3);
+                if (!ok_part || got_b != want_b) {
+                    usable = false;
+                    break;
+                }
+            } else {
+                const uint32_t want_dt = (k == 0 || k == 2) ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
+                const int64_t want_b = (k == 0) ? (2 * fc * d.n_embd)
+                                     : (k == 1) ? (2 * fc * (d.n_embd / 128) * 2)
+                                     : (k == 2) ? (d.n_embd * fc)
+                                                : (d.n_embd * (fc / 128) * 2);
+                if (!wi.layout_tag.empty() || wi.decl.dtype != want_dt || got_b != want_b) {
+                    usable = false;
+                    break;
+                }
             }
             const WMemb& m = wmemb_[(size_t)wmemb_head_[w]];
             if (m.next >= 0) { usable = false; break; }
@@ -811,6 +1175,7 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
             part_slots[k] = m.slot;
         }
         if (usable) {
+            ++n_usable;
             std::vector<int32_t>& sl = x.layers[(size_t)layer].slots;
             for (int k = 0; k < 4; ++k)
                 if (part_slots[k] >= 0 && std::find(sl.begin(), sl.end(), part_slots[k]) == sl.end())
@@ -819,6 +1184,9 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
         for (int k = 0; k < 4; ++k)
             __atomic_store_n(&map[e * 4 + k], usable ? (void*)ent[k] : nullptr, __ATOMIC_RELAXED);
     }
+    if (all && !x.started)
+        RAD_INFO("rank %d: cpu tail: bound layer %d (%lld/%lld experts usable, fmt=%d)",
+                 rank_, layer, (long long)n_usable, (long long)d.n_reg, d.fmt);
     return all;
 }
 
@@ -880,14 +1248,16 @@ int Ctx::ct_post(const RadCpuTail* d) {
     if (d->layer < 0 || d->layer >= kCtMaxLayers || d->rows <= 0 || d->rows > kCtMaxRows ||
         d->rows * d->top_k > kCtMaxSlots || d->n_reg <= 0 || d->n_reg > kCtMaxNe ||
         d->n_embd > kCtMaxEmbd || d->n_embd % 128 || (d->a_group != 128 && d->a_group != 256) ||
-        d->n_embd % d->a_group ||
+        d->n_embd % d->a_group || (d->fmt != kCtFmtI8 && d->fmt != kCtFmtW4nl64) ||
         d->wmax > kCtMaxFf || d->wq[0] % 128 || d->wq[1] % 128 || !d->parts ||
         d->n_embd > kCtFbEmbd || d->wmax > kCtFbFf || d->wq[0] > d->wmax || d->wq[1] > d->wmax)
         return 0;   /* outside what the merge's fallback serves: the layer stays on the card */
     CtLayer& L = x.layers[(size_t)d->layer];
     if (!L.seen) {
-        L.wq[0] = d->wq[0]; L.wq[1] = d->wq[1]; L.wmax = d->wmax;
+        L.wq[0] = d->wq[0]; L.wq[1] = d->wq[1]; L.wmax = d->wmax; L.fmt = d->fmt;
         L.seen = true;
+    } else if (L.fmt != d->fmt) {
+        return 0;
     }
     if (!L.bound) {
         L.slots.clear();
@@ -922,7 +1292,8 @@ int Ctx::ct_post(const RadCpuTail* d) {
                            (const int8_t*)(aq + d->r0 * d->n_embd),
                            (const float*)(as + d->r0 * n_as * 4), (int)d->rows, (int)d->n_embd,
                            (int)n_as, (int)d->top_k, x.cap, x.check, x.box, x.done, x.ctl, d->layer,
-                           (int)d->wq[0], (int)d->wq[1], (int)d->wmax, (void*)cur_stream()))
+                           (int)d->wq[0], (int)d->wq[1], (int)d->wmax, d->fmt, d->swiglu_step,
+                           d->swiglu_limit, (void*)cur_stream()))
         return RAD_E_DEVICE;
     return 1;
 }

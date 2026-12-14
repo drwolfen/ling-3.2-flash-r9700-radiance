@@ -229,13 +229,14 @@ int ref_gated_had_quant_i8(const RadArgs* a, RadStream) {
     if (!ga->data || !q->data || !s->data) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
     const int64_t g = p_int(a, "group", 0);
-    static const char* kActs[] = { "silu", "sigmoid", "situ" };
-    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    static const char* kActs[] = { "silu", "sigmoid", "situ", "silu_step" };
+    const int act = p_enum(a, "act", kActs, 4, (int)p_int(a, "mode", 0));
     const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
-    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (act < 0 || act > 3) return RAD_E_INVAL;
     if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
         return RAD_E_INVAL;
+    if (act == 3 && (!(gcap > 0.0f) || !(ucap > 0.0f))) return RAD_E_INVAL;
     if (g > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
     if (n % 16) return RAD_E_SHAPE;                 /* whole steps, as quant_act_i8 */
     const int64_t rows = numel(q) / n;
@@ -252,6 +253,11 @@ int ref_gated_had_quant_i8(const RadArgs* a, RadStream) {
             const float gate = ldt(ga, gb + i * gs);
             const float x    = up ? ldt(up, ub + i * us) : ldt(ga, gb + (n + i) * gs);
             if (act == 2) return act_situ_gate(gate, gcap) * act_situ_up(x, ucap);
+            if (act == 3) {
+                const float g0 = std::min(act_silu(gate), gcap);
+                const float u0 = std::min(std::max(x, -ucap), ucap);
+                return g0 * u0;
+            }
             return (act == 1 ? act_sigmoid(gate) : act_silu(gate)) * x;
         };
         stt(s, r * laststride(s), had_i8_row(gated, n, g, q, rowoff(q, r, n), laststride(q)));
