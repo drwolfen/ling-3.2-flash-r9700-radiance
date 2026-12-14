@@ -118,23 +118,50 @@ struct KdaState {
         const int64_t pitch = st->state_index_pitch > 0 ? st->state_index_pitch : 1;
         int64_t D = 0, DT = 0;
         batch_split(batch, &D, &DT);
-        for (int verify = 1; verify >= 0; --verify) {
-            const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
-            if (!seqs) continue;
-            const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
-            const RadOperand init = praw(batch->ctx_lens + seq0, RAD_I32, seqs);
-            const RadOperand accepted =
-                verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
-            RAD_ISSUE_N(ctx, op_conv, rows, brows(w.qkv, rows), RAD_W(taps),
-                        kv_cache(history, layer), cu, RAD_NONE,
-                        praw(cv->state_index + seq0, RAD_I32, seqs), init, accepted,
-                        brows(w.conv, rows));
-            RAD_ISSUE_N(ctx, verify ? op_verify : op_prefill, rows, bcol(w.conv, 0, width, rows),
-                        bcol(w.conv, width, width, rows), bcol(w.conv, 2 * width, width, rows),
-                        brows(w.a, rows), brows(w.beta, rows), RAD_W(alog), RAD_W(bias),
-                        kv_cache(state, layer),
-                        praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch), cu, accepted,
-                        init, brows(w.out, rows));
+        const int64_t P = S - D;
+        const int64_t ck = batch->ckpt_cut;
+        const bool ck_split = P == 1 && D == 0 && ck > 0 && ck < T && batch->ckpt_cu;
+        if (ck_split) {
+            /* In-step checkpoint (RadBatch::ckpt_cut): run [0, ck) and [ck, T) as two pieces
+             * through ple_conv and kda_update, snapshotting recurrent + conv state at ck. */
+            for (int64_t p = 0; p < 2; ++p) {
+                const int64_t n = p == 0 ? ck : T - ck;
+                const RadOperand cu = praw(batch->ckpt_cu + p, RAD_I32, 2);
+                const RadOperand init =
+                    praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1);
+                RAD_ISSUE_N(ctx, op_conv, n, brows(w.qkv, T), RAD_W(taps),
+                            kv_cache(history, layer), cu, RAD_NONE,
+                            praw(cv->state_index, RAD_I32, 1), init, RAD_NONE,
+                            brows(w.conv, T));
+                RAD_ISSUE_N(ctx, op_prefill, n, bcol(w.conv, 0, width, T),
+                            bcol(w.conv, width, width, T), bcol(w.conv, 2 * width, width, T),
+                            brows(w.a, T), brows(w.beta, T), RAD_W(alog), RAD_W(bias),
+                            kv_cache(state, layer), praw2(st->state_index, RAD_I32, 1, pitch),
+                            cu, RAD_NONE, init, brows(w.out, T));
+                if (p == 0) {
+                    rad_ckpt_snap(ctx, state, layer);
+                    rad_ckpt_snap(ctx, history, layer);
+                }
+            }
+        } else {
+            for (int verify = 1; verify >= 0; --verify) {
+                const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
+                if (!seqs) continue;
+                const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
+                const RadOperand init = praw(batch->ctx_lens + seq0, RAD_I32, seqs);
+                const RadOperand accepted =
+                    verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
+                RAD_ISSUE_N(ctx, op_conv, rows, brows(w.qkv, rows), RAD_W(taps),
+                            kv_cache(history, layer), cu, RAD_NONE,
+                            praw(cv->state_index + seq0, RAD_I32, seqs), init, accepted,
+                            brows(w.conv, rows));
+                RAD_ISSUE_N(ctx, verify ? op_verify : op_prefill, rows, bcol(w.conv, 0, width, rows),
+                            bcol(w.conv, width, width, rows), bcol(w.conv, 2 * width, width, rows),
+                            brows(w.a, rows), brows(w.beta, rows), RAD_W(alog), RAD_W(bias),
+                            kv_cache(state, layer),
+                            praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch), cu, accepted,
+                            init, brows(w.out, rows));
+            }
         }
         RAD_ISSUE_N(ctx, op_norm, T, brows(w.out, T), brows(w.gate, T), RAD_W(norm),
                     brows(w.out, T));

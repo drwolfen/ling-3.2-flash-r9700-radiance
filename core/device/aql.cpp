@@ -689,6 +689,9 @@ struct Stream {
      * packets before it may then still run while later packets launch. */
     bool            frontier_open = false;
     bool            prev_chained = false;
+    /* Consecutive packets published without the HSA barrier bit (chained or overlap): capped at
+     * kChainUnbarredMax so reserve() and tape_idle()'s kReserveMargin proof always holds. */
+    uint32_t        unbarred = 0;
     /* Whether a packet that adds nothing to the counter (a plain kernel) may still be running: one
      * launched since the last packet whose barrier bit held it behind everything before. A chained
      * kernel's wait covers only chained blocks, so while this is set the next one keeps its bit. */
@@ -822,9 +825,51 @@ void dump_queues(const char* where) {
             const uint16_t h = __atomic_load_n(&p->header, __ATOMIC_ACQUIRE);
             const int type = (h >> HSA_PACKET_HEADER_TYPE) & 0xff;
             if (type == HSA_PACKET_TYPE_KERNEL_DISPATCH) {
-                std::lock_guard<std::mutex> nl(g_names_mu);
-                auto it = g_names.find(p->kernel_object);
-                what = "kernel " + (it != g_names.end() ? it->second : fmt("%#" PRIx64, p->kernel_object));
+                {
+                    std::lock_guard<std::mutex> nl(g_names_mu);
+                    auto it = g_names.find(p->kernel_object);
+                    what = "kernel " + (it != g_names.end() ? it->second : fmt("%#" PRIx64, p->kernel_object));
+                    if (rd > 0 && wr - rd <= s->mask) {
+                        auto* prev = static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
+                                     ((rd - 1) & s->mask);
+                        const uint16_t ph = __atomic_load_n(&prev->header, __ATOMIC_ACQUIRE);
+                        const int ptype = (ph >> HSA_PACKET_HEADER_TYPE) & 0xff;
+                        if (ptype == HSA_PACKET_TYPE_KERNEL_DISPATCH) {
+                            auto pit = g_names.find(prev->kernel_object);
+                            what += " [prev=" + (pit != g_names.end()
+                                                     ? pit->second
+                                                     : fmt("%#" PRIx64, prev->kernel_object)) + "]";
+                        } else if (ptype == HSA_PACKET_TYPE_INVALID) {
+                            /* CP zeroes consumed headers to INVALID on some firmware while leaving
+                             * kernel_object intact in the slot. */
+                            auto pit = g_names.find(prev->kernel_object);
+                            what += pit != g_names.end() ? " [prev=" + pit->second + "]"
+                                                         : " [prev=invalid]";
+                        } else if (ptype == HSA_PACKET_TYPE_BARRIER_AND) {
+                            what += " [prev=barrier-and]";
+                        } else {
+                            what += fmt(" [prev=type %d]", ptype);
+                        }
+                    }
+                }
+                if (s->chain_ctr && p->kernarg_address && s->karg &&
+                    what.find("r4dchain") != std::string::npos) {
+                    const uintptr_t ka = (uintptr_t)p->kernarg_address;
+                    const uintptr_t base = (uintptr_t)s->karg;
+                    const size_t ring_bytes = (size_t)(s->mask + 1) * kKargSlot;
+                    if (ka >= base && ka + kKargSlot <= base + ring_bytes) {
+                        const auto* rec = reinterpret_cast<const volatile uint64_t*>(ka + RAD_CHAIN_KARG_OFF);
+                        const uint64_t r0 = rec[0], r1 = rec[1], r2 = rec[2], r3 = rec[3];
+                        const bool valid = r0 == RAD_CHAIN_MAGIC &&
+                                           r3 == (r0 ^ r1 ^ r2 ^ RAD_CHAIN_CHECK);
+                        const uint64_t ctr = *reinterpret_cast<const volatile uint64_t*>(s->chain_ctr);
+                        const uint64_t issued = __atomic_load_n(&s->chain_issued, __ATOMIC_RELAXED);
+                        what += fmt(" chain(valid=%d target=%" PRIu64 " ctr=%" PRIu64
+                                    " issued=%" PRIu64 " bar=%d)",
+                                    valid ? 1 : 0, r1, ctr, issued, s->hdp ? 1 : 0);
+                        if (!valid) what += fmt(" magic=%#" PRIx64, r0);
+                    }
+                }
             } else if (type == HSA_PACKET_TYPE_BARRIER_AND) {
                 auto* b = reinterpret_cast<hsa_barrier_and_packet_t*>(p);
                 what = "barrier-and";
@@ -1127,9 +1172,11 @@ int64_t stuck_ms() {
 
 /* Reserves packet `idx` once the packet processor has consumed far enough that its slot is free.
  * A launched barrier-bit packet means every packet before it has completed, which a kernel
- * argument slot (read for the kernel's whole run) needs. A played tape clears the bit on at most
- * kTapeOverlapRun consecutive packets (TapeRec::overlap), so the margin is that run plus one. */
-constexpr uint64_t kReserveMargin = (uint64_t)kTapeOverlapRun + 2;
+ * argument slot (read for the kernel's whole run) needs. Consecutive unbarred dispatches (both
+ * tape overlaps and chained launches) are capped at kChainUnbarredMax, so the margin is that run
+ * plus two. */
+constexpr uint32_t kChainUnbarredMax = 64;
+constexpr uint64_t kReserveMargin = (uint64_t)kChainUnbarredMax + 2;
 
 /* The wait for room in a full ring sleeps rather than spins. A full queue holds thousands of
  * packets the card has yet to run, at least ~3 us each (the dispatch floor), so the card is many
@@ -1293,15 +1340,16 @@ inline int acquire_scope(Stream* s, uint64_t idx, bool forced, bool* asked) {
     const bool lap = (int64_t)idx - s->last_sys_acq >= (int64_t)(kQueuePackets / 2);
     *asked = forced || lap || s->epoch != ep;
     if (*asked) {
-        s->last_sys_acq = (int64_t)idx;
         s->epoch = ep;
         /* The prefetch stream reads no data the host writes, so a host write or epoch does not
          * make it acquire at system scope (that would only invalidate the L2 under the compute
          * stream). Its own kernel arguments are host-written into its ring like any stream's,
          * though: after the ring laps, an agent-scope acquire leaves the slot's old line in the
          * L2 and a launch could run with the previous lap's arguments. The half lap keeps the
-         * system acquire: one in 2048 prefetch launches. */
+         * system acquire: one in 2048 prefetch launches. Advance `last_sys_acq` only when a
+         * system-scope acquire actually runs so epoch bumps never defer the half-lap flush. */
         if (s->agent_only && !forced && !lap) return HSA_FENCE_SCOPE_AGENT;
+        s->last_sys_acq = (int64_t)idx;
         return HSA_FENCE_SCOPE_SYSTEM;
     }
     return HSA_FENCE_SCOPE_AGENT;
@@ -1394,6 +1442,7 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     const int rc = reserve(s, &idx);
     if (rc < 0) { s->unlock(); return rc; }
     s->prev_chained = false;
+    s->unbarred = 0;
     s->plain_inflight = false;
     s->peer_inflight = false;
     s->chain_frontier = s->chain_issued;
@@ -1460,25 +1509,32 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     p->reserved2 = 0;
     p->completion_signal.handle = 0;
     constexpr uint16_t setup = 3u << HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
-    /* A chained kernel (RadKernelChainFn, named r4dchain*): its record in the slot's tail. */
+    /* A chained kernel (RadKernelChainFn, named r4dchain*): its record in the slot's tail.
+     * Never chain a dispatch that requires a system-scope release (e.g. non-local host/peer
+     * memset/copy): rad_chain_done() only signals at agent scope and would let the next chained
+     * kernel run before L2 flushes to host/peer memory. */
     const bool chain = k->chained && rad_dev_chain_enabled() && s->chain_ctr && s->chain_ok &&
-                       n <= RAD_CHAIN_KARG_OFF;
+                       n <= RAD_CHAIN_KARG_OFF && !(fence & kFenceReleaseSystem);
     if (k->chained) chain_record(s, slot, chain, s->chain_issued);
     const bool bare = chain && chain_bare(s);
     if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence, chain, bare);
     /* Attach the ride after the tape copied the packet: a recorded packet carries no signal, and
-     * a play attaches whichever ride is pending then (PlayRun::put). */
-    if (s->ride.handle) {
+     * a play attaches whichever ride is pending then (PlayRun::put). A ride signal may release an
+     * SDMA copy (rad_xp_list) that bypasses L2, so flush L2 at system scope on ride release. */
+    const bool has_ride = s->ride.handle != 0;
+    if (has_ride) {
         p->completion_signal = s->ride;
         s->ride.handle = 0;
     }
     bool asked = false;
     const int acq = acquire_scope(s, idx, (fence & kFenceAcquireSystem) != 0, &asked);
-    const int rel = (fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
+    const int rel = ((fence & kFenceReleaseSystem) || has_ride) ? HSA_FENCE_SCOPE_SYSTEM
+                                                                : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
-     * the bit, since its completion must cover everything before it. */
+     * the bit, since its completion must cover everything before it. Also keep the bit once
+     * `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg slot. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !(s->peer_inflight && card_shared(s)));
+                        !(s->peer_inflight && card_shared(s)) && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1489,6 +1545,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     s->frontier_open = !keep;
     if (chain) s->chain_issued += blocks_of(p);
     s->prev_chained = chain;
+    s->unbarred = keep ? 0u : s->unbarred + 1u;
     s->plain_inflight = keep ? !chain : s->plain_inflight || !chain;
     s->peer_inflight = keep ? t_peer : s->peer_inflight || t_peer;
     s->unlock();
@@ -1577,7 +1634,8 @@ struct PlayRun {
         /* A ride left pending by host work between played stretches (rad_ride) is completed by
          * the first played dispatch, as with an issued one. If a record already rides on this
          * dispatch, the ride waits for the next. */
-        if (!done.handle && s->ride.handle) {
+        const bool has_ride = !done.handle && s->ride.handle != 0;
+        if (has_ride) {
             done = s->ride;
             s->ride.handle = 0;
         }
@@ -1592,7 +1650,7 @@ struct PlayRun {
          * the tape's copy is shared by every play, and the next step's play may be written while
          * this one runs. */
         const bool chain = r.chain && tape && s->chain_ctr && s->chain_ok &&
-                           r.karg_len <= RAD_CHAIN_KARG_OFF;
+                           r.karg_len <= RAD_CHAIN_KARG_OFF && !(r.fence & kFenceReleaseSystem);
         /* A dispatch that depends on what precedes it; the rest overlap the packets in flight
          * (they touch nothing issued since the last dependent one). A plain overlap counts as
          * dependent while the frontier is open: the analysis let it start beside the last
@@ -1611,7 +1669,8 @@ struct PlayRun {
         }
         bool asked = false;
         const int acq = acquire_scope(s, idx, (r.fence & kFenceAcquireSystem) != 0, &asked);
-        int rel = (r.fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
+        int rel = ((r.fence & kFenceReleaseSystem) || has_ride) ? HSA_FENCE_SCOPE_SYSTEM
+                                                                : HSA_FENCE_SCOPE_AGENT;
         if (rel < rel_min) rel = rel_min;
         /* A dispatch carrying a record keeps the bit: its completion must cover everything before
          * it on the queue, which an unordered dispatch's does not. A chained kernel behind another chained one
@@ -1625,6 +1684,7 @@ struct PlayRun {
         /* Nor behind a collective on a shared card, which covers a chained overlap as well: its
          * prologue waits for blocks that may be the collective's. */
         if (chain && s->peer_inflight && card_shared(s)) ordered = true;
+        if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
             stamp->chained = chain;
@@ -1644,6 +1704,7 @@ struct PlayRun {
         }
         if (chain) s->chain_issued += blocks_of(p);
         s->prev_chained = chain;
+        s->unbarred = ordered ? 0u : s->unbarred + 1u;
         s->plain_inflight = ordered ? !chain : s->plain_inflight || !chain;
         s->peer_inflight = ordered ? r.peer != 0 : s->peer_inflight || r.peer != 0;
         s->wr = idx + 1;
@@ -1764,10 +1825,33 @@ int stream_drain(Stream* s) {
     }
     hsa_signal_t sig = thread_signal();
     if (!sig.handle) return RAD_E_DEVICE;
+    hsa_signal_t ride{0};
+    {
+        std::lock_guard<Stream> qlk(*s);
+        ride = s->ride;
+        s->ride.handle = 0;
+    }
+    auto restore_ride = [&]() {
+        if (!ride.handle) return;
+        std::lock_guard<Stream> qlk(*s);
+        if (!s->ride.handle) s->ride = ride;
+    };
     hsa_signal_silent_store_relaxed(sig, 1);
     uint64_t idx = 0;
-    RAD_TRY(barrier(s, hsa_signal_t{0}, sig, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_SYSTEM, &idx));
-    return host_wait(sig);
+    if (const int rc = barrier(s, hsa_signal_t{0}, sig, HSA_FENCE_SCOPE_SYSTEM,
+                               HSA_FENCE_SCOPE_SYSTEM, &idx); rc < 0) {
+        restore_ride();
+        return rc;
+    }
+    if (const int rc = host_wait(sig); rc < 0) {
+        restore_ride();
+        return rc;
+    }
+    /* An unconsumed rad_ride signal cannot be left armed after the stream drains: everything before
+     * this drain is now globally visible, so releasing it unblocks any SDMA list or waiter instead
+     * of deadlocking or causing subsequent rad_ride() calls to fail with RAD_E_STATE. */
+    if (ride.handle) hsa_signal_store_screlease(ride, 0);
+    return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ where a pointer lives */
@@ -1979,6 +2063,7 @@ int a_stream_create(RadStream* out, int high_priority) {
             r->chain_frontier = 0;
             r->frontier_open = false;
             r->prev_chained = false;
+            r->unbarred = 0;
             r->plain_inflight = false;
             r->peer_inflight = false;
             r->ride.handle = 0;
@@ -2187,6 +2272,9 @@ struct Sig {
     hsa_agent_t  agent{};                                  /* where it was recorded */
     std::vector<std::pair<uint32_t, uint64_t>> waiters;    /* queue id, packet index */
     bool         stamped = false;                          /* its times not read yet (stamp_hold) */
+    /* Threads currently inside host_wait(g->h) in a_event_sync(): keeps the signal out of the free
+     * list even if another thread re-records or destroys the event after g->h reaches 0. */
+    std::atomic<int>      host_waiters{0};
     /* A prefetch DMA queue's list polls it (a_xp_list): the card whose queue, -1 for none, and the
      * list number the queue writes to its finish word once the engine is past the poll. A DMA
      * poll is no queue packet, so `waiters` cannot hold it. */
@@ -2212,7 +2300,9 @@ bool xp_list_finished(int ord, uint32_t k);
  * prefetch DMA list that has not yet read it (`xp_dev`). Reused then, its next user's 1 would be
  * what that wait sees, and the wait would hang behind work that waits for it. */
 bool reusable(const Sig* g) {
-    if (g->stamped || hsa_signal_load_relaxed(g->h) != 0) return false;
+    if (g->stamped || g->host_waiters.load(std::memory_order_acquire) > 0 ||
+        hsa_signal_load_relaxed(g->h) != 0)
+        return false;
     for (const auto& w : g->waiters) {
         hsa_queue_t* q = queue_of(w.first);
         if (q && hsa_queue_load_read_index_relaxed(q) <= w.second) return false;
@@ -2410,6 +2500,7 @@ int a_event_wait(RadStream rs, RadEvent re) {
 int a_event_query(RadEvent re) {
     Event* e = ev_of(re);
     if (!e) return RAD_E_INVAL;
+    if (G().faulted.load(std::memory_order_acquire)) return RAD_E_DEVICE;
     std::lock_guard<std::mutex> lk(e->mu);
     if (!e->cur) return 1;
     return hsa_signal_load_scacquire(e->cur->h) == 0 ? 1 : 0;
@@ -2424,13 +2515,18 @@ int a_event_sync(RadEvent re) {
                          "records raise no interrupt a host wait could block on");
         return RAD_E_INVAL;
     }
-    hsa_signal_t sig;
+    Sig* g = nullptr;
+    hsa_signal_t sig{};
     {
         std::lock_guard<std::mutex> lk(e->mu);
         if (!e->cur) return RAD_OK;
-        sig = e->cur->h;
+        g = e->cur;
+        sig = g->h;
+        g->host_waiters.fetch_add(1, std::memory_order_acq_rel);
     }
-    return host_wait(sig);
+    const int rc = host_wait(sig);
+    g->host_waiters.fetch_sub(1, std::memory_order_release);
+    return rc;
 }
 
 /* The next dispatch on this device's queues acquires at system scope. */
@@ -2541,6 +2637,9 @@ RadTape a_tape_end(int keep) {
             return nullptr;
         }
         std::memcpy(ka, t->karg_host.data(), t->karg_host.size());
+        /* Zero the trailing kKargSlot padding so a non-chained r4dchain* kernel replayed near the
+         * end of the tape never reads a stale RadChainRec from recycled VRAM/host memory. */
+        std::memset(static_cast<char*>(ka) + t->karg_host.size(), 0, kKargSlot);
         _mm_sfence();
         /* ka may recycle recently freed VRAM still hot in GPU L2; flush HDP and bump host_epoch
          * so the first play of this tape invalidates L2 before any plain kernel reads t->karg. */
@@ -3813,7 +3912,10 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         int rc = barrier(s, hsa_signal_t{0}, in->h, HSA_FENCE_SCOPE_NONE,
                          card ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_NONE);
         if (rc != RAD_OK) {
-            /* The queue has faulted and nothing was submitted: `in` will never complete. */
+            /* The queue has faulted and nothing was submitted: disarm both signals before retiring
+             * so reusable() can recycle them instead of leaking them permanently. */
+            hsa_signal_silent_store_relaxed(in->h, 0);
+            hsa_signal_silent_store_relaxed(out->h, 0);
             sig_retire(in);
             sig_retire(out);
             dma.clear();
@@ -3821,6 +3923,7 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         }
         {
             std::lock_guard<std::mutex> lk(dq->mu);
+            const uint64_t saved_w = dq->w;
             const uint64_t ia = sig_value_addr(in), oa = sig_value_addr(out);
             const uint32_t poll[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
                                        (uint32_t)ia, (uint32_t)(ia >> 32), 0u, 0xffffffffu,
@@ -3873,7 +3976,12 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
                     dq->lists = k;
                 }
             }
-            dma_kick(dq);
+            if (rc == RAD_OK) {
+                dma_kick(dq);
+            } else {
+                /* Roll back the write pointer so a truncated packet list is never kicked. */
+                dq->w = saved_w;
+            }
         }
         /* If the ring refused the list, release `out` so the stream does not wait on it forever. */
         if (rc != RAD_OK) hsa_signal_store_screlease(out->h, 0);

@@ -1171,6 +1171,90 @@ int run_paged_verify(int heads, int context, std::mt19937& rng) {
     return fails;
 }
 
+/* Same verify==decode bit-exactness check for the i8kv 16-head WMMA matrix path (heads=32,
+ * rows=1..8 all share splits=32 within the 16.06 MiB scratch). */
+int run_paged_verify_i8kv(int heads, int context, std::mt19937& rng) {
+    constexpr int PB = 16, RD = 64, W_B = D + RD, W_I8 = W_B + 4, kMaxRows = 8;
+    const int pages = (context + kMaxRows + PB - 1) / PB;
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    std::vector<int8_t> kvi((size_t)pages * PB * W_I8, 0);
+    std::vector<uint16_t> qb((size_t)kMaxRows * heads * D), rb((size_t)kMaxRows * heads * RD),
+        gb((size_t)kMaxRows * heads);
+    for (auto& v : qb) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    for (auto& v : rb) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    for (auto& v : gb) v = rad_f32_to_bf16(nrm(rng));
+    for (int r = 0; r < pages * PB; ++r) {
+        const uint16_t kh = rad_f32_to_f16(0.01f + 0.02f * std::fabs(nrm(rng)));
+        const uint16_t vh = rad_f32_to_f16(0.01f + 0.02f * std::fabs(nrm(rng)));
+        int8_t* dst = kvi.data() + (size_t)r * W_I8;
+        for (int c = 0; c < W_B; ++c)
+            dst[c] = (int8_t)std::clamp((int)std::lrint(nrm(rng) * 32.0f), -127, 127);
+        std::memcpy(dst + W_B, &kh, 2);
+        std::memcpy(dst + W_B + 2, &vh, 2);
+    }
+    std::vector<int> page(pages);
+    for (int i = 0; i < pages; ++i) page[i] = i;
+    std::shuffle(page.begin(), page.end(), rng);
+    auto launch = [&](int row0, int rows, int used, std::vector<uint16_t>& out) {
+        const int blocks = (used + PB - 1) / PB;
+        std::vector<int> bt(page.begin(), page.begin() + blocks), su = { used }, cu = { 0, rows };
+        RadTensor t[8] = { tens(qb.data() + (size_t)row0 * heads * D, RAD_BF16, { rows, heads, D }),
+                           tens(rb.data() + (size_t)row0 * heads * RD, RAD_BF16,
+                                { rows, heads, RD }),
+                           tens(kvi.data(), RAD_I8, { pages, 1, PB, W_I8 }),
+                           tens(bt.data(), RAD_I32, { 1, blocks }),
+                           tens(su.data(), RAD_I32, { 1 }),
+                           tens(cu.data(), RAD_I32, { 2 }),
+                           tens(gb.data() + (size_t)row0 * heads, RAD_BF16, { rows, heads }),
+                           tens(out.data() + (size_t)row0 * heads * D, RAD_BF16,
+                                { rows, heads, D }) };
+        RadParam p[6]{};
+        const char* keys[5] = { "M", "heads", "latent_dim", "rope_dim", "block_size" };
+        const long long vals[5] = { rows, heads, D, RD, PB };
+        for (int i = 0; i < 5; ++i) {
+            p[i].key = keys[i];
+            p[i].kind = RAD_P_INT;
+            p[i].ival = vals[i];
+        }
+        p[5].key = "scale";
+        p[5].kind = RAD_P_F64;
+        p[5].dval = 1.0 / std::sqrt(192.0);
+        RadArgs a{};
+        a.t = t;
+        a.n_t = 8;
+        a.p = p;
+        a.n_p = 6;
+        /* Size scratch as the engine's max-batch hook (32 rows), matching production. */
+        RadParam sp[6];
+        std::memcpy(sp, p, sizeof p);
+        sp[0].ival = 32;
+        RadArgs sa = a;
+        sa.p = sp;
+        const int64_t need = r4d_rad_mla_attn_paged_scratch(&sa);
+        if (need < 0) return (int)need;
+        std::vector<char> scratch((size_t)need + 16, 0);
+        a.scratch = scratch.data() + ((16 - ((uintptr_t)scratch.data() & 15)) & 15);
+        a.scratch_bytes = need;
+        return r4d_rad_mla_attn_paged_i8kv(&a, nullptr);
+    };
+    int fails = 0;
+    for (int rows : { 2, 3, 4, 5, 8 }) {
+        std::vector<uint16_t> verify((size_t)rows * heads * D), single(verify.size());
+        int rc = launch(0, rows, context + rows, verify);
+        for (int i = 0; i < rows && rc == RAD_OK; ++i) rc = launch(i, 1, context + i + 1, single);
+        int same = 0;
+        for (int i = 0; i < rows; ++i)
+            same += !std::memcmp(&verify[(size_t)i * heads * D], &single[(size_t)i * heads * D],
+                                 (size_t)heads * D * 2);
+        const bool ok = rc == RAD_OK && same == rows;
+        std::printf("paged verify i8kv: %2d heads, context %4d, %2d rows: %2d/%2d rows equal the "
+                    "single-row decode bit for bit  %s\n",
+                    heads, context, rows, same, rows, ok ? "PASS" : "FAIL");
+        fails += !ok;
+    }
+    return fails;
+}
+
 /* The E4M3-cache twins (r4d_rad_mla_attn*_fp8kv): every E4M3 value is a bf16, so each kernel form
  * on a cache of codes must give the bytes its bf16 instance gives on the same cache decoded to
  * bf16. Each launcher also refuses the other cache dtype. */
@@ -2127,6 +2211,14 @@ int main(int argc, char** argv) {
         fails += run_paged_i8kv("paged i8kv (scaled): decode M=5", 8, 16, { 2, 3 }, { 40, 35 }, true, rng_i8d, false);
         std::mt19937 rng_i8t(20261115u);
         fails += run_paged_i8kv("paged i8kv (scaled): tile M=64", 8, 16, { 64 }, { 80 }, true, rng_i8t, false);
+        std::mt19937 rng_i8m1(20261116u);
+        fails += run_paged_i8kv("paged i8kv matrix (H=32): M=1", 32, 16, { 1 }, { 197 }, true, rng_i8m1, false);
+        std::mt19937 rng_i8m5(20261117u);
+        fails += run_paged_i8kv("paged i8kv matrix (H=32): M=5", 32, 16, { 2, 3 }, { 73, 145 }, true, rng_i8m5, false);
+        std::mt19937 rng_i8mu(20261118u);
+        fails += run_paged_i8kv("paged i8kv matrix (H=32 ungated): M=4", 32, 16, { 4 }, { 64 }, false, rng_i8mu, false);
+        std::mt19937 rng_i8v(20261119u);
+        for (int context : { 40, 260 }) fails += run_paged_verify_i8kv(32, context, rng_i8v);
     }
     /* The decompressed prefill's two ops (the note's steps 1 and 3): the expand against an f64
      * GEMM, the gate + slice against its own chain. */

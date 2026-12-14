@@ -634,7 +634,7 @@ struct LingMla {
         op_ar = GlmTp::reduce(b, g, w.out);
         return g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }
-    void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false) const {
+    void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false, bool kv_only = false) const {
         const auto* kb = kv_batch(batch, kv);
         if (!kb || !kb->slot_mapping || !kb->block_table || !kb->seqused) {
             rad_step_fail(c, "bailing_hybrid MLA requires the latent cache's slot mapping, block "
@@ -643,6 +643,17 @@ struct LingMla {
         }
         const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadOperand pos = rope_posmc(g, batch, T);
+        if (kv_only) {
+            /* Non-final MTP history chunk: only latent KV cache slots are consumed by later steps;
+             * skip Q/gate projections, attention, output projection, and all-reduce. */
+            kv_a.step(c, w.input, w.row, T);
+            RAD_ISSUE_N(c, op_kv_norm, T, bcol(w.row, 0, s.latent, T), RAD_W(kv_gain),
+                        bcol(w.row, 0, s.latent, T));
+            RAD_ISSUE_N(c, op_k_rope, T, bcol(w.row, s.latent, s.rope, T), pos);
+            RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, cw / 2, T), bcol(w.row, cw / 2, cw / 2, T),
+                        praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
+            return;
+        }
         const ActQ& qin = s.q_lora ? w.qa : w.input;
         if (s.q_lora) {
             q_a_proj.step(c, w.input, w.qa.x, T);
@@ -674,9 +685,11 @@ struct LingMla {
         RAD_ISSUE_N(c, op_k_rope, T, bcol(w.row, s.latent, s.rope, T), pos);
         RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, cw / 2, T), bcol(w.row, cw / 2, cw / 2, T),
                     praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
-        if (prefill_decomp && batch->phase != RAD_PHASE_DECODE && batch->n_spec == 0 &&
-            !batch->spec_parent && batch->q_lens && (batch->max_ctx_len <= 0 || batch->ctx_lens) &&
-            T >= 64) {
+        const bool draft_final_prefill =
+            batch->draft_pass < 0 && batch->n_draft_out == 1 && S == 1 && T >= 64;
+        if (prefill_decomp && !batch->spec_parent && batch->q_lens &&
+            (batch->max_ctx_len <= 0 || batch->ctx_lens) && T >= 64 &&
+            ((batch->phase != RAD_PHASE_DECODE && batch->n_spec == 0) || draft_final_prefill)) {
             /* Decompressed prefill path (M >= 64): pack query, expand the chunk's own rows into
              * per-sequence slots (writing the scratch identity page table), run causal partial
              * over the chunk, then walk history in bounded kScratchRows blocks (expand from
@@ -1528,8 +1541,11 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     m.mtp.step_inputs(c, batch);
     auto& l = m.draft;
     l.norm.step(c, T);
+    if (batch->draft_pass < 0 && batch->n_draft_out <= 0) {
+        l.attn.step(c, batch, false, /*kv_only=*/true);
+        return;
+    }
     l.attn.step(c, batch);
-    if (batch->draft_pass < 0 && batch->n_draft_out <= 0) return;
     m.mtp.step_join(c, batch, m.y);
     const int64_t hr = GlmMtp::head_rows(batch);
     if (m.op_shared_one && hr > 0) RAD_ISSUE_N(c, m.op_shared_one, hr, brows(m.mw.sgate, hr));
@@ -1589,6 +1605,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     if (cfg(meta, "num_nextn_predict_layers", 0) == 1) out->draft_depth = GlmMtp::kDepth;
     out->shape_probe_ok = 1;      /* declare() writes scratch under shape_probe */
+    out->ckpt_snap_ok = 1;        /* KdaState snapshots linear + conv state at ckpt_cut */
     out->kv_fp8_ok = 1;
     out->state_f16_ok = 1;
     const char* ch = std::getenv("RADIANCE_LING_CHAIN");
