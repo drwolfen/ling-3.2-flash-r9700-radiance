@@ -1,0 +1,92 @@
+# ling-3.2-flash-ud-iq5kda-w4nl64.recipe -- Unsloth-style dynamic high-precision tiering for Ling-3.2-flash
+# (`bailing_moe_v3_vl`) on uniform trunk_g8=128 + w4nl64 routed experts:
+# - 70,656 routed experts (blk.4..72): w4nl64 (reused untouched from iq8rkda-w4nl64.rad)
+# - output.weight (lm_head): i8 group=128 scale=bf16 search (AQL-chained logits_gemm_i8)
+# - glm_router.weight: native bf16 (AQL-chained gemm_nt_f32_bf16, -276 MiB/card vs f32)
+# - Protected 8-bit (i8 group=128 fwht128): blk.0..1, blk.68..72, all 10 MLA layers, all 63 KDA attn_forget
+# - Mid-layer 6-bit IQ6R (codes=u6 zero=u6 group=128 fwht128): KDA attn_output (blk.2..67 non-MLA)
+# - Mid-layer 5-bit IQR-V1 Lloyd-Max Gaussian table (group=128 fwht128): KDA attn_qkv/attn_gate, dense blk.2..3, shexp blk.4..67
+
+# 1. Routed experts (reused untouched via rad-convert --reuse)
+blk.*.ffn_*_exps.*.weight            rtn  table=w4nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=absmax
+
+# 2. Output head (AQL-chained logits_gemm_i8)
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# 3. Protected MLA projections (all 10 MLA layers: 7, 15, 23, 31, 39, 47, 55, 63, 71, 72)
+blk.*.attn_q_a.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_q_rope.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_q_nope.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_kv_a.weight               cast dtype=bf16
+blk.*.attn_kv_b.weight               cast dtype=bf16
+blk.*.attn_head_gate.weight          cast dtype=bf16
+blk.7.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.15.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.23.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.31.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.39.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.47.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.55.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.63.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.71.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.72.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# 4. Protected all-layer KDA recurrent decay gate (attn_forget) at 8-bit
+blk.*.attn_forget.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# 5. Protected first 2 dense/KDA layers (blk.0, blk.1) and final 5 trunk+MTP layers (blk.68..72) at 8-bit
+blk.0.attn_qkv.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.attn_gate.weight               rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_gate_up.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_down.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.1.attn_qkv.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.1.attn_gate.weight               rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.1.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.1.ffn_gate_up.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.1.ffn_down.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.68.attn_qkv.weight               rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.68.attn_gate.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.68.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.68.ffn_gate_up_shexp.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.68.ffn_down_shexp.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.69.attn_qkv.weight               rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.69.attn_gate.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.69.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.69.ffn_gate_up_shexp.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.69.ffn_down_shexp.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.70.attn_qkv.weight               rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.70.attn_gate.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.70.attn_output.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.70.ffn_gate_up_shexp.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.70.ffn_down_shexp.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.71.ffn_gate_up_shexp.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.71.ffn_down_shexp.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.72.ffn_gate_up_shexp.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.72.ffn_down_shexp.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# 6. Mid-layer KDA output projection (blk.2..67 non-MLA): 6-bit IQ6R
+blk.*.attn_output.weight             rtn  codes=u6 zero=u6 group=128 scale=bf16 transform=fwht128 rule=search
+
+# 7. Mid-layer KDA qkv/gate, dense blk.2..3 MLPs, and blk.4..67 shared experts: 5-bit IQR-V1 Hadamard Lloyd-Max Gaussian table
+blk.*.attn_qkv.weight                rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 transform=fwht128 rule=search
+blk.*.attn_gate.weight               rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 transform=fwht128 rule=search
+blk.*.ffn_gate_up.weight             rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 transform=fwht128 rule=search
+blk.*.ffn_down.weight                rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 transform=fwht128 rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 transform=fwht128 rule=search
+blk.*.ffn_down_shexp.weight          rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 transform=fwht128 rule=search
+
+# 8. Router (native bf16) + norms & scalars (f32)
+blk.*.glm_router.weight              cast dtype=bf16
+blk.*.glm_router.correction          cast dtype=f32
+blk.*.attn_norm.weight               cast dtype=f32
+blk.*.attn_q_a_norm.weight           cast dtype=f32
+blk.*.attn_kv_a_norm.weight          cast dtype=f32
+blk.*.ffn_norm.weight                cast dtype=f32
+blk.*.ssm_norm.weight                cast dtype=f32
+blk.*.ssm_a                          cast dtype=f32
+blk.*.ssm_dt_bias                    cast dtype=f32
+output_norm.weight                   cast dtype=f32
+mtp.enorm.weight                     cast dtype=f32
+mtp.hnorm.weight                     cast dtype=f32
+mtp.output_norm.weight               cast dtype=f32

@@ -428,20 +428,21 @@ TEST(iq8r_shared_down_sets_its_inputs_group) {
 TEST(bf16_and_four_bit_containers_keep_their_graphs) {
     struct Case { bool flash, w4; int world, rank; uint64_t hash; };
     /* Hash pins reflect Step 2A LayerFold + ar_rmsnorm fusion + shared_one_external +
-     * mw.ecnt RAD_BUF_PERSIST + world=2 decode decl_prefetch beside all-reduce. */
+     * mw.ecnt RAD_BUF_PERSIST + world=2 decode decl_prefetch beside all-reduce +
+     * native BF16 glm_router.weight declaration when stored BF16. */
     const Case cases[] = {
-        { false, false, 1, 0, (uint64_t)-4700925945138860530LL },
-        { false, false, 2, 0, (uint64_t)-7419867418914152261LL },
-        { false, false, 2, 1, (uint64_t)-905901303781644289LL },
-        { false, true,  1, 0, (uint64_t)-1489442742646809166LL },
-        { false, true,  2, 0, 3682719685361882613ull },
-        { false, true,  2, 1, 514316198764836801ull },
-        { true,  false, 1, 0, (uint64_t)-1116790559178785220LL },
-        { true,  false, 2, 0, (uint64_t)-7890520260195389218LL },
-        { true,  false, 2, 1, 4720071027923315049ull },
-        { true,  true,  1, 0, (uint64_t)-2811334933641543840LL },
-        { true,  true,  2, 0, (uint64_t)-628594944683525170LL },
-        { true,  true,  2, 1, 3452116534694025950ull },
+        { false, false, 1, 0, (uint64_t)-2712592594825717984LL },
+        { false, false, 2, 0, (uint64_t)-2454880930594670759LL },
+        { false, false, 2, 1, (uint64_t)-1497653831611561223LL },
+        { false, true,  1, 0, 7749549433203451852ull },
+        { false, true,  2, 0, 8486289631189930867ull },
+        { false, true,  2, 1, 5016339939443944207ull },
+        { true,  false, 1, 0, 4576365609418358150ull },
+        { true,  false, 2, 0, 1563216679938995304ull },
+        { true,  false, 2, 1, 7374356542181152427ull },
+        { true,  true,  1, 0, (uint64_t)-8619848562862798098LL },
+        { true,  true,  2, 0, 7489421596520226320ull },
+        { true,  true,  2, 1, (uint64_t)-4960031732211713952LL },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();
@@ -976,6 +977,89 @@ TEST(ling32_i8_kv_declare) {
     CHECK_EQ(paged_i8, 10);
     CHECK_EQ(exp_i8, 10);
     steps_lint_clean(b, 0, 2);
+}
+
+TEST(ling32_ud_iq5kda_mixed_iqr_and_i8_head_declare) {
+    MetaKV mk = ling32_meta();
+
+    RadEncoding w4{};
+    rad_enc_clear(&w4);
+    rad_enc_copy_str(w4.scheme, "affine");
+    rad_enc_add_plane(&w4, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&w4, "scale", RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&w4, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&w4, "table", RAD_F32, 1, 16);
+    rad_enc_copy_str(w4.transform, "fwht128");
+
+    RadEncoding iq6r = rad_enc_affine(RAD_U6, RAD_BF16, 1, 128);
+    rad_enc_add_plane(&iq6r, "zero", RAD_U6, 1, 128);
+    rad_enc_copy_str(iq6r.transform, "fwht128");
+
+    RadEncoding iq5r = rad_enc_affine(RAD_U5, RAD_BF16, 1, 128);
+    rad_enc_add_table(&iq5r, "table", RAD_I8, 1, 32);
+    rad_enc_copy_str(iq5r.transform, "fwht128");
+
+    RadEncoding head_i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        b.encs.push_back({ "ffn_gate_up_exps", w4 });
+        b.encs.push_back({ "ffn_down_exps", w4 });
+        b.encs.push_back({ "attn_q_a.weight", i8h() });
+        b.encs.push_back({ "attn_q_rope.weight", i8h() });
+        b.encs.push_back({ "attn_q_nope.weight", i8h() });
+        b.encs.push_back({ "attn_forget.weight", i8h() });
+        for (int ml : { 7, 15, 23, 31, 39, 47, 55, 63, 71, 72 })
+            b.encs.push_back({ "blk." + std::to_string(ml) + ".attn_output.weight", i8h() });
+        for (int pl : { 0, 1 }) {
+            for (const char* suf : { ".attn_qkv.weight", ".attn_gate.weight", ".attn_output.weight",
+                                     ".ffn_gate_up.weight", ".ffn_down.weight" })
+                b.encs.push_back({ "blk." + std::to_string(pl) + suf, i8h() });
+        }
+        for (int pl : { 68, 69, 70 }) {
+            for (const char* suf : { ".attn_qkv.weight", ".attn_gate.weight", ".attn_output.weight",
+                                     ".ffn_gate_up_shexp.weight", ".ffn_down_shexp.weight" })
+                b.encs.push_back({ "blk." + std::to_string(pl) + suf, i8h() });
+        }
+        for (int pl : { 71, 72 }) {
+            for (const char* suf : { ".ffn_gate_up_shexp.weight", ".ffn_down_shexp.weight" })
+                b.encs.push_back({ "blk." + std::to_string(pl) + suf, i8h() });
+        }
+        b.encs.push_back({ "attn_output.weight", iq6r });
+        /* After attn_output.weight: arch_fakes.h matches substrings, so "output.weight" would
+         * otherwise catch "*.attn_output.weight". */
+        b.encs.push_back({ "output.weight", head_i8 });
+        for (const char* suf : { "attn_qkv.weight", "attn_gate.weight", "ffn_gate_up.weight",
+                                 "ffn_down.weight", "ffn_gate_up_shexp.weight",
+                                 "ffn_down_shexp.weight" })
+            b.encs.push_back({ suf, iq5r });
+        b.encs.push_back({ "glm_router.weight", rad_enc_plain(RAD_BF16) });
+        b.encs.push_back({ "", rad_enc_plain(RAD_BF16) });
+
+        RadBuildCtx ctx = ling_ctx(rank, 2);
+        ctx.kv_dtype = RAD_I8;
+        ctx.max_spec = 3;
+        ctx.max_enc_patches = 256;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const bailing_hybrid::Model& m = bailing_hybrid::g_model[rank];
+        CHECK(m.trunk_rot);
+        CHECK_EQ(m.trunk_g8, 128);
+
+        const RecWeight* hw = find_w(b, "output.weight");
+        REQUIRE(hw != nullptr);
+        CHECK_EQ(hw->d.dtype, (uint32_t)RAD_I8);
+
+        const RecWeight* rw0 = find_w(b, "blk.4.glm_router.weight");
+        REQUIRE(rw0 != nullptr);
+        CHECK_EQ(rw0->d.dtype, (uint32_t)RAD_BF16);
+
+        int gated_iqr = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == "gemm_nt_q_gated") ++gated_iqr;
+        CHECK(gated_iqr > 0);
+
+        steps_lint_clean(b, rank, 2);
+    }
 }
 
 RAD_TEST_MAIN()
