@@ -1,7 +1,7 @@
 //! `rad-schemas` kernel plugin schema listing and hierarchy diffing (`tools/rad_schemas.cpp`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, CString};
 
 use rad_format::{RAD_P_F64, RAD_P_INT, RAD_P_STR};
 
@@ -254,19 +254,11 @@ where
     (code, out, String::new())
 }
 
-struct DlHandle(*mut c_void);
-
-impl Drop for DlHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was opened with `dlopen` and has not been closed yet.
-            unsafe {
-                libc::dlclose(self.0);
-            }
-        }
-    }
-}
-
+/// Opens a kernel plugin without calling `dlclose` on return: ROCm HIP plugins (`libr4d.so`,
+/// `libr3d.so`, `libhalo.so`, `glm.so`, `spechub.so`) register fat binaries with `libamdhip64`,
+/// and unloading/reloading `libamdhip64` across successive `dlopen`/`dlclose` pairs in a GPU-less
+/// process segfaults inside ROCm CLR. Keeping handles open until process exit matches the original
+/// C++ `tools/rad_schemas.cpp`.
 unsafe fn load_plugin(path: &str, abi_version: u32, abi_layout: u64) -> Result<LoadedPlugin, String> {
     let c_path = CString::new(path).map_err(|_| format!("{path}: invalid path\n"))?;
     let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -274,7 +266,6 @@ unsafe fn load_plugin(path: &str, abi_version: u32, abi_layout: u64) -> Result<L
         let err = cstr_to_str(libc::dlerror());
         return Err(format!("dlopen({path}): {err}\n"));
     }
-    let _guard = DlHandle(handle);
 
     let sym = |name: &[u8]| libc::dlsym(handle, name.as_ptr() as *const c_char);
 
