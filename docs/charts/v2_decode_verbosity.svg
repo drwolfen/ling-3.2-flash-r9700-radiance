@@ -1,75 +1,99 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" font-family="ui-sans-serif, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
-  <rect width="960" height="400" rx="12" fill="#0d1117"/>
-  <text x="32" y="38" fill="#f0f6fc" font-size="19" font-weight="700">Ling-3.2-Flash Uncensored v2.1.0 — VRAM Experts, Decode Speed &amp; Verbosity</text>
-  <text x="32" y="60" fill="#8b949e" font-size="13">IQ8R KDA + Lossless Scaled i8 MLA KV + MTP Layer-72 pin + soft-close thinking (Dual R9700 gfx1201)</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+  <defs>
+    <linearGradient id="qbg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="tokBar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#4f46e5"/>
+    </linearGradient>
+    <linearGradient id="spdBar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="goldBar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+  </defs>
+  <rect width="920" height="420" rx="14" fill="url(#qbg)"/>
+  <text x="34" y="40" fill="#f8fafc" font-size="19" font-weight="700">10-Task Verbosity &amp; Intelligence Benchmark History (v1.1.0 -&gt; v3.0.0)</text>
+  <text x="34" y="61" fill="#94a3b8" font-size="12">Left: Completion Tokens / Chatter (lower ↓ with 10/10 IQ) · Right: 10-Task IQ Average &amp; Peak Decode Speed (higher ↑)</text>
 
-  <!-- Panel 1: Per-Card VRAM Split -->
-  <rect x="28" y="80" width="290" height="292" rx="8" fill="#161b22" stroke="#30363d"/>
-  <text x="44" y="106" fill="#c9d1d9" font-size="14" font-weight="600">VRAM Split / Card (GiB)</text>
-  <line x1="48" y1="316" x2="298" y2="316" stroke="#30363d"/>
-  <!-- Scale: 16 GiB = 180px (11.25 px/GiB) -->
-  <!-- v1.1.0: static 14.22 (160px), experts 1.7 (19px) -->
-  <text x="102" y="130" text-anchor="middle" fill="#8b949e" font-size="11">v1.1.0</text>
-  <rect x="74" y="156" width="56" height="160" rx="3" fill="#6e7681"/>
-  <text x="102" y="240" text-anchor="middle" fill="#f0f6fc" font-size="11" font-weight="600">14.22</text>
-  <rect x="74" y="137" width="56" height="19" rx="3" fill="#388bfd"/>
-  <text x="102" y="134" text-anchor="middle" fill="#79c0ff" font-size="10">1.7</text>
+  <!-- Left panel: Total completion tokens across 10 tasks (0..8000 -> 220px = 0.0275 px/tok) -->
+  <rect x="28" y="82" width="420" height="300" rx="10" fill="#0b1220" stroke="#1e293b"/>
+  <text x="46" y="106" fill="#e2e8f0" font-size="13.5" font-weight="700">Total Output Tokens (10 Tasks, ↓ Less Chatter)</text>
+  <g stroke="#1e293b" stroke-width="1">
+    <line x1="78" y1="330" x2="430" y2="330"/>
+    <line x1="78" y1="275" x2="430" y2="275"/>
+    <line x1="78" y1="220" x2="430" y2="220"/>
+    <line x1="78" y1="165" x2="430" y2="165"/>
+  </g>
+  <g fill="#64748b" font-size="10.5" text-anchor="end">
+    <text x="72" y="334">0</text>
+    <text x="72" y="279">2k</text>
+    <text x="72" y="224">4k</text>
+    <text x="72" y="169">6k</text>
+  </g>
+  <!-- v1.1.0: 7735 (9/10) -->
+  <rect x="96" y="117.3" width="60" height="212.7" rx="4" fill="#64748b"/>
+  <text x="126" y="111" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="700">7,735</text>
+  <text x="126" y="348" text-anchor="middle" fill="#94a3b8" font-size="11">v1.1.0</text>
+  <text x="126" y="364" text-anchor="middle" fill="#f87171" font-size="10">9/10 IQ</text>
+  <!-- v2.0.0 bf16 low: 4530 (10/10) -->
+  <rect x="182" y="205.4" width="60" height="124.6" rx="4" fill="url(#tokBar)"/>
+  <text x="212" y="199" text-anchor="middle" fill="#c7d2fe" font-size="11" font-weight="700">4,530</text>
+  <text x="212" y="348" text-anchor="middle" fill="#94a3b8" font-size="11">v2.0.0</text>
+  <text x="212" y="364" text-anchor="middle" fill="#34d399" font-size="10">10/10 IQ</text>
+  <!-- v2.1.0 i8 low: 4491 (10/10) -->
+  <rect x="268" y="206.5" width="60" height="123.5" rx="4" fill="url(#tokBar)"/>
+  <text x="298" y="200" text-anchor="middle" fill="#c7d2fe" font-size="11" font-weight="700">4,491</text>
+  <text x="298" y="348" text-anchor="middle" fill="#94a3b8" font-size="11">v2.1.0</text>
+  <text x="298" y="364" text-anchor="middle" fill="#34d399" font-size="10">10/10 IQ</text>
+  <!-- v3.0.0 i8 low: 4683 (10/10) -->
+  <rect x="354" y="201.2" width="60" height="128.8" rx="4" fill="url(#spdBar)"/>
+  <text x="384" y="195" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="800">4,683</text>
+  <text x="384" y="348" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="700">v3.0.0</text>
+  <text x="384" y="364" text-anchor="middle" fill="#34d399" font-size="10" font-weight="700">10/10 (-39%)</text>
 
-  <!-- v2.0.0 bf16 KV: static 8.36 (94px), experts 7.72 (87px) -->
-  <text x="180" y="130" text-anchor="middle" fill="#8b949e" font-size="11">v2.0 bf16</text>
-  <rect x="152" y="222" width="56" height="94" rx="3" fill="#6e7681"/>
-  <text x="180" y="274" text-anchor="middle" fill="#f0f6fc" font-size="11" font-weight="600">8.36</text>
-  <rect x="152" y="135" width="56" height="87" rx="3" fill="#388bfd"/>
-  <text x="180" y="182" text-anchor="middle" fill="#f0f6fc" font-size="11" font-weight="700">7.72</text>
+  <!-- Right panel: IQ Decode Speed tok/s (0..40 -> 200px = 5px/tok/s) -->
+  <rect x="464" y="82" width="428" height="300" rx="10" fill="#0b1220" stroke="#1e293b"/>
+  <text x="482" y="106" fill="#e2e8f0" font-size="13.5" font-weight="700">10-Task IQ Speed (tok/s ↑)</text>
+  <g stroke="#1e293b" stroke-width="1">
+    <line x1="506" y1="330" x2="876" y2="330"/>
+    <line x1="506" y1="280" x2="876" y2="280"/>
+    <line x1="506" y1="230" x2="876" y2="230"/>
+    <line x1="506" y1="180" x2="876" y2="180"/>
+    <line x1="506" y1="130" x2="876" y2="130"/>
+  </g>
+  <g fill="#64748b" font-size="10.5" text-anchor="end">
+    <text x="500" y="334">0</text>
+    <text x="500" y="284">10</text>
+    <text x="500" y="234">20</text>
+    <text x="500" y="184">30</text>
+    <text x="500" y="134">40</text>
+  </g>
+  <!-- v1.1.0: 8.98 -->
+  <rect x="522" y="285.1" width="52" height="44.9" rx="4" fill="#64748b"/>
+  <text x="548" y="279" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="700">8.98</text>
+  <text x="548" y="348" text-anchor="middle" fill="#94a3b8" font-size="10.5">v1.1.0</text>
+  <!-- v2.0.0: 10.55 -->
+  <rect x="592" y="277.3" width="52" height="52.7" rx="4" fill="#38bdf8"/>
+  <text x="618" y="271" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">10.55</text>
+  <text x="618" y="348" text-anchor="middle" fill="#94a3b8" font-size="10.5">v2.0.0</text>
+  <!-- v2.1.0: 10.86 -->
+  <rect x="662" y="275.7" width="52" height="54.3" rx="4" fill="#38bdf8"/>
+  <text x="688" y="269" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">10.86</text>
+  <text x="688" y="348" text-anchor="middle" fill="#94a3b8" font-size="10.5">v2.1.0</text>
+  <!-- v3.0.0 avg: 31.34 -->
+  <rect x="732" y="173.3" width="54" height="156.7" rx="4" fill="url(#spdBar)"/>
+  <text x="759" y="166" text-anchor="middle" fill="#a7f3d0" font-size="11.5" font-weight="800">31.34</text>
+  <text x="759" y="348" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="700">v3.0 avg</text>
+  <!-- v3.0.0 peak task (logic_knights): 39.55 -->
+  <rect x="804" y="132.3" width="56" height="197.7" rx="4" fill="url(#goldBar)"/>
+  <text x="832" y="125" text-anchor="middle" fill="#fde68a" font-size="11.5" font-weight="800">39.55</text>
+  <text x="832" y="348" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="700">v3.0 peak</text>
 
-  <!-- v2.1.0 i8 KV: static 8.36 (94px), experts 10.45 (118px) -->
-  <text x="256" y="130" text-anchor="middle" fill="#c9d1d9" font-size="11" font-weight="600">v2.1 i8</text>
-  <rect x="228" y="222" width="56" height="94" rx="3" fill="#6e7681"/>
-  <text x="256" y="274" text-anchor="middle" fill="#f0f6fc" font-size="11" font-weight="600">8.36</text>
-  <rect x="228" y="104" width="56" height="118" rx="3" fill="#3fb950"/>
-  <text x="256" y="166" text-anchor="middle" fill="#0d1117" font-size="11" font-weight="700">10.45</text>
-  <text x="173" y="340" text-anchor="middle" fill="#8b949e" font-size="11">Gray: static weights · Blue/Green: VRAM experts</text>
-  <text x="173" y="356" text-anchor="middle" fill="#8b949e" font-size="10">v2.1 scaled i8 KV cuts KV 6.13 -&gt; 3.34 GiB/card</text>
-
-  <!-- Panel 2: Decode Speed -->
-  <rect x="334" y="80" width="290" height="292" rx="8" fill="#161b22" stroke="#30363d"/>
-  <text x="350" y="106" fill="#c9d1d9" font-size="14" font-weight="600">Decode Throughput (tok/s ↑)</text>
-  <line x1="354" y1="316" x2="604" y2="316" stroke="#30363d"/>
-  <!-- Scale 14 tok/s = 175px (12.5 px per tok/s) -->
-  <!-- c=1: 8.81 (110px) vs 10.44 (131px) -->
-  <rect x="380" y="206" width="38" height="110" rx="3" fill="#388bfd"/><rect x="424" y="185" width="38" height="131" rx="3" fill="#3fb950"/>
-  <text x="399" y="199" text-anchor="middle" fill="#79c0ff" font-size="11">8.81</text>
-  <text x="443" y="178" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">10.44</text>
-  <text x="421" y="335" text-anchor="middle" fill="#c9d1d9" font-size="12">c=1 (+19%)</text>
-
-  <!-- c=2 agg: 9.17 (115px) vs 11.35 (142px) -->
-  <rect x="498" y="201" width="38" height="115" rx="3" fill="#388bfd"/><rect x="542" y="174" width="38" height="142" rx="3" fill="#3fb950"/>
-  <text x="517" y="194" text-anchor="middle" fill="#79c0ff" font-size="11">9.17</text>
-  <text x="561" y="167" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">11.35</text>
-  <text x="539" y="335" text-anchor="middle" fill="#c9d1d9" font-size="12">c=2 (+24%)</text>
-  <text x="479" y="356" text-anchor="middle" fill="#8b949e" font-size="11">Blue: v1.1.0 · Green: v2.1.0 (i8 KV)</text>
-
-  <!-- Panel 3: 10-Prompt Verbosity Bench -->
-  <rect x="640" y="80" width="292" height="292" rx="8" fill="#161b22" stroke="#30363d"/>
-  <text x="656" y="106" fill="#c9d1d9" font-size="14" font-weight="600">Verbosity Bench (10 Prompts ↓)</text>
-  <line x1="660" y1="316" x2="912" y2="316" stroke="#30363d"/>
-  <!-- Scale 8000 tok = 176px (0.022 px/tok) -->
-  <!-- v1.1.0: 7735 (170px), reasoning 6988 (154px) -->
-  <rect x="694" y="146" width="56" height="170" rx="3" fill="#f85149"/>
-  <text x="722" y="139" text-anchor="middle" fill="#ff7b72" font-size="11" font-weight="700">7,735</text>
-  <text x="722" y="232" text-anchor="middle" fill="#0d1117" font-size="10" font-weight="700">9/10</text>
-  <text x="722" y="335" text-anchor="middle" fill="#8b949e" font-size="11">v1.1.0</text>
-
-  <!-- v2.1 i8 low: 4491 (99px), reasoning 3596 -->
-  <rect x="774" y="217" width="56" height="99" rx="3" fill="#3fb950"/>
-  <text x="802" y="210" text-anchor="middle" fill="#7ee787" font-size="11" font-weight="700">4,491</text>
-  <text x="802" y="268" text-anchor="middle" fill="#0d1117" font-size="11" font-weight="700">10/10</text>
-  <text x="802" y="335" text-anchor="middle" fill="#c9d1d9" font-size="11" font-weight="600">v2.1 i8</text>
-
-  <!-- v2.0 fp8 low: 3900 (86px) -->
-  <rect x="854" y="230" width="44" height="86" rx="3" fill="#a371f7"/>
-  <text x="876" y="223" text-anchor="middle" fill="#d2a8ff" font-size="10" font-weight="600">3,900</text>
-  <text x="876" y="276" text-anchor="middle" fill="#0d1117" font-size="10" font-weight="700">9/10</text>
-  <text x="876" y="335" text-anchor="middle" fill="#8b949e" font-size="10">fp8</text>
-  <text x="786" y="356" text-anchor="middle" fill="#8b949e" font-size="11">-41.9% tokens, linux_cmd &amp; 10/10 restored</text>
+  <text x="34" y="404" fill="#64748b" font-size="11">reasoning_effort=low + RADIANCE_THINK_SOFT_CLOSE_FRAC=0.75 · 10/10 IQ tasks (math, logic, DP, JSON, Linux, CUDA race, SVG vision)</text>
 </svg>
