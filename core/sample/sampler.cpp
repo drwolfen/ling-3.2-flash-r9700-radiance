@@ -673,8 +673,11 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
          * judged by the committed reply plus drafts 0..k-1. */
         const bool budget = st && sp.thinking_budget >= 0 && sp.reasoning.known();
         const bool track_think = st && sp.reasoning.known();
-        const bool dry_gen_only = rad_rust_sampler_dry_gen_only();
-        const bool dry_reset_think = rad_rust_sampler_dry_reset_on_think_close();
+        const bool dry_gen_only         = rad_rust_sampler_dry_gen_only();
+        const bool dry_reset_think      = rad_rust_sampler_dry_reset_on_think_close();
+        const bool dry_skip_constrained = rad_rust_sampler_dry_skip_constrained();
+        const bool dry_skip_think       = rad_rust_sampler_dry_skip_think();
+        const bool walk_think           = budget || (dry_skip_think && track_think);
         ReasoningCount think;
         if (track_think) {
             if (st->think_seen > (size_t)n_out) {
@@ -721,10 +724,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 for (int32_t t = 0; t < dk && !row_dead; ++t)
                     row_dead = gr->accept_token(anc[t]) < 0;
             }
-            if (budget && tpar) {
+            if (walk_think && tpar) {
                 think = think0;
                 for (int32_t t = 0; t < dk; ++t) think.push(sp.reasoning, anc[t]);
-            } else if (budget && k > 0) {
+            } else if (walk_think && k > 0) {
                 think.push(sp.reasoning, r->draft[k - 1]);
             }
             if (couple_) {
@@ -754,6 +757,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                     }
                 }
             }
+
+            const bool constrained_row   = gr && !dead && !row_dead && gr->constrains();
+            const bool clean_constrained = constrained_row && dry_skip_constrained;
+            const bool skip_dry_think    = dry_skip_think && track_think && think.inside();
 
             DeviceSampleParams& p = params_stage_[row];
             RadRustSamplerStageRowIn sr{};
@@ -786,8 +793,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             sr.n_probs            = sp.n_probs;
             sr.greedy             = sp.greedy();
             sr.temp_last          = sp.temp_last;
-            sr.pen                = pen;
-            sr.dry                = dry;
+            sr.pen                = pen && !clean_constrained;
+            sr.dry                = dry && !clean_constrained && !skip_dry_think;
             sr.ngram              = ngram;
             sr.prompt             = r->prompt.data();
             sr.n_prompt           = n_prompt;
@@ -818,7 +825,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             any_ngram_wl_ |= sro.any_ngram_wl;
             const bool want_lp = sp.n_probs >= 0;
 
-            if (gr && !dead && !row_dead && gr->constrains()) {
+            if (constrained_row) {
                 uint32_t* dst = mask_stage_ + row * mask_words_;
                 int s;
                 /* Mask cost, reported at Debug per 256 masks (mean and worst). It runs on the

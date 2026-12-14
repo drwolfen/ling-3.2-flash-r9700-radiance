@@ -10,6 +10,8 @@ use rad_core::{RAD_E_INVAL, RAD_E_NOKERNEL, RAD_E_STATE, RAD_E_UNSUPPORTED, RAD_
 
 static DRY_GEN_ONLY: OnceLock<bool> = OnceLock::new();
 static DRY_RESET_THINK: OnceLock<bool> = OnceLock::new();
+static DRY_SKIP_CONSTRAINED: OnceLock<bool> = OnceLock::new();
+static DRY_SKIP_THINK: OnceLock<bool> = OnceLock::new();
 static THINK_FREEZE_ON: OnceLock<bool> = OnceLock::new();
 static THINK_FREEZE_DIST: OnceLock<usize> = OnceLock::new();
 static THINK_SOFT_CLOSE_FRAC: OnceLock<f32> = OnceLock::new();
@@ -83,6 +85,33 @@ pub extern "C" fn rad_rust_sampler_dry_reset_on_think_close() -> bool {
         "RADIANCE_DRY_RESET_ON_THINK_CLOSE",
         "AFF_DRY_RESET_ON_THINK_CLOSE",
         true,
+    )
+}
+
+/// Returns whether `RADIANCE_DRY_SKIP_CONSTRAINED` / `AFF_DRY_SKIP_CONSTRAINED` is active.
+/// When enabled, grammar-constrained spans (`<tool_call>`, JSON schemas) skip DRY and
+/// repetition/frequency/presence penalties so paths, patches, and identifiers stay intact.
+#[no_mangle]
+pub extern "C" fn rad_rust_sampler_dry_skip_constrained() -> bool {
+    env_bool_flag(
+        &DRY_SKIP_CONSTRAINED,
+        "RADIANCE_DRY_SKIP_CONSTRAINED",
+        "AFF_DRY_SKIP_CONSTRAINED",
+        false,
+    )
+}
+
+/// Returns whether `RADIANCE_DRY_SKIP_THINK` / `AFF_DRY_SKIP_THINK` is active.
+/// When enabled, DRY is skipped inside `<think>...</think>` blocks (guarded instead by
+/// `ThinkFreeze` and `thinking_token_budget` soft-close) so repeated register/code tuples
+/// are not exponentially penalized mid-derivation.
+#[no_mangle]
+pub extern "C" fn rad_rust_sampler_dry_skip_think() -> bool {
+    env_bool_flag(
+        &DRY_SKIP_THINK,
+        "RADIANCE_DRY_SKIP_THINK",
+        "AFF_DRY_SKIP_THINK",
+        false,
     )
 }
 
@@ -2649,5 +2678,106 @@ mod tests {
         assert!(is_think_boundary_piece(b".\n"));
         assert!(!is_think_boundary_piece(b"3.14"));
         assert!(!is_think_boundary_piece(b"therefore "));
+    }
+
+    #[test]
+    fn clean_structured_and_think_dry_skip_clear_stage_flags() {
+        let prompt = [1i32, 2, 3, 4, 5, 6];
+        let output = [10i32, 11, 12, 13, 14, 15, 10, 11, 12, 13, 14];
+        let mut hist = [0i32; 32];
+        let mut brk = [0u8; 32];
+        let mut p_out = RadRustSampleParams::default();
+        let mut late_out = RadRustSampleParams::default();
+        let mut flags = RadRustSamplerStageRowOut::default();
+        let base_in = RadRustSamplerStageRowIn {
+            row: 0,
+            seed: 7,
+            n_out: output.len() as i64,
+            dk: 0,
+            vocab_off: 0,
+            n_vocab_local: 100,
+            max_hist: 32,
+            mask_words: 4,
+            vocab_parallel: false,
+            temp: 1.0,
+            top_p: 0.95,
+            min_p: 0.01,
+            typical_p: 1.0,
+            rep_penalty: 1.0,
+            freq_penalty: 0.0,
+            pres_penalty: 0.35,
+            xtc_probability: 0.0,
+            xtc_threshold: 0.0,
+            dry_multiplier: 0.5,
+            dry_base: 1.75,
+            top_k: 20,
+            penalty_last_n: 128,
+            dry_allowed_length: 4,
+            dry_penalty_last_n: 2048,
+            ngram_ban_n: 0,
+            ngram_window: 0,
+            n_probs: -1,
+            greedy: false,
+            temp_last: false,
+            pen: false,
+            dry: false,
+            ngram: false,
+            prompt: prompt.as_ptr(),
+            n_prompt: prompt.len() as i64,
+            output: output.as_ptr(),
+            anc: std::ptr::null(),
+            ngram_whitelist: std::ptr::null(),
+            ngram_wl_len: 0,
+            brk_ctx: std::ptr::null(),
+            brk_singles: std::ptr::null(),
+            brk_singles_len: 0,
+            rep_limit_cb: None,
+            is_single_cb: None,
+            dry_floor: prompt.len() as i64,
+        };
+        unsafe {
+            rad_rust_sampler_stage_row(
+                &base_in,
+                &mut p_out,
+                &mut late_out,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hist.as_mut_ptr(),
+                brk.as_mut_ptr(),
+                &mut flags,
+            );
+        }
+        assert_eq!(p_out.flags & RAD_SP_DRY, 0);
+        assert_eq!(p_out.flags & RAD_SP_PENALTY, 0);
+        // Logprob recovery sees matching clean flags and leaves raw logit unmodified.
+        let recovered = raw_logit(
+            &p_out,
+            1.0,
+            &output,
+            15,
+            12.5,
+            |w| w.len() as i32,
+            |_| false,
+        );
+        assert!((recovered - 12.5).abs() < 1e-6);
+
+        // Think-only skip clears DRY while keeping penalties when caller requested pen=true.
+        let mut think_in = base_in;
+        think_in.pen = true;
+        think_in.dry = false;
+        unsafe {
+            rad_rust_sampler_stage_row(
+                &think_in,
+                &mut p_out,
+                &mut late_out,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hist.as_mut_ptr(),
+                brk.as_mut_ptr(),
+                &mut flags,
+            );
+        }
+        assert_eq!(p_out.flags & RAD_SP_DRY, 0);
+        assert_ne!(p_out.flags & RAD_SP_PENALTY, 0);
     }
 }
