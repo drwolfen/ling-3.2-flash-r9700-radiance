@@ -1315,8 +1315,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               nm.ckpt("output_norm.weight")));
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB,
-                    RAD_SHARD_ROW, grp_model());
+    {
+        const char* hn = nm.f("output.weight");
+        RadEncoding he{};
+        int64_t hs[RAD_MAX_RANK] = {};
+        if (rad_weight_encoding(b, hn, &he, hs, nullptr) == RAD_OK)
+            if (const char* gone = linear_retired(he)) return linear_refuse_retired(hn, gone);
+        m.head = decl_w(b, hn, weight_codes_dtype(b, hn, RAD_BF16), { g.n_vocab, g.n_embd },
+                        RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    }
     m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { g.n_embd },
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     m.embed = rw(b,

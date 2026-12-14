@@ -492,14 +492,28 @@ void Planner::rank_units(Plan* p, std::vector<int32_t>* order) const {
     order->clear();
     order->reserve(p->units.size());
     for (int32_t i = 0; i < (int32_t)p->units.size(); ++i) order->push_back(i);
+    const bool balanced_draft =
+        in_.config && in_.config->draft_expert_placement == "balanced" && !ssd_;
+    const float draft_mult =
+        (in_.program && in_.program->drafter.depth > 1) ? (float)in_.program->drafter.depth : 3.0f;
     std::stable_sort(order->begin(), order->end(), [&](int32_t a, int32_t b) {
         const MoveUnit& ua = p->units[(size_t)a];
         const MoveUnit& ub = p->units[(size_t)b];
-        /* The drafter's weights run on every draft pass of every decode step -- more often than
-         * anything the profile could rank -- so they take the pool first, before heat or the
-         * share order gets a vote. */
-        if (ua.draft_head != ub.draft_head) return ua.draft_head > ub.draft_head;
-        if (ua.profile_share != ub.profile_share) return ua.profile_share > ub.profile_share;
+        if (balanced_draft && ua.expert >= 0 && ub.expert >= 0) {
+            /* With --draft-expert-placement balanced and no disk tier, draft routed experts
+             * compete against trunk experts by expected calls per step (depth * profile_share)
+             * instead of taking VRAM unconditionally ahead of trunk. Cold draft experts spill to
+             * HostPinned + CPU-TAIL; hot draft experts stay resident. */
+            const float sa = ua.profile_share * (ua.draft_head ? draft_mult : 1.0f);
+            const float sb = ub.profile_share * (ub.draft_head ? draft_mult : 1.0f);
+            if (sa != sb) return sa > sb;
+        } else {
+            /* The drafter's weights run on every draft pass of every decode step -- more often than
+             * anything the profile could rank -- so they take the pool first, before heat or the
+             * share order gets a vote. */
+            if (ua.draft_head != ub.draft_head) return ua.draft_head > ub.draft_head;
+            if (ua.profile_share != ub.profile_share) return ua.profile_share > ub.profile_share;
+        }
         /* Expert-major tie-break, which is the whole policy without a profile (every share is
          * 0.0). Layer-major would fill layer 0, then layer 1, and leave the layers past the
          * budget cut with nothing resident; those layers then stream most of their experts over
