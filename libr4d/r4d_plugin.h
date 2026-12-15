@@ -660,6 +660,9 @@ int r4d_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 /* `gemm_nt_q_multi`: up to five int8 linears at one M and K, one K-parallel launch. */
 int r4d_rad_gemm_i8a8_multi(const RadArgs*, RadStream);
 int r4d_rad_kda_update     (const RadArgs*, RadStream);
+int r4d_rad_ple_conv_bf16  (const RadArgs*, RadStream);
+int r4d_rad_gdn_gated_rmsnorm(const RadArgs*, RadStream);
+int r4d_rad_gdn_gated_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
@@ -997,6 +1000,8 @@ int r4d_shape_qr_l2_clip       (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_attn_res_mix3    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_attn_res_mix4    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_kda_update       (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_gdn_gated_rmsnorm(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_gdn_gated_rmsnorm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 
 /* -- declared fusions (r4d_fuse.cpp, pure host) --
  *

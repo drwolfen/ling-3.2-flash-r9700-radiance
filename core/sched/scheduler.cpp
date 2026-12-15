@@ -1722,8 +1722,9 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
              * of their own, which on a routed model reads nearly every expert for a few dozen
              * rows. Its tail snapshot splits nothing, so it is taken however few rows it lies
              * past the interval boundary below it (tail_checkpoint's in_step). */
-            const bool inside = ckpt_inside_ && cfg_.prefill_tail_snapshot && geo_.span > 1 &&
-                                span_now_ && cfg_.prefill_span > 1 && !geo_.window_ckpt;
+            const bool inside = ckpt_inside_ && cfg_.prefill_tail_snapshot && !geo_.window_ckpt &&
+                                ((geo_.span > 1 && cfg_.prefill_span > 1 && span_now_) ||
+                                 (cfg_.prefill_span == 1 && lone_prefill_now_));
             /* A history's end takes the tail's place, inside the last chunk as the tail would be,
              * by the in-step rule (then it cuts nothing, below), or as a cut (the loop at the end). */
             int64_t tail = -1;
@@ -2766,7 +2767,12 @@ const RadBatch* Scheduler::step(int* status) {
      * rather than for a span several times as long. Both kinds of chunk end on the same interval
      * grid, so a prompt may switch between them at any step. */
     span_now_ = true;
-    struct SpanReset { bool& f; ~SpanReset() { f = true; } } span_reset{span_now_};
+    lone_prefill_now_ = false;
+    struct SpanReset {
+        bool& f;
+        bool& l;
+        ~SpanReset() { f = true; l = true; }
+    } span_reset{span_now_, lone_prefill_now_};
     /* The running request a spanned step holds, or -1: every other running request sits it out. */
     int32_t span_slot = -1;
     /* Keyed on the flag, not on whether this model has intervals to span: the engine told the
@@ -2808,7 +2814,19 @@ const RadBatch* Scheduler::step(int* status) {
             lone = span_min_ == 0 || (w.req && (int64_t)w.req->prompt.size() >= span_min_);
         }
         span_now_ = lone;
+        lone_prefill_now_ = lone;
         if (!lone) budget = geo_.shared_tok;
+    } else if (ckpt_inside_) {
+        const bool admit_possible = !waiting_.empty() && !free_cards_.empty() &&
+                                    (int64_t)running_.size() < admit_cap;
+        if (running_.size() == 1 && !admit_possible) {
+            const SchedReq& sr = *reqs_[(size_t)running_[0]];
+            const Request& rr = *sr.req;
+            const int64_t tg = sr.seq_len();
+            lone_prefill_now_ = rr.n_computed < (int64_t)rr.prompt.size() || rr.n_computed + 1 < tg;
+        } else if (running_.empty() && waiting_.size() == 1) {
+            lone_prefill_now_ = true;
+        }
     }
 
     /* A mixed step takes drafts like any other: the linear blocks run the recurrent path over its

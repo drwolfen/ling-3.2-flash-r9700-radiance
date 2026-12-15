@@ -4,12 +4,66 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace rad {
+
+/* 64-byte-aligned scratch buffer for AVX-512 loads/stores without cacheline splits. */
+template <class T>
+class CtAlignedBuf {
+public:
+    CtAlignedBuf() = default;
+    ~CtAlignedBuf() { std::free(ptr_); }
+    CtAlignedBuf(const CtAlignedBuf&) = delete;
+    CtAlignedBuf& operator=(const CtAlignedBuf&) = delete;
+    CtAlignedBuf(CtAlignedBuf&& o) noexcept : ptr_(o.ptr_), len_(o.len_) { o.ptr_ = nullptr; o.len_ = 0; }
+    CtAlignedBuf& operator=(CtAlignedBuf&& o) noexcept {
+        if (this != &o) {
+            std::free(ptr_);
+            ptr_ = o.ptr_;
+            len_ = o.len_;
+            o.ptr_ = nullptr;
+            o.len_ = 0;
+        }
+        return *this;
+    }
+    void assign(size_t n, T val = T{}) {
+        if (n > cap_) {
+            std::free(ptr_);
+            ptr_ = nullptr;
+            cap_ = 0;
+            if (n > 0) {
+                const size_t bytes = ((n * sizeof(T) + 63u) & ~size_t(63u));
+                ptr_ = static_cast<T*>(std::aligned_alloc(64u, bytes));
+                if (!ptr_) std::abort();
+                cap_ = n;
+            }
+        }
+        len_ = n;
+        if (val == T{}) {
+            if (len_ > 0) std::memset(ptr_, 0, len_ * sizeof(T));
+        } else {
+            for (size_t i = 0; i < len_; ++i) ptr_[i] = val;
+        }
+    }
+    T* data() noexcept { return ptr_; }
+    const T* data() const noexcept { return ptr_; }
+    size_t size() const noexcept { return len_; }
+    T& operator[](size_t i) noexcept { return ptr_[i]; }
+    const T& operator[](size_t i) const noexcept { return ptr_[i]; }
+
+private:
+    T*     ptr_ = nullptr;
+    size_t len_ = 0;
+    size_t cap_ = 0;
+};
+
+constexpr size_t kCtQScStride = 16; /* 16 floats = 64 B per row (>= kCtMaxFf / 128 = 8) */
 
 /* A routed layer as the tail knows it: its class widths and whether its map is bound. */
 struct CtLayer {
@@ -96,18 +150,18 @@ struct CtState {
 
     /* Scratch: the pass's activation rows prepared for VNNI/AVX-512BW (signed codes + per-lane
      * 128*sum(a) bias, or w4nl64 lo/hi nibble-paired activation halves), gate_up output, and down
-     * input. */
-    std::vector<int8_t>   a_q;         /* [kCtMaxRows][kCtMaxEmbd] */
-    std::vector<int8_t>   a_q_lo;      /* [kCtMaxRows][kCtMaxEmbd / 2] (w4nl64 even 4-elem groups) */
-    std::vector<int8_t>   a_q_hi;      /* [kCtMaxRows][kCtMaxEmbd / 2] (w4nl64 odd 4-elem groups) */
-    std::vector<int32_t>  a_bias;      /* [kCtMaxRows][kCtMaxEmbd / 8] (16 lanes per 128-block) */
-    std::vector<float>    a_sc;        /* [kCtMaxRows][kCtMaxEmbd / 128] */
-    std::vector<float>    gbuf;        /* [kCtMaxSlots][2 * kCtMaxFf] */
-    std::vector<int8_t>   q_q;         /* [kCtMaxSlots][kCtMaxFf] */
-    std::vector<int8_t>   q_q_lo;      /* [kCtMaxSlots][kCtMaxFf / 2] */
-    std::vector<int8_t>   q_q_hi;      /* [kCtMaxSlots][kCtMaxFf / 2] */
-    std::vector<int32_t>  q_bias;      /* [kCtMaxSlots][kCtMaxFf / 8] */
-    std::vector<float>    q_sc;        /* [kCtMaxSlots][kCtMaxFf / 128] */
+     * input. Every buffer and row start is 64-byte aligned for split-free AVX-512 loads/stores. */
+    CtAlignedBuf<int8_t>  a_q;         /* [kCtMaxRows][kCtMaxEmbd] */
+    CtAlignedBuf<int8_t>  a_q_lo;      /* [kCtMaxRows][kCtMaxEmbd / 2] (w4nl64 even 4-elem groups) */
+    CtAlignedBuf<int8_t>  a_q_hi;      /* [kCtMaxRows][kCtMaxEmbd / 2] (w4nl64 odd 4-elem groups) */
+    CtAlignedBuf<int32_t> a_bias;      /* [kCtMaxRows][kCtMaxEmbd / 8] (16 lanes per 128-block) */
+    CtAlignedBuf<float>   a_sc;        /* [kCtMaxRows][kCtMaxEmbd / 128] */
+    CtAlignedBuf<float>   gbuf;        /* [kCtMaxSlots][2 * kCtMaxFf] */
+    CtAlignedBuf<int8_t>  q_q;         /* [kCtMaxSlots][kCtMaxFf] */
+    CtAlignedBuf<int8_t>  q_q_lo;      /* [kCtMaxSlots][kCtMaxFf / 2] */
+    CtAlignedBuf<int8_t>  q_q_hi;      /* [kCtMaxSlots][kCtMaxFf / 2] */
+    CtAlignedBuf<int32_t> q_bias;      /* [kCtMaxSlots][kCtMaxFf / 8] */
+    CtAlignedBuf<float>   q_sc;        /* [kCtMaxSlots][kCtQScStride] (64B-aligned rows) */
 
     /* Counters, thread 0's. */
     uint64_t n_layers = 0, n_jobs_tot = 0, n_rows_tot = 0, bytes_tot = 0;

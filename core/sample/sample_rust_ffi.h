@@ -284,6 +284,8 @@ bool    rad_rust_sampler_penalties_on(int32_t penalty_last_n, float rep, float f
 bool    rad_rust_sampler_dry_on(float multiplier, float base, int32_t penalty_last_n);
 bool    rad_rust_sampler_dry_gen_only(void);
 bool    rad_rust_sampler_dry_reset_on_think_close(void);
+bool    rad_rust_sampler_dry_skip_constrained(void);
+bool    rad_rust_sampler_dry_skip_think(void);
 bool    rad_rust_sampler_think_freeze(const int32_t* toks, int64_t n);
 float   rad_rust_sampler_think_soft_close_frac(void);
 bool    rad_rust_sampler_is_think_boundary_piece(const uint8_t* ptr, size_t len);

@@ -190,13 +190,20 @@ struct LingKda {
                           ck("%s.A_log", "blk.%d.ssm_a_raw"),
                           ck("%s.dt_bias", "blk.%d.ssm_dt.bias"),
                           ck("%s.o_norm.weight", "blk.%d.ssm_norm.weight") };
-        RAD_ARCH_TRY(core.declare(b, nm, g, l, state, history, kc, w.core, ks));
         const char* on = nm.f("blk.%d.attn_output", l);
         RAD_ARCH_TRY(output.probe(b, nm, g, on, { ck("%s.o_proj.weight", "blk.%d.attn_output.weight") }));
+        KdaState::Wire cw = w.core;
+        if (w.core_out.q8_fed && output.probed_i8 && w.core_out.q8 && w.core_out.s8 &&
+            (w.core_out.g8 == 128 || w.core_out.g8 == 256)) {
+            cw.q8 = w.core_out.q8;
+            cw.s8 = w.core_out.s8;
+            cw.g8 = w.core_out.g8;
+        }
+        RAD_ARCH_TRY(core.declare(b, nm, g, l, state, history, kc, cw, ks));
         /* The out projection's input codes: on a rotated int8 trunk (ActQ::q8_fed) an int8 out
-         * projection reads had_quant_act_i8g's, written here; otherwise a quantiser runs only for
-         * a weight that does not read the bf16 plane. */
-        if (w.core_out.q8_fed ? output.probed_i8 : !output.reads_x)
+         * projection reads had_quant_act_i8g's, written here (unless fused into core.op_norm_q);
+         * otherwise a quantiser runs only for a weight that does not read the bf16 plane. */
+        if (!core.op_norm_q && (w.core_out.q8_fed ? output.probed_i8 : !output.reads_x))
             RAD_ARCH_TRY(out_quant.declare(b, g, w.core_out, width));
         RAD_ARCH_TRY(output.declare(b, nm, g, on, g.n_embd, width, RAD_SHARD_COL, grp,
                                     { ck("%s.o_proj.weight", "blk.%d.attn_output.weight") }, w.core_out, w.out));
@@ -223,7 +230,7 @@ struct LingKda {
             gate.step(c, w.input, w.core.gate, T);
         }
         core.step(c, batch);
-        out_quant.step(c, T);
+        if (!core.op_norm_q) out_quant.step(c, T);
         output.step(c, w.core_out, w.out, T);
         if (op_pf && batch->phase == RAD_PHASE_DECODE) prefetch_beside(c, op_pf, pf_w, T);
         if (op_ar && !skip_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
@@ -634,7 +641,7 @@ struct LingMla {
         op_ar = GlmTp::reduce(b, g, w.out);
         return g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }
-    void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false) const {
+    void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false, bool kv_only = false) const {
         const auto* kb = kv_batch(batch, kv);
         if (!kb || !kb->slot_mapping || !kb->block_table || !kb->seqused) {
             rad_step_fail(c, "bailing_hybrid MLA requires the latent cache's slot mapping, block "
@@ -643,6 +650,17 @@ struct LingMla {
         }
         const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadOperand pos = rope_posmc(g, batch, T);
+        if (kv_only) {
+            /* Non-final MTP history chunk: only latent KV cache slots are consumed by later steps;
+             * skip Q/gate projections, attention, output projection, and all-reduce. */
+            kv_a.step(c, w.input, w.row, T);
+            RAD_ISSUE_N(c, op_kv_norm, T, bcol(w.row, 0, s.latent, T), RAD_W(kv_gain),
+                        bcol(w.row, 0, s.latent, T));
+            RAD_ISSUE_N(c, op_k_rope, T, bcol(w.row, s.latent, s.rope, T), pos);
+            RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, cw / 2, T), bcol(w.row, cw / 2, cw / 2, T),
+                        praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
+            return;
+        }
         const ActQ& qin = s.q_lora ? w.qa : w.input;
         if (s.q_lora) {
             q_a_proj.step(c, w.input, w.qa.x, T);
@@ -674,9 +692,11 @@ struct LingMla {
         RAD_ISSUE_N(c, op_k_rope, T, bcol(w.row, s.latent, s.rope, T), pos);
         RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, cw / 2, T), bcol(w.row, cw / 2, cw / 2, T),
                     praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
-        if (prefill_decomp && batch->phase != RAD_PHASE_DECODE && batch->n_spec == 0 &&
-            !batch->spec_parent && batch->q_lens && (batch->max_ctx_len <= 0 || batch->ctx_lens) &&
-            T >= 64) {
+        const bool draft_final_prefill =
+            batch->draft_pass < 0 && batch->n_draft_out == 1 && S == 1 && T >= 64;
+        if (prefill_decomp && !batch->spec_parent && batch->q_lens &&
+            (batch->max_ctx_len <= 0 || batch->ctx_lens) && T >= 64 &&
+            ((batch->phase != RAD_PHASE_DECODE && batch->n_spec == 0) || draft_final_prefill)) {
             /* Decompressed prefill path (M >= 64): pack query, expand the chunk's own rows into
              * per-sequence slots (writing the scratch identity page table), run causal partial
              * over the chunk, then walk history in bounded kScratchRows blocks (expand from
@@ -1295,8 +1315,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               nm.ckpt("output_norm.weight")));
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB,
-                    RAD_SHARD_ROW, grp_model());
+    {
+        const char* hn = nm.f("output.weight");
+        RadEncoding he{};
+        int64_t hs[RAD_MAX_RANK] = {};
+        if (rad_weight_encoding(b, hn, &he, hs, nullptr) == RAD_OK)
+            if (const char* gone = linear_retired(he)) return linear_refuse_retired(hn, gone);
+        m.head = decl_w(b, hn, weight_codes_dtype(b, hn, RAD_BF16), { g.n_vocab, g.n_embd },
+                        RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    }
     m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { g.n_embd },
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     m.embed = rw(b,
@@ -1528,8 +1555,11 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     m.mtp.step_inputs(c, batch);
     auto& l = m.draft;
     l.norm.step(c, T);
+    if (batch->draft_pass < 0 && batch->n_draft_out <= 0) {
+        l.attn.step(c, batch, false, /*kv_only=*/true);
+        return;
+    }
     l.attn.step(c, batch);
-    if (batch->draft_pass < 0 && batch->n_draft_out <= 0) return;
     m.mtp.step_join(c, batch, m.y);
     const int64_t hr = GlmMtp::head_rows(batch);
     if (m.op_shared_one && hr > 0) RAD_ISSUE_N(c, m.op_shared_one, hr, brows(m.mw.sgate, hr));
@@ -1589,6 +1619,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     if (cfg(meta, "num_nextn_predict_layers", 0) == 1) out->draft_depth = GlmMtp::kDepth;
     out->shape_probe_ok = 1;      /* declare() writes scratch under shape_probe */
+    out->ckpt_snap_ok = 1;        /* KdaState snapshots linear + conv state at ckpt_cut */
     out->kv_fp8_ok = 1;
     out->state_f16_ok = 1;
     const char* ch = std::getenv("RADIANCE_LING_CHAIN");

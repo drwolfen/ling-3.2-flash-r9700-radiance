@@ -539,6 +539,59 @@ int32_t rad_rust_vision_check_dims(const char* const* keys, const bool* base_ok,
                                    uint8_t* err, size_t err_cap);
 void    rad_rust_vision_sort_jobs(const RadRustVisionSortKey* keys, size_t n, size_t* out_order);
 
+/* ---- gen_tokenizer_ucd --------------------------------------------------------------------- */
+typedef bool (*RadRustUcdMatchCb)(void* ctx, const char* pat, const uint8_t* utf8,
+                                  size_t utf8_len);
+typedef void (*RadRustUcdCaseFoldItemCb)(void* emit_ctx, int32_t byte_len, int32_t code_len,
+                                         uint32_t first_code);
+typedef void (*RadRustUcdCaseFoldCb)(void* ctx, const uint8_t* utf8, size_t utf8_len,
+                                     RadRustUcdCaseFoldItemCb on_item, void* emit_ctx);
+
+int32_t rad_rust_gen_tokenizer_ucd_emit(int32_t onig_major, int32_t onig_minor,
+                                        int32_t onig_teeny, RadRustUcdMatchCb match_cb,
+                                        RadRustUcdCaseFoldCb fold_cb, void* cb_ctx,
+                                        RadRustToolBytesCb on_out, RadRustToolBytesCb on_err,
+                                        void* out_ctx);
+
+/* ---- rad_tune ------------------------------------------------------------------------------ */
+typedef struct RadRustTuneOpts {
+    int32_t reps;
+    int32_t iters;
+    int64_t max_tok;
+    int64_t max_seqs;
+    int64_t max_ctx;
+    int32_t tp;
+    int32_t spec;
+    int32_t kv_dtype;
+    int32_t wire_lossy;
+    int64_t wire_min_kb;
+    bool    dry;
+    bool    verbose;
+    bool    has_kernels;
+} RadRustTuneOpts;
+
+typedef struct RadRustTuneStats {
+    int32_t n;
+    double  median_us;
+    double  spread_pct;
+    double  min_us;
+    double  max_us;
+} RadRustTuneStats;
+
+typedef void (*RadRustTuneCandCb)(void* ctx, const int64_t* vals, size_t n_vals);
+
+int32_t          rad_rust_tune_parse_args(int argc, const char* const* argv,
+                                          const char* default_home, RadRustTuneOpts* out_opts,
+                                          RadRustToolBytesCb on_model, RadRustToolBytesCb on_home,
+                                          RadRustToolBytesCb on_kernel, RadRustToolBytesCb on_op,
+                                          RadRustToolBytesCb on_machine, void* ctx);
+int32_t          rad_rust_tune_enumerate(const RadTunable* tunables, int32_t n_tunables,
+                                         const RadParam* geom_params, int32_t n_geom_params,
+                                         RadTuneValidFn tune_valid, int64_t* out_space_size,
+                                         bool* out_has_defaults, RadRustTuneCandCb on_cand,
+                                         void* ctx);
+RadRustTuneStats rad_rust_tune_stats(const double* us, size_t n);
+
 #ifdef __cplusplus
 }
 #endif

@@ -854,7 +854,7 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${GEN_DIR}/gen_pair_argmax_
                 ${GEN_DIR}/gen_norm_join_bf16.hip ${GEN_DIR}/gen_expert_scale_bf16.hip
                 ${GEN_DIR}/gen_qsa_select_bf16.hip ${R4D_DIR}/r4d_lora_bf16.hip
                 ${GEN_DIR}/gen_glm.hip ${GEN_DIR}/gen_router.hip
-                ${GEN_DIR}/gen_mhc.hip ${GEN_DIR}/gen_kda.hip
+                ${GEN_DIR}/gen_mhc.hip ${GEN_DIR}/gen_kda.hip ${R4D_DIR}/r4d_kda.hip
                 ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
                 ${GEN_DIR}/gen_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
                 ${R4D_DIR}/r4d_keyed.hip ${GEN_DIR}/gen_lili.hip

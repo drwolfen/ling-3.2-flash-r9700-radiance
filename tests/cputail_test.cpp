@@ -139,7 +139,7 @@ struct Pool {
         x.q_q_lo.assign((size_t)kCtMaxSlots * (kCtMaxFf / 2), 0);
         x.q_q_hi.assign((size_t)kCtMaxSlots * (kCtMaxFf / 2), 0);
         x.q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
-        x.q_sc.assign((size_t)kCtMaxSlots * (kCtMaxFf / 128), 0.f);
+        x.q_sc.assign((size_t)kCtMaxSlots * kCtQScStride, 0.f);
         x.last_log_ns = rad_mono_ns();
         x.eng_idle.store(0);   /* as after Ctx::ct_kick: thread 0 polls */
     }

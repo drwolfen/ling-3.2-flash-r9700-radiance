@@ -38,6 +38,7 @@ pub use sampler::{
     mtp_couple_state_valid, ngram_ban_on, penalties_on, rad_rust_sampler_build_ancestors,
     rad_rust_sampler_check_request, rad_rust_sampler_couple_bind, rad_rust_sampler_dry_gen_only,
     rad_rust_sampler_dry_on, rad_rust_sampler_dry_reset_on_think_close,
+    rad_rust_sampler_dry_skip_constrained, rad_rust_sampler_dry_skip_think,
     rad_rust_sampler_force_close, rad_rust_sampler_init_greedy_stage,
     rad_rust_sampler_is_think_boundary_piece, rad_rust_sampler_logprobs_for,
     rad_rust_sampler_merge_logprob_rows, rad_rust_sampler_ngram_ban_on,

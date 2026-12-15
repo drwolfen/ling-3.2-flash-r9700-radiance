@@ -9,7 +9,7 @@
 #pragma once
 
 /* A digest of dashboard/'s sources as of this build of the page. */
-static const char* const kPageSources = "87d583d6e3164ed995421308fda90c6b0296bccb323c0cf52fde42bd6496ebba";
+static const char* const kPageSources = "b3af5af4e2f75c4445b9a73d4ba044a14af7bbd948ca331823c6541cbce6d308";
 
 /* Every field the page reads of a route's object, as "object.field": the members of the
  * interfaces in dashboard/src/lib/api.ts, which the page's compiler holds it to. Ends with null. */

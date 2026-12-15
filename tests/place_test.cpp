@@ -5724,4 +5724,44 @@ TEST(draft_layer_past_n_layers_pins_ahead_of_trunk) {
     for (rad_weight w : trunk) CHECK_EQ((int)p.weight[w].tier, (int)Tier::HostPinned);
 }
 
+TEST(draft_placement_balanced_ranks_draft_by_depth_weighted_share) {
+    Fixture f;
+    f.prog.meta.n_layers = 1;
+    f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+    f.prog.drafter.depth = 3;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", { emb }, false);
+    std::vector<rad_weight> trunk, draft;
+    for (int e = 0; e < 2; ++e) {
+        trunk.push_back(f.weight("blk.0.ffn_gate_exps." + std::to_string(e) + ".weight", 1 * MiB,
+                                 RAD_ACCESS_CONDITIONAL, 0, e));
+        draft.push_back(f.weight("blk.1.ffn_gate_exps." + std::to_string(e) + ".weight", 1 * MiB,
+                                 RAD_ACCESS_CONDITIONAL, 1, e));
+    }
+    f.op("moe0", trunk, false);
+    f.op("moe1", draft, false);
+
+    /* Draft expert 0 is hot (0.2 * 3 = 0.6 > trunk 0's 0.4), draft expert 1 is cold
+     * (0.01 * 3 = 0.03 < trunk 0's 0.4). With 2 expert slots available, balanced keeps draft[0]
+     * and trunk[0] in VRAM and spills cold draft[1] and trunk[1] to HostPinned. */
+    std::vector<RadFileProfile> prof = {
+        { 0, 0, 0.40f },
+        { 0, 1, 0.02f },
+        { 1, 0, 0.20f },
+        { 1, 1, 0.01f },
+    };
+
+    Config cfg = make_config("expert_tiered", 5, 16);
+    cfg.draft_expert_placement = "balanced";
+    cfg.draft_expert_placement_given = true;
+
+    PlannerInput in{ &f.prog, &cfg, 0, 1, prof.data(), (int64_t)prof.size() };
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    CHECK_EQ((int)p.weight[draft[0]].tier, (int)Tier::VRAM);
+    CHECK_EQ((int)p.weight[trunk[0]].tier, (int)Tier::VRAM);
+    CHECK_EQ((int)p.weight[draft[1]].tier, (int)Tier::HostPinned);
+    CHECK_EQ((int)p.weight[trunk[1]].tier, (int)Tier::HostPinned);
+}
+
 RAD_TEST_MAIN()

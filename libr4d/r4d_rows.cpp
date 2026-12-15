@@ -1834,6 +1834,20 @@ static const RadConstraint cKdaUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_IN("mode", "prefill verify"),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cPleConvW4[] = {
+    C_GE("M", 1), C_GE("n", 1), C_EQ("width", 4), C_EQ("dilation", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdnGatedRmsNorm[] = {
+    C_GE("M", 1), C_EQ("channels", 128), C_IN("act", "silu sigmoid"),
+};
+static const RadConstraint cGdnGatedRmsNormHadI8[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_EQ("channels", 128),
+    C_EQ("group", R4D_I8_GROUP), C_IN("act", "silu sigmoid"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdnGatedRmsNormHadIq8r[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("channels", 128),
+    C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("act", "silu sigmoid"), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cGemmNtI8A8Tiled[] = {
     C_DIV("K", R4D_I8_GROUP), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
@@ -4156,6 +4170,30 @@ ROW_DEV_NOTUNE("kda_update_k128_v128_bf16", "kda_update", "gdn",
     "bf16 activations, f32 gates; the state cache f32 or f16 (state_fp16)",
     R4D_PRIO_ONLY, cKdaUpdate, r4d_rad_kda_update, nullptr, nullptr, nullptr, r4d_shape_kda_update),
 
+ROW_DEV_NOTUNE("ple_conv_w4_bf16", "ple_conv", "norm",
+    "RDNA4 native depthwise causal conv (width=4, dilation=1, silu) with 8-channel uint4 vectorization and AQL chaining at decode/verify",
+    "width=4, dilation=1, bf16",
+    "bf16 x/w/y/state; byte-identical to ple_conv_bf16",
+    R4D_PRIO_ONLY, cPleConvW4, r4d_rad_ple_conv_bf16),
+
+ROW_DEV_NOTUNE("gdn_gated_rmsnorm_h128_bf16", "gdn_gated_rmsnorm", "gdn",
+    "RDNA4 native gated RMS norm over 128-channel heads with Wave32 DPP butterfly and AQL chaining",
+    "channels=128, act=silu|sigmoid, bf16",
+    "bf16 x/z/o, f32 w",
+    R4D_PRIO_ONLY, cGdnGatedRmsNorm, r4d_rad_gdn_gated_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_gdn_gated_rmsnorm),
+
+ROW_DEV_NOTUNE("gdn_gated_rmsnorm_had_quant_i8g", "gdn_gated_rmsnorm_had_quant_i8g", "gdn",
+    "RDNA4 native fused gdn_gated_rmsnorm (channels=128) + FWHT128 + per-128 int8 quantisation with AQL chaining",
+    "channels=128, group=128, n multiple of 128, act=silu|sigmoid, bf16",
+    "bf16 x/z, f32 w -> int8 q, f32 scale; byte-identical to gdn_gated_rmsnorm + had_quant_act_i8g",
+    R4D_PRIO_ONLY, cGdnGatedRmsNormHadI8, r4d_rad_gdn_gated_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_gdn_gated_rmsnorm_had_quant_i8g),
+
+ROW_DEV_NOTUNE("gdn_gated_rmsnorm_had_quant_iq8r", "gdn_gated_rmsnorm_had_quant_i8g", "gdn",
+    "RDNA4 native fused gdn_gated_rmsnorm (channels=128) + FWHT128 + IQ8R per-256 int8 quantisation with AQL chaining",
+    "channels=128, group=256, n multiple of 256, act=silu|sigmoid, bf16",
+    "bf16 x/z, f32 w -> int8 q, f32 scale; byte-identical to gdn_gated_rmsnorm + had_quant_act_iq8r",
+    R4D_PRIO_ONLY, cGdnGatedRmsNormHadIq8r, r4d_rad_gdn_gated_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_gdn_gated_rmsnorm_had_quant_i8g),
+
 ROW_DEV_NOTUNE("gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update", "gdn",
     "gdn decode: the recurrent update with gdn_conv_update folded into its prologue -- each workgroup convolves its key head's q and k and its value head's v into LDS, and the last workgroup of a key head to arrive rewrites that head's conv state",
     "head_k/head_v 128, conv width 4, a sequence's window at most 8 tokens, the fused row norm",
@@ -5584,7 +5622,8 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
         "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
-                "kda_update_k128_v128_bf16",
+                "kda_update_k128_v128_bf16", "ple_conv_w4_bf16", "gdn_gated_rmsnorm_h128_bf16",
+                "gdn_gated_rmsnorm_had_quant_i8g", "gdn_gated_rmsnorm_had_quant_iq8r",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",
         "gdn_conv_recurrent_update_had_tree_k128_v128_bf16",

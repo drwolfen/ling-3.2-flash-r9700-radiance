@@ -701,6 +701,9 @@ private:
      * plans, true only for a prefill alone in its step, and read by plan_chunk. True outside a
      * step, so plan_chunk called directly answers for a span. */
     bool          span_now_ = true;
+    /* True when this step holds a single prefill alone (no decode rows, no admission), enabling
+     * in-step history_end/tail snapshots even at prefill_span == 1. */
+    bool          lone_prefill_now_ = true;
     /* A request finished while others still run: the next step is planned at the shared budget,
      * not a span (step()), so that the finished conversation's next turn, which a client sends at
      * once, waits for a shared step rather than a spanned one. Consumed by that step. */

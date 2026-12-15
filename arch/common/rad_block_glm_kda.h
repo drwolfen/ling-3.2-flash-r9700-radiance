@@ -34,6 +34,9 @@ struct KdaState {
     };
     struct Wire {
         rad_buf qkv = 0, conv = 0, a = 0, beta = 0, gate = 0, out = 0;
+        /* Optional fused gated-rmsnorm + FWHT128 + int8 quant outputs (Ling-3.2 IQ8R KDA). */
+        rad_buf q8 = 0, s8 = 0;
+        int64_t g8 = 0;
     };
     Geom g{};
     Config c{};
@@ -41,7 +44,7 @@ struct KdaState {
     int layer = 0;
     rad_kvgroup state = 0, history = 0;
     rad_weight taps = 0, alog = 0, bias = 0, norm = 0;
-    rad_op op_conv = 0, op_verify = 0, op_prefill = 0, op_norm = 0;
+    rad_op op_conv = 0, op_verify = 0, op_prefill = 0, op_norm = 0, op_norm_q = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup st, rad_kvgroup cv,
                 const Config& cfg, const Wire& wire, const Src& src) {
@@ -100,13 +103,27 @@ struct KdaState {
             else
                 op_prefill = op;
         }
-        op_norm = rw(b,
-                     RAD_OP(b, "gdn_gated_rmsnorm",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", c.dim),
-                                       RAD_F64("eps", g.eps), RAD_STR("act", "sigmoid")),
-                            RAD_WEIGHTS(norm)),
-                     { w.out, w.gate }, { w.out });
-        return op_conv && op_verify && op_prefill && op_norm ? RAD_OK : RAD_E_INVAL;
+        op_norm_q = 0;
+        if (w.q8 && w.s8 && (w.g8 == 128 || w.g8 == 256) && (width % w.g8) == 0 &&
+            rad_op_declared(b, "gdn_gated_rmsnorm_had_quant_i8g")) {
+            op_norm_q = rw(b,
+                           RAD_OP(b, "gdn_gated_rmsnorm_had_quant_i8g",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", width),
+                                             RAD_INT("channels", c.dim), RAD_INT("group", w.g8),
+                                             RAD_F64("eps", g.eps), RAD_STR("act", "sigmoid"),
+                                             RAD_STR("dtype", "bf16")),
+                                  RAD_WEIGHTS(norm)),
+                           { w.out, w.gate }, { w.q8, w.s8 });
+        }
+        if (!op_norm_q) {
+            op_norm = rw(b,
+                         RAD_OP(b, "gdn_gated_rmsnorm",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", c.dim),
+                                           RAD_F64("eps", g.eps), RAD_STR("act", "sigmoid")),
+                                RAD_WEIGHTS(norm)),
+                         { w.out, w.gate }, { w.out });
+        }
+        return op_conv && op_verify && op_prefill && (op_norm_q || op_norm) ? RAD_OK : RAD_E_INVAL;
     }
     void step(RadCtx* ctx, const RadBatch* batch) const {
         const auto *st = kv_batch(batch, state), *cv = kv_batch(batch, history);
@@ -118,26 +135,58 @@ struct KdaState {
         const int64_t pitch = st->state_index_pitch > 0 ? st->state_index_pitch : 1;
         int64_t D = 0, DT = 0;
         batch_split(batch, &D, &DT);
-        for (int verify = 1; verify >= 0; --verify) {
-            const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
-            if (!seqs) continue;
-            const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
-            const RadOperand init = praw(batch->ctx_lens + seq0, RAD_I32, seqs);
-            const RadOperand accepted =
-                verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
-            RAD_ISSUE_N(ctx, op_conv, rows, brows(w.qkv, rows), RAD_W(taps),
-                        kv_cache(history, layer), cu, RAD_NONE,
-                        praw(cv->state_index + seq0, RAD_I32, seqs), init, accepted,
-                        brows(w.conv, rows));
-            RAD_ISSUE_N(ctx, verify ? op_verify : op_prefill, rows, bcol(w.conv, 0, width, rows),
-                        bcol(w.conv, width, width, rows), bcol(w.conv, 2 * width, width, rows),
-                        brows(w.a, rows), brows(w.beta, rows), RAD_W(alog), RAD_W(bias),
-                        kv_cache(state, layer),
-                        praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch), cu, accepted,
-                        init, brows(w.out, rows));
+        const int64_t P = S - D;
+        const int64_t ck = batch->ckpt_cut;
+        const bool ck_split = P == 1 && D == 0 && ck > 0 && ck < T && batch->ckpt_cu;
+        if (ck_split) {
+            /* In-step checkpoint (RadBatch::ckpt_cut): run [0, ck) and [ck, T) as two pieces
+             * through ple_conv and kda_update, snapshotting recurrent + conv state at ck. */
+            for (int64_t p = 0; p < 2; ++p) {
+                const int64_t n = p == 0 ? ck : T - ck;
+                const RadOperand cu = praw(batch->ckpt_cu + p, RAD_I32, 2);
+                const RadOperand init =
+                    praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1);
+                RAD_ISSUE_N(ctx, op_conv, n, brows(w.qkv, T), RAD_W(taps),
+                            kv_cache(history, layer), cu, RAD_NONE,
+                            praw(cv->state_index, RAD_I32, 1), init, RAD_NONE,
+                            brows(w.conv, T));
+                RAD_ISSUE_N(ctx, op_prefill, n, bcol(w.conv, 0, width, T),
+                            bcol(w.conv, width, width, T), bcol(w.conv, 2 * width, width, T),
+                            brows(w.a, T), brows(w.beta, T), RAD_W(alog), RAD_W(bias),
+                            kv_cache(state, layer), praw2(st->state_index, RAD_I32, 1, pitch),
+                            cu, RAD_NONE, init, brows(w.out, T));
+                if (p == 0) {
+                    rad_ckpt_snap(ctx, state, layer);
+                    rad_ckpt_snap(ctx, history, layer);
+                }
+            }
+        } else {
+            for (int verify = 1; verify >= 0; --verify) {
+                const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
+                if (!seqs) continue;
+                const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
+                const RadOperand init = praw(batch->ctx_lens + seq0, RAD_I32, seqs);
+                const RadOperand accepted =
+                    verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
+                RAD_ISSUE_N(ctx, op_conv, rows, brows(w.qkv, rows), RAD_W(taps),
+                            kv_cache(history, layer), cu, RAD_NONE,
+                            praw(cv->state_index + seq0, RAD_I32, seqs), init, accepted,
+                            brows(w.conv, rows));
+                RAD_ISSUE_N(ctx, verify ? op_verify : op_prefill, rows, bcol(w.conv, 0, width, rows),
+                            bcol(w.conv, width, width, rows), bcol(w.conv, 2 * width, width, rows),
+                            brows(w.a, rows), brows(w.beta, rows), RAD_W(alog), RAD_W(bias),
+                            kv_cache(state, layer),
+                            praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch), cu, accepted,
+                            init, brows(w.out, rows));
+            }
         }
-        RAD_ISSUE_N(ctx, op_norm, T, brows(w.out, T), brows(w.gate, T), RAD_W(norm),
-                    brows(w.out, T));
+        if (op_norm_q) {
+            RAD_ISSUE_N(ctx, op_norm_q, T, brows(w.out, T), brows(w.gate, T), RAD_W(norm),
+                        brows(w.q8, T), brows(w.s8, T));
+        } else {
+            RAD_ISSUE_N(ctx, op_norm, T, brows(w.out, T), brows(w.gate, T), RAD_W(norm),
+                        brows(w.out, T));
+        }
     }
 };
 
