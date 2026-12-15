@@ -429,20 +429,20 @@ TEST(bf16_and_four_bit_containers_keep_their_graphs) {
     struct Case { bool flash, w4; int world, rank; uint64_t hash; };
     /* Hash pins reflect Step 2A LayerFold + ar_rmsnorm fusion + shared_one_external +
      * mw.ecnt RAD_BUF_PERSIST + world=2 decode decl_prefetch beside all-reduce +
-     * native BF16 glm_router.weight declaration when stored BF16. */
+     * native BF16 glm_router.weight with w_dtype="bf16" when stored BF16. */
     const Case cases[] = {
-        { false, false, 1, 0, (uint64_t)-2712592594825717984LL },
-        { false, false, 2, 0, (uint64_t)-2454880930594670759LL },
-        { false, false, 2, 1, (uint64_t)-1497653831611561223LL },
-        { false, true,  1, 0, 7749549433203451852ull },
-        { false, true,  2, 0, 8486289631189930867ull },
-        { false, true,  2, 1, 5016339939443944207ull },
-        { true,  false, 1, 0, 4576365609418358150ull },
-        { true,  false, 2, 0, 1563216679938995304ull },
-        { true,  false, 2, 1, 7374356542181152427ull },
-        { true,  true,  1, 0, (uint64_t)-8619848562862798098LL },
-        { true,  true,  2, 0, 7489421596520226320ull },
-        { true,  true,  2, 1, (uint64_t)-4960031732211713952LL },
+        { false, false, 1, 0, 4990318099243878281ull },
+        { false, false, 2, 0, 823608943321942289ull },
+        { false, false, 2, 1, (uint64_t)-5675532293435078911LL },
+        { false, true,  1, 0, (uint64_t)-4047723682854171581LL },
+        { false, true,  2, 0, (uint64_t)-3407238597650653789LL },
+        { false, true,  2, 1, 8595221867726282319ull },
+        { true,  false, 1, 0, (uint64_t)-3953931433559695775LL },
+        { true,  false, 2, 0, 330975544118757242ull },
+        { true,  false, 2, 1, 2825080550398078753ull },
+        { true,  true,  1, 0, (uint64_t)-2068013644743533343LL },
+        { true,  true,  2, 0, (uint64_t)-8976336288439598684LL },
+        { true,  true,  2, 1, (uint64_t)-6835627899370196860LL },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();
@@ -1029,9 +1029,9 @@ TEST(ling32_ud_iq5kda_mixed_iqr_and_i8_head_declare) {
         /* After attn_output.weight: arch_fakes.h matches substrings, so "output.weight" would
          * otherwise catch "*.attn_output.weight". */
         b.encs.push_back({ "output.weight", head_i8 });
+        b.encs.push_back({ "ffn_down_shexp.weight", i8h() });
         for (const char* suf : { "attn_qkv.weight", "attn_gate.weight", "ffn_gate_up.weight",
-                                 "ffn_down.weight", "ffn_gate_up_shexp.weight",
-                                 "ffn_down_shexp.weight" })
+                                 "ffn_down.weight", "ffn_gate_up_shexp.weight" })
             b.encs.push_back({ suf, iq5r });
         b.encs.push_back({ "glm_router.weight", rad_enc_plain(RAD_BF16) });
         b.encs.push_back({ "", rad_enc_plain(RAD_BF16) });
@@ -1053,10 +1053,16 @@ TEST(ling32_ud_iq5kda_mixed_iqr_and_i8_head_declare) {
         REQUIRE(rw0 != nullptr);
         CHECK_EQ(rw0->d.dtype, (uint32_t)RAD_BF16);
 
-        int gated_iqr = 0;
-        for (const RecOp& o : b.ops)
+        int gated_iqr = 0, bf16_routers = 0;
+        for (const RecOp& o : b.ops) {
             if (o.op == "gemm_nt_q_gated") ++gated_iqr;
+            if (o.op == "gemm_nt_f32") {
+                CHECK_EQ(pstr(&o, "w_dtype"), std::string("bf16"));
+                ++bf16_routers;
+            }
+        }
         CHECK(gated_iqr > 0);
+        CHECK(bf16_routers > 0);
 
         steps_lint_clean(b, rank, 2);
     }

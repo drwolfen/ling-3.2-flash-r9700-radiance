@@ -51,19 +51,28 @@ struct GlmRouter {
         RAD_ARCH_TRY(map_copy(b, pn, src.weight));
         RAD_ARCH_TRY(map_copy(b, cn, src.correction));
         const uint32_t pdt = weight_codes_dtype(b, pn, RAD_F32);
-        projection = decl_w(b, pn, pdt == RAD_BF16 ? RAD_BF16 : RAD_F32, { c.experts, g.n_embd },
+        const bool w_bf16 = (pdt == RAD_BF16);
+        projection = decl_w(b, pn, w_bf16 ? RAD_BF16 : RAD_F32, { c.experts, g.n_embd },
                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(layer));
         correction = decl_w(b, cn, RAD_F32, { c.experts }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_layer(layer));
         if (!projection || !correction) return RAD_E_INVAL;
-        op_project = rw(b,
-                        RAD_OP(b, "gemm_nt_f32",
-                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
-                                          RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(projection)),
-                        { w.input }, { w.logits });
+        op_project = w_bf16
+                         ? rw(b,
+                              RAD_OP(b, "gemm_nt_f32",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
+                                                RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16"),
+                                                RAD_STR("w_dtype", "bf16")),
+                                     RAD_WEIGHTS(projection)),
+                              { w.input }, { w.logits })
+                         : rw(b,
+                              RAD_OP(b, "gemm_nt_f32",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
+                                                RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16")),
+                                     RAD_WEIGHTS(projection)),
+                              { w.input }, { w.logits });
         RAD_ARCH_TRY(split.declare(b, nm, g, name, c.rows, c.experts, g.n_embd, projection, w.input,
-                                   w.logits));
+                                   w.logits, w_bf16));
         if (c.score)
             op_select =
                 rw(b,

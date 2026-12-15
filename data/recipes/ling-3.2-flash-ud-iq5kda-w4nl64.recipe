@@ -74,7 +74,9 @@ blk.*.attn_gate.weight               rtn  table=-127;-106;-89;-77;-66;-56;-48;-4
 blk.*.ffn_gate_up.weight             rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 transform=fwht128 rule=search
 blk.*.ffn_down.weight                rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 transform=fwht128 rule=search
 blk.*.ffn_gate_up_shexp.weight       rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 transform=fwht128 rule=search
-blk.*.ffn_down_shexp.weight          rtn  table=-127;-106;-89;-77;-66;-56;-48;-41;-35;-29;-24;-19;-15;-10;-6;-2;2;6;10;15;19;24;29;35;41;48;56;66;77;89;106;127 group=128 scale=bf16 transform=fwht128 rule=search
+# Shared-expert down projection (per-rank K=640 at TP=2) kept at i8 group=128 so host-domain
+# avx_gemm_nt_q layout checks pass cleanly (+60 MiB/card, higher shared-expert residual precision).
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
 
 # 8. Router (native bf16) + norms & scalars (f32)
 blk.*.glm_router.weight              cast dtype=bf16
