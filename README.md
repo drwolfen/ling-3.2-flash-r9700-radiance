@@ -1,6 +1,7 @@
 # ling-3.2-flash-r9700-radiance
 
 [![Version](https://img.shields.io/badge/release-v3.2.0-brightgreen.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.2.0)
+[![HuggingFace](https://img.shields.io/badge/HuggingFace-Ling--3.2--Flash--UD--IQ6KDA-yellow.svg)](https://huggingface.co/Muoniolalusta/Ling-3.2-Flash-Uncensored-Radiance-UD-IQ6KDA)
 [![Docker](https://img.shields.io/badge/ghcr.io-ling--3.2--flash--r9700--radiance:v3.2.0-blue.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/pkgs/container/ling-3.2-flash-r9700-radiance)
 [![License](https://img.shields.io/badge/license-Apache--2.0-orange.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/LICENSE)
 
@@ -19,8 +20,8 @@ Forked from [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
 
 ### Model Weights, Releases, Tags & Documentation Links
 
+- **Pre-Converted `RAD2` Model Weights (Hugging Face):** [**`Muoniolalusta/Ling-3.2-Flash-Uncensored-Radiance-UD-IQ6KDA`**](https://huggingface.co/Muoniolalusta/Ling-3.2-Flash-Uncensored-Radiance-UD-IQ6KDA) (`ling-3.2-flash-uncensored-ud-iq6kda-w4nl64.rad`, `281.99 GiB` weights / `282.28 GiB` file across `8` split parts + `SHA256SUMS` + `radiance.yaml` + `ling32-expert-profile.json`, built via [`data/recipes/ling-3.2-flash-ud-iq6kda-w4nl64.recipe`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/data/recipes/ling-3.2-flash-ud-iq6kda-w4nl64.recipe); `v3.0.0` fallback [`ling-3.2-flash-iq8rkda-w4nl64.recipe`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/data/recipes/ling-3.2-flash-iq8rkda-w4nl64.recipe) remains fully compatible)
 - **Uncensored Source Checkpoint:** [huggingface.co/OpenUncensored/Ling-3.2-flash-Uncensored](https://huggingface.co/OpenUncensored/Ling-3.2-flash-Uncensored) (base architecture: [inclusionAI/Ling-3.2-flash](https://huggingface.co/inclusionAI/Ling-3.2-flash))
-- **Production `.rad` Container (`v3.2.0`):** `ling-3.2-flash-uncensored-ud-iq6kda-w4nl64.rad` (`281.99 GiB`, built via [`data/recipes/ling-3.2-flash-ud-iq6kda-w4nl64.recipe`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/data/recipes/ling-3.2-flash-ud-iq6kda-w4nl64.recipe); `v3.0.0` fallback [`ling-3.2-flash-iq8rkda-w4nl64.recipe`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/data/recipes/ling-3.2-flash-iq8rkda-w4nl64.recipe) remains fully compatible)
 - **Container Registry (GHCR):** [`ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/pkgs/container/ling-3.2-flash-r9700-radiance) — tags: `:v3.2.0` (`:latest`) · `:v3.0.0` · `:v2.1.0` · `:v2.0.0` · `:v1.1.0` · `:v1.0.0`
 - **Documentation & Releases:** [**`CHANGELOG.md`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/CHANGELOG.md) | **Releases & Git Tags:** [**`v3.2.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.2.0) (Latest, [`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.0.0...v3.2.0)) · [**`v3.0.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.0.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v2.1.0...v3.0.0)) · [**`v2.1.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v2.1.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v2.0.0...v2.1.0)) · [**`v2.0.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v2.0.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v1.1.0...v2.0.0)) · [**`v1.1.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v1.1.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v1.0.0...v1.1.0)) · [**`v1.0.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v1.0.0)
 - **Benchmark, Retrospective & Audit Reports:** [**`v3.2.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/benchmarks-v3.2.0.md) · [**`Pass 4 & 5 Holistic Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/pass4-pass5-holistic-retrospective-v3.2.md) · [**`v3.0.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/benchmarks-v3.0.0.md) · [**`Pass 3 Holistic Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/pass3-holistic-retrospective-v3.md) · [**`v2.1.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/benchmarks-v2.1.0.md) · [**`Pass 2 Retrospective (v2)`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/pass2-retrospective-v2.md) · [**`v2.0.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/benchmarks-v2.0.0.md) · [**`v1.1.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/benchmarks-v1.1.0.md) · [**`Pass 2 Retrospective (v1)`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/pass2-retrospective.md) · [**`v1.0.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/benchmarks-v1.0.0.md) · [**`rc1 Baseline`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/benchmarks-baseline-rc1.md) · [**`Affinity Patch Audit`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/affinity-patch-audit.md) · [**`Related Engines Audit`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/related-engines-audit.md) · [**`Ling-3.2 Spec`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/ling32-spec/SPEC.md)
@@ -45,7 +46,7 @@ Forked from [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
    - [`v1.0.0`: Ling-3.2 Enablement, `gfx1201` Kernels & Wave C Rust Ports (`P1.0-1`–`P1.0-4`)](#v100-ling-32-enablement-gfx1201-kernels--wave-c-rust-ports-p10-1p10-4)
    - [Empirically Rejected Experiments](#empirically-rejected-experiments)
 3. [Hardware Cache-Hierarchy Map & Op/ELF Verification](#hardware-cache-hierarchy-map--opelf-verification)
-4. [Quickstart: Docker, `radiance.yaml`, Systemd & Build from Source](#quickstart-docker-radianceyaml-systemd--build-from-source)
+4. [Quickstart: Download Weights, Docker, `radiance.yaml` & Build from Source](#quickstart-download-weights-docker-radianceyaml--build-from-source)
 5. [Credits](#credits)
 
 ---
@@ -188,9 +189,24 @@ Forked from [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
 
 ---
 
-## Quickstart: Docker, `radiance.yaml`, Systemd & Build from Source
+## Quickstart: Download Weights, Docker, `radiance.yaml` & Build from Source
 
-### 1. Docker Quickstart (`v3.2.0`)
+### 1. Download & Reassemble Pre-Converted Weights (Hugging Face)
+
+Pull [`Muoniolalusta/Ling-3.2-Flash-Uncensored-Radiance-UD-IQ6KDA`](https://huggingface.co/Muoniolalusta/Ling-3.2-Flash-Uncensored-Radiance-UD-IQ6KDA) (`ud-iq6kda-w4nl64.rad` split parts, `radiance.yaml`, `ling32-expert-profile.json`, recipe, and SHA-256 checksums):
+
+```bash
+hf download Muoniolalusta/Ling-3.2-Flash-Uncensored-Radiance-UD-IQ6KDA \
+  --local-dir /path/to/Ling-3.2-flash-Uncensored-rad
+
+cd /path/to/Ling-3.2-flash-Uncensored-rad
+sha256sum -c SHA256SUMS.parts
+cat ling-3.2-flash-uncensored-ud-iq6kda-w4nl64.rad.part-* > ling-3.2-flash-uncensored-ud-iq6kda-w4nl64.rad
+sha256sum -c SHA256SUMS
+rm -f ling-3.2-flash-uncensored-ud-iq6kda-w4nl64.rad.part-*
+```
+
+### 2. Docker Quickstart (`v3.2.0`)
 
 ```bash
 docker pull ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v3.2.0
@@ -207,7 +223,7 @@ docker run -d --name ling32-radiance \
   --config /models/radiance.yaml
 ```
 
-### 2. Recommended `/models/radiance.yaml` (`v3.2.0`)
+### 3. Recommended `/models/radiance.yaml` (`v3.2.0`)
 
 ```yaml
 server:
@@ -251,7 +267,7 @@ models:
     draft-coupling: off
 ```
 
-### 3. Built-in Image `ENV` Defaults ([`Dockerfile`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/Dockerfile))
+### 4. Built-in Image `ENV` Defaults ([`Dockerfile`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/Dockerfile))
 
 | Variable | Default | Role |
 |---|---|---|
@@ -264,7 +280,7 @@ models:
 | `RADIANCE_DRY_GEN_ONLY` / `RADIANCE_DRY_RESET_ON_THINK_CLOSE` / `RADIANCE_DRY_SKIP_CONSTRAINED` / `RADIANCE_DRY_SKIP_THINK` | `1` / `1` / `1` / `1` | DRY isolation + Hermes path-elision & `<think>` register-counting guards |
 | `RADIANCE_THINK_FREEZE_BREAKER` / `RADIANCE_THINK_SOFT_CLOSE_FRAC` / `RADIANCE_RECOVER_UNCLOSED_THINK_JSON` | `1` / `0.75` / `1` | Thinking loop breaker, clean `<think>` soft-close & stranded JSON recovery |
 
-### 4. Building from Source
+### 5. Building from Source
 
 ```bash
 bash docker/build.sh -t 'gfx1201;gfx12-generic;gfx11-generic;gfx1151' -j 32 -J 8 -B 6
