@@ -345,8 +345,18 @@ def append_hermes_turn(
     raw_tool_calls = reply.get("tool_calls") or []
 
     if use_tools:
-        if raw_tool_calls:
-            tool_calls = raw_tool_calls
+        valid_tool_calls = []
+        for tc in raw_tool_calls:
+            fn = tc.get("function") or {}
+            arg_s = fn.get("arguments")
+            if isinstance(arg_s, str):
+                try:
+                    json.loads(arg_s)
+                    valid_tool_calls.append(tc)
+                except Exception:
+                    pass
+        if valid_tool_calls:
+            tool_calls = valid_tool_calls
             asst_msg = {
                 "role": "assistant",
                 "content": clean_content if clean_content else None,
