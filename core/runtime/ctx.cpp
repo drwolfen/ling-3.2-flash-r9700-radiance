@@ -1033,9 +1033,10 @@ int Ctx::lane_join(int from, int to) {
  * geometries fail closed via the pass-key contract, while Qwen keys its full-group maximum in the
  * architecture callback. `agen_b`, `vgen_b` and `sgen_b` are set only on generator passes, which are
  * never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
- * `vl_mask`: an image span is never recorded.
+ * `vl_mask`: an image span is never recorded. `cu_seqlens_h` / `ctx_lens_h`: host mirrors read
+ * only on tiled prefill passes (n_tok > 8192), never recorded below.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 544,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 560,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1066,6 +1067,11 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     /* A step with a checkpoint inside it copies from addresses the engine armed for it
      * (Ctx::set_ckpt_snap), which no recording could replay. */
     if (b->ckpt_cut > 0) return 0;
+    /* Tiled prefill passes (bailing_hybrid, n_tok > 8192) bake host-read cu_seqlens_h/ctx_lens_h
+     * into an uploaded ring tuple per step, so they must not be replayed from a recorded tape.
+     * This also covers MTP drafter catch-up passes (draft_pass == -1, phase == RAD_PHASE_DECODE,
+     * n_tok > 8192). */
+    if (b->n_tok > 8192) return 0;
     uint64_t h = 0x9e3779b97f4a7c15ull;
     auto mix = [&](uint64_t v) {
         h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -1349,8 +1355,9 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
         const RadPrefetchNext& u = x.next;
         const RadPrefetchNext& v = y.next;
         if (u.layer != v.layer || u.router != v.router || u.n_expert != v.n_expert || u.top_k != v.top_k ||
-            u.n_parts != v.n_parts || u.parts != v.parts || u.count_at != v.count_at || x.h != y.h ||
-            x.r0 != y.r0 || x.rows != y.rows || x.n_embd != y.n_embd) {
+            u.n_parts != v.n_parts || u.parts != v.parts || u.count_at != v.count_at ||
+            u.sigmoid != v.sigmoid || u.router_f32 != v.router_f32 || u.score_bias != v.score_bias ||
+            x.h != y.h || x.r0 != y.r0 || x.rows != y.rows || x.n_embd != y.n_embd) {
             *why = fmt("prefetch call %zu (for layer %d) differs", i, x.next.layer);
             return false;
         }

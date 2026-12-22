@@ -471,8 +471,8 @@ struct MoeQ {
     rad_op  op_router_fused = 0;
     int64_t router_fused_rows = 0;
     bool    router_fused_gate = false;
-    /* `router_sigmoid_topk_scatter` (Config::router_fuse), up to `sigmoid_scatter_rows` tokens,
-     * writing the shared gate's fill too when `sigmoid_scatter_gate`. */
+    /* `router_sigmoid[_group]_topk_scatter` (Config::router_fuse), up to `sigmoid_scatter_rows`
+     * tokens, writing the shared gate's fill too when `sigmoid_scatter_gate`. */
     rad_op  op_sigmoid_scatter = 0;
     int64_t sigmoid_scatter_rows = 0;
     bool    sigmoid_scatter_gate = false;
@@ -853,7 +853,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            int ar_in, bool ar_out_) {
     g = geom; c = src.cfg; w = wire; layer = l;
     ar_out = ar_out_;
-    if (c.n_group > 1) c.router_fuse = 0;
+    if (c.router_score && *c.router_score) c.router_fuse = 0;
     const double sh_limit = c.shared_swiglu_limit < 0 ? c.swiglu_limit : c.shared_swiglu_limit;
     /* 0 means not expert-parallel: this rank owns every expert. */
     if (c.n_expert_all <= 0) c.n_expert_all = c.n_expert;
@@ -1957,32 +1957,43 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * declared index, which is safe only with `sgate` out of the sharing pool. Its other outputs
      * and its input are also declared by the ops it replaces, so their planned lifetimes cover it.
      * Undeclared or unresolved, the separate ops serve. */
-    if (c.sigmoid_router && c.router_fuse) {
-        if (!rad_op_declared(b, "router_sigmoid_topk_scatter")) {
-            static bool told = false;
-            if (!told) rad_note(b, "no loaded library declares router_sigmoid_topk_scatter; the "
-                                   "selection and the sort stay separate launches");
-            told = true;
+    if (c.sigmoid_router && c.router_fuse && (!c.router_score || !*c.router_score)) {
+        const bool grouped = c.n_group > 1;
+        const char* const op_name = grouped ? "router_sigmoid_group_topk_scatter"
+                                            : "router_sigmoid_topk_scatter";
+        if (!rad_op_declared(b, op_name)) {
+            static bool told[2] = { false, false };
+            if (!told[grouped ? 1 : 0])
+                rad_note(b, "no loaded library declares %s; the selection and the sort stay "
+                            "separate launches", op_name);
+            told[grouped ? 1 : 0] = true;
         } else {
             sigmoid_scatter_rows = (int64_t)c.rows * c.top_k <= kMoeSortRows
                                        ? c.rows : kMoeSortRows / c.top_k;
-            const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine;
+            const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine &&
+                              !c.shared_one_external;
             if (gate && !sgate_concurrent) {
                 fprintf(stderr, "radiance: layer %d: the fused selection writes the shared gate "
                                 "ahead of its declared writer, which needs `sgate` out of the "
                                 "sharing pool, and it is not\n", l);
                 return RAD_E_STATE;
             }
-            const RadParam sp[] = {
-                RAD_RANGE("M", 1, sigmoid_scatter_rows), RAD_INT("n_expert", c.n_expert_all),
-                RAD_INT("n_local", c.n_expert), RAD_INT("top_k", c.top_k),
-                RAD_INT("norm", c.norm_topk), RAD_F64("route_scale", c.route_scale),
-                RAD_STR("dtype", "f32"), RAD_INT("expert_base", c.expert_base),
-                RAD_STR("protect", prot_list),
-            };
-            const int n_sp = (int)(sizeof(sp) / sizeof(sp[0])) - (prot_list ? 0 : 1);
-            op_sigmoid_scatter = rad_decl_op(b, "router_sigmoid_topk_scatter", sp, n_sp,
-                                             &glm_router.correction, 1);
+            RadParam sp[11];
+            int n_sp = 0;
+            sp[n_sp++] = RAD_RANGE("M", 1, sigmoid_scatter_rows);
+            sp[n_sp++] = RAD_INT("n_expert", c.n_expert_all);
+            sp[n_sp++] = RAD_INT("n_local", c.n_expert);
+            sp[n_sp++] = RAD_INT("top_k", c.top_k);
+            if (grouped) {
+                sp[n_sp++] = RAD_INT("n_group", c.n_group);
+                sp[n_sp++] = RAD_INT("topk_group", c.topk_group);
+            }
+            sp[n_sp++] = RAD_INT("norm", c.norm_topk);
+            sp[n_sp++] = RAD_F64("route_scale", c.route_scale);
+            sp[n_sp++] = RAD_STR("dtype", "f32");
+            sp[n_sp++] = RAD_INT("expert_base", c.expert_base);
+            if (prot_list) sp[n_sp++] = RAD_STR("protect", prot_list);
+            op_sigmoid_scatter = rad_decl_op(b, op_name, sp, n_sp, &glm_router.correction, 1);
             if (op_sigmoid_scatter) {
                 const rad_buf rd[1] = { w.logits };
                 rad_buf wr[7] = { w.ids, w.ew, w.sorted, w.eoff, w.ecnt };
@@ -2036,7 +2047,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
     /* The layer as the prefetch sees it, indexed by model expert number (what the router ranks). */
-    if (!c.sigmoid_router && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
+    const bool xp_sig = c.sigmoid_router && !c.router_score && glm_router.projection &&
+                        !glm_router.correction_vl_w;
+    if ((!c.sigmoid_router || xp_sig) && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
         xp_parts.assign((size_t)(na * 4), 0);
         xp_count_at.assign((size_t)na, -1);
@@ -2050,12 +2063,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             xp_count_at[(size_t)e] = (int32_t)s;
         }
         xp.layer = layer;
-        xp.router = w_router;
+        xp.router = xp_sig ? glm_router.projection : w_router;
         xp.n_expert = na;
         xp.top_k = c.top_k;
         xp.n_parts = 4;
         xp.parts = xp_parts.data();
         xp.count_at = xp_count_at.data();
+        xp.sigmoid = xp_sig ? 1 : 0;
+        xp.router_f32 = (xp_sig && glm_router.w_dtype == RAD_F32) ? 1 : 0;
+        xp.score_bias = xp_sig ? glm_router.correction : 0;
     }
     return RAD_OK;
 }
@@ -2298,6 +2314,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             brows(w.edn, rows * k), sp };
         rad_issue(c_, op_dn, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
     }
+    /* When CPU-TAIL is in flight, issue the independent shared-expert down GEMM before waiting
+     * in rad_cpu_tail_merge so its compute overlaps the host CPU-TAIL window. */
+    const bool sh_dn_before_merge = shared && !sh_dn_first && ct_posted;
+    if (sh_dn_before_merge) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     if (ct_posted) (void)rad_cpu_tail_merge(c_, w.edn, g.n_embd);
     if (op_dn_bias)
         RAD_ISSUE_N(c_, op_dn_bias, rows, brows(w.edn, rows * k), RAD_W(w_dn_bias),
@@ -2317,7 +2337,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_pdn, rows, brows(pff.x, rows * k), RAD_WTAB(w_pdn[0], np),
                     brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
     }
-    if (shared && !sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (shared && !sh_dn_first && !sh_dn_before_merge) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */
     if (op_gram_gu && !calib_done) {
@@ -2469,8 +2489,22 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) 
 }
 
 inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter) const {
-    for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
-        const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
+    /* Read RADIANCE_CPU_TAIL_PREFILL_MAX (default 64, clamped [0, 512]) without including
+     * core/runtime/cputail.h. Medium tails step in 16-row slices so they hit CPU-TAIL. */
+    static const int64_t ct_prefill_max = []() -> int64_t {
+        const char* s = std::getenv("RADIANCE_CPU_TAIL_PREFILL_MAX");
+        if (!s || !*s) return 64;
+        char* end = nullptr;
+        const long long n = std::strtoll(s, &end, 10);
+        if (end == s || n < 0) return 0;
+        return n > 512 ? 512 : n;
+    }();
+    const int64_t ct_cap = c.top_k > 0 ? std::min<int64_t>(16, 256 / c.top_k) : 16;
+    const bool ct_chunk = ct_ok && !op_pgu && !split_tok && ct_cap > 0 &&
+                          T > ct_cap && T <= ct_prefill_max && rad_cpu_tail_on(c_);
+    const int64_t stride = ct_chunk ? std::min<int64_t>(c.rows, ct_cap) : c.rows;
+    for (int64_t r0 = 0; r0 < T; r0 += stride) {
+        const int64_t n = (T - r0 < stride) ? (T - r0) : stride;
         pass(c_, T, r0, n, true, beside, ext_scatter);
     }
     route_report(c_);

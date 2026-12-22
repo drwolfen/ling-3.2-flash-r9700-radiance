@@ -3134,6 +3134,98 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
 }
 
+TEST(the_stager_rebases_across_three_ring_bases_with_multi_ring) {
+    PrefillRig r;
+    r.init(2, 8, 12, 64);
+    const std::vector<rad_weight>& p0 = r.pw[0], &p1 = r.pw[1];
+    REQUIRE(!p0.empty() && !p1.empty());
+    Mover& m = r.rig.m;
+    RadStream compute = r.rig.s;
+
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    const int64_t half = each * 8;
+    std::vector<char> arena((size_t)(6 * half));
+    char* const base_full = arena.data();
+    char* const base_mid  = arena.data() + 2 * half;
+    char* const base_low  = arena.data() + 4 * half;
+
+    /* low is null, multi_ring=true must still allocate rebase sync events for 3+ bases. */
+    PrefillStager st;
+    CHECK_OK(st.init(r.f.prog, r.plan, &m, base_full, nullptr, 2 * half, 64, /*multi_ring=*/true));
+    REQUIRE(st.enabled());
+
+    RadBatch b{};
+    b.n_tok = 128;
+    bool resync = false;
+    for (char* target : { base_full, base_mid, base_low, (char*)nullptr, base_mid, base_full }) {
+        st.set_ring(target);
+        if (!target) {
+            CHECK(!st.begin_pass(&b));
+            CHECK(r.at_home(p0) && r.at_home(p1));
+            continue;
+        }
+        CHECK(st.begin_pass(&b));
+        CHECK_OK(st.before_op(0, compute, &resync));
+        CHECK(resync);
+        CHECK(r.in_span(p0, target, 2 * half));
+        CHECK(r.in_span(p1, target, 2 * half));
+        CHECK_OK(st.end_pass(compute));
+        CHECK(r.at_home(p0) && r.at_home(p1));
+    }
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+}
+
+TEST(the_stager_allows_sixty_percent_layer_ahead_staging_without_overflow) {
+    constexpr int kL = 6, kE = 8;
+    PrefillRig r;
+    r.init(kL, kE, 8, 128);
+    Mover& m = r.rig.m;
+    RadStream compute = r.rig.s;
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    const int64_t l0 = each * (int64_t)r.pw[0].size();
+    REQUIRE(l0 > 0);
+
+    auto run_early_check = [&](int64_t ring_bytes) -> bool {
+        const int64_t ring = ring_bytes / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+        std::vector<char> region((size_t)ring);
+        PrefillStager st;
+        CHECK_OK(st.init(r.f.prog, r.plan, &m, region.data(), nullptr, ring, 64));
+        CHECK(st.enabled());
+        if (!st.enabled()) return false;
+        RadBatch b{};
+        b.n_tok = 128;
+        st.set_ring(st.ring_full());
+        st.set_next_prefill(true);
+        CHECK(st.begin_pass(&b));
+        const int n_ops = 1 + 2 * kL;
+        for (int h = 0; h < n_ops; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, compute, &resync));
+            CHECK_OK(st.after_op(h, compute));
+        }
+        const uint64_t ov_before = m.stats().stage_overflow;
+        CHECK_OK(st.end_pass(compute));
+        CHECK_EQ(m.stats().stage_overflow, ov_before);
+        const bool staged_early = r.in_span(r.pw[0], region.data(), ring);
+        st.forget_ring();
+        CHECK(r.at_home(r.pw[0]));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        return staged_early;
+    };
+
+    /* Layer 0 at ~55% of ring (> 50%, <= 60%) stages ahead cleanly when !now. */
+    const int64_t step2 = 2 * RAD_ALIGN_UNIT;
+    const int64_t ring_55 = ((l0 * 100) / 55 + step2 - 1) / step2 * step2;
+    REQUIRE(l0 > ring_55 / 2 && l0 <= (ring_55 * 3) / 5);
+    CHECK(run_early_check(ring_55));
+
+    /* Layer 0 at ~65% of ring (> 60%) is deferred when !now. */
+    const int64_t ring_65 = ((l0 * 100) / 65) / step2 * step2;
+    REQUIRE(l0 > (ring_65 * 3) / 5);
+    CHECK(!run_early_check(ring_65));
+}
+
 TEST(mover_reserves_from_the_weight_pool_rather_than_beside_it) {
     /* The production path. Pools has already allocated the weights pool as one block; allocating
      * beside it would spend the budget twice and surface later as an unrelated out-of-memory.
@@ -5762,6 +5854,43 @@ TEST(draft_placement_balanced_ranks_draft_by_depth_weighted_share) {
     CHECK_EQ((int)p.weight[trunk[0]].tier, (int)Tier::VRAM);
     CHECK_EQ((int)p.weight[draft[1]].tier, (int)Tier::HostPinned);
     CHECK_EQ((int)p.weight[trunk[1]].tier, (int)Tier::HostPinned);
+}
+
+/* Cold-burst loan refill fills empty lent slots with zero evictions; RADIANCE_LOAN_COLD_BURST_MOVES
+ * optionally caps how many empty slots fill per dispatch when explicitly set. */
+TEST(cold_burst_loan_refill_honors_env_cap_without_eviction) {
+    LoanRig r;
+    CHECK_OK(r.build());
+    const int64_t slots = r.m.flex_capacity() / r.hf.plan.classes[0].stride;
+    const int64_t expect = std::min<int64_t>(slots - r.m.turnover_slots(), r.pooled());
+    REQUIRE(expect > 1);
+
+    setenv("RADIANCE_LOAN_COLD_BURST_MOVES", "1", 1);
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    CHECK_OK(r.dispatch());
+    int64_t issued = 0;
+    for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u) if (r.h.busy(u)) ++issued;
+
+    CHECK_EQ(issued, (int64_t)1);
+    CHECK_EQ(r.m.stats().demotions, (uint64_t)0);
+
+    for (Deadline dl; !dl.passed();) {
+        CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
+        int64_t busy_now = 0;
+        for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u) if (r.h.busy(u)) ++busy_now;
+        if (resident_count(r.h, r.hf.plan) >= r.planned + 1 && busy_now == 0) break;
+    }
+    CHECK_EQ(resident_count(r.h, r.hf.plan), r.planned + 1);
+    unsetenv("RADIANCE_LOAN_COLD_BURST_MOVES");
+    /* Without the cap, the remaining empty slots refill in the next dispatch with zero evictions. */
+    CHECK_OK(r.dispatch());
+    int64_t busy_after = 0;
+    for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u) if (r.h.busy(u)) ++busy_after;
+    CHECK_EQ(busy_after, expect - 1);
+    for (Deadline dl; resident_count(r.h, r.hf.plan) < r.planned + expect && !dl.passed();)
+        CHECK_OK(r.dispatch());
+    CHECK_EQ(resident_count(r.h, r.hf.plan), r.planned + (int32_t)expect);
+    CHECK_EQ(r.m.stats().demotions, (uint64_t)0);
 }
 
 RAD_TEST_MAIN()

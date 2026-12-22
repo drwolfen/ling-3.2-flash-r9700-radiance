@@ -2737,7 +2737,8 @@ int Engine::arena_step(const RadBatch* b) {
      * step's end. Never for a step issued ahead (a decode step whose plan the scheduler does not
      * hold). */
     const bool more = b->phase != RAD_PHASE_DECODE && sched_.prefill_continues();
-    for (auto& r : ranks_) {
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        auto& r = ranks_[ri];
         const int64_t allow = r->arena_lent[(size_t)level];
         if (r->mover.loan(Mover::kLendArena) > allow ||
             r->mover.loan_held(Mover::kLendArena) > allow) {
@@ -2750,15 +2751,20 @@ int Engine::arena_step(const RadBatch* b) {
             }
         }
         RAD_TRY(r->ctx.set_level(level));
-        /* The full plan lends nothing, so its top (the staging region) is the step's ring; the
-         * span's shared level keeps a place of its own for it (stager.h); every other level
-         * lends both. */
-        char* const ring = level == 0 ? r->stager.ring_full()
-                         : arena_last_ == arena_span_rows_ && r->arena_low_off >= 0
-                               ? r->stager.ring_low() : nullptr;
+        /* Use this level's prefill staging ring if assigned (full plan at arena_stage_off, or
+         * per-level aligned ring right above its buffers), else null when the level lends it. */
+        const int64_t ring_off =
+            (ri < arena_ring_off_.size() && level >= 0 &&
+             (size_t)level < arena_ring_off_[ri].size())
+                ? arena_ring_off_[ri][(size_t)level]
+                : -1;
+        char* const ring =
+            (r->stager.enabled() && ring_off >= 0)
+                ? ((char*)r->ctx.arena_base() + ring_off)
+                : nullptr;
         r->stager.set_ring(ring);
         /* The next step's first layers go ahead only from the full plan, into the region at the
-         * top that no level's buffers use. At the shared level the ring is memory the full plan
+         * top that no level's buffers use. At smaller levels the ring is memory a larger plan
          * computes in, and a copy still going there when such a step starts would race it; a
          * pass's own copies are behind its own ops, which wait for them. */
         r->stager.set_next_prefill(more && level == 0);

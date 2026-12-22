@@ -429,20 +429,21 @@ TEST(bf16_and_four_bit_containers_keep_their_graphs) {
     struct Case { bool flash, w4; int world, rank; uint64_t hash; };
     /* Hash pins reflect Step 2A LayerFold + ar_rmsnorm fusion + shared_one_external +
      * mw.ecnt RAD_BUF_PERSIST + world=2 decode decl_prefetch beside all-reduce +
-     * native BF16 glm_router.weight with w_dtype="bf16" when stored BF16. */
+     * native BF16 glm_router.weight with w_dtype="bf16" when stored BF16 +
+     * Subtask 2B router_fuse = 1 (router_sigmoid_group_topk_scatter). */
     const Case cases[] = {
-        { false, false, 1, 0, 4990318099243878281ull },
-        { false, false, 2, 0, 823608943321942289ull },
-        { false, false, 2, 1, (uint64_t)-5675532293435078911LL },
-        { false, true,  1, 0, (uint64_t)-4047723682854171581LL },
-        { false, true,  2, 0, (uint64_t)-3407238597650653789LL },
-        { false, true,  2, 1, 8595221867726282319ull },
-        { true,  false, 1, 0, (uint64_t)-3953931433559695775LL },
-        { true,  false, 2, 0, 330975544118757242ull },
-        { true,  false, 2, 1, 2825080550398078753ull },
-        { true,  true,  1, 0, (uint64_t)-2068013644743533343LL },
-        { true,  true,  2, 0, (uint64_t)-8976336288439598684LL },
-        { true,  true,  2, 1, (uint64_t)-6835627899370196860LL },
+        { false, false, 1, 0, (uint64_t)-3241453106829319587LL },
+        { false, false, 2, 0, 1601027701512421826ull },
+        { false, false, 2, 1, 8387737589720116430ull },
+        { false, true,  1, 0, 6987559033317645570ull },
+        { false, true,  2, 0, (uint64_t)-7682837217590878146LL },
+        { false, true,  2, 1, 623695119538591762ull },
+        { true,  false, 1, 0, (uint64_t)-5500938532042879364LL },
+        { true,  false, 2, 0, 3616574500884244280ull },
+        { true,  false, 2, 1, (uint64_t)-6594429512655336990LL },
+        { true,  true,  1, 0, 6152714048660005515ull },
+        { true,  true,  2, 0, (uint64_t)-4198052521775857588LL },
+        { true,  true,  2, 1, (uint64_t)-115854647967578896LL },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();
@@ -533,10 +534,18 @@ TEST(decomp_prefill_gating_and_fallback) {
         RadBuildCtx ctx = ling_ctx();
         ctx.max_tok = 8193;
         REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        int mla_layers = 0;
         for (const auto& lay : bailing_hybrid::g_model[0].layers)
-            if (lay.mla) CHECK(!lay.attn.prefill_decomp);
-        CHECK_EQ(count_op(b, "mla_q_pack"), 0);
-        CHECK_EQ(count_op(b, "attn_partial"), 0);
+            if (lay.mla) {
+                CHECK(lay.attn.prefill_decomp);
+                ++mla_layers;
+            }
+        CHECK_EQ(mla_layers, 6);
+        CHECK_EQ(count_op(b, "mla_q_pack"), 6);
+        CHECK_EQ(count_op(b, "attn_partial"), 12);
+        const RecBuf* qp = find_b(b, "blk.3.mla_q_padded");
+        REQUIRE(qp != nullptr);
+        CHECK_EQ(qp->d.shape[0], 8192);
         steps_lint_clean(b, 0, 1);
     }
     {
@@ -1065,6 +1074,132 @@ TEST(ling32_ud_iq5kda_mixed_iqr_and_i8_head_declare) {
         CHECK(bf16_routers > 0);
 
         steps_lint_clean(b, rank, 2);
+    }
+}
+
+TEST(tiled_prefill_24576_and_router_fuse) {
+    MetaKV mk = ling32_meta();
+    RadBuilder b;
+    flash_w4nl64_encs(&b);
+    RadBuildCtx ctx = ling_ctx(0, 2);
+    ctx.max_tok = 24576;
+    ctx.max_seqs = 4;
+    ctx.max_spec = 3;
+    REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const bailing_hybrid::Model& m = bailing_hybrid::g_model[0];
+
+    /* All pass-tall KDA, MLA-decomp, and MoE buffers stay capped at kScratchRows (8192). */
+    const int64_t K = 8192;
+    for (const char* n : { "kda_qkv", "kda_convolved", "kda_forget", "kda_beta",
+                           "kda_gate", "kda_out", "kda_out.q8" }) {
+        const RecBuf* rb = find_b(b, n);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->d.shape[0], K);
+    }
+    for (const char* n : { "blk.7.mla_q_padded", "blk.7.mla_run", "blk.7.mla_blk",
+                           "blk.7.mla_out" }) {
+        const RecBuf* rb = find_b(b, n);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->d.shape[0], K);
+    }
+    for (const char* n : { "expert_sorted", "expert_gate_up", "expert_ff", "expert_down" }) {
+        const RecBuf* rb = find_b(b, n);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->d.shape[0], K * 8);
+    }
+
+    int moe_layers = 0, fused_routers = 0;
+    for (const auto& lay : m.layers) {
+        if (lay.mla) CHECK(lay.attn.prefill_decomp);
+        if (!lay.dense) {
+            ++moe_layers;
+            CHECK_EQ(lay.moe.c.router_fuse, 1);
+            CHECK_EQ(lay.moe.c.rows, K);
+            if (lay.moe.op_sigmoid_scatter) {
+                ++fused_routers;
+                CHECK(!lay.moe.sigmoid_scatter_gate);
+            }
+        }
+    }
+    CHECK_EQ(moe_layers, 68);
+    CHECK_EQ(fused_routers, 68);
+    CHECK_EQ(count_op(b, "router_sigmoid_group_topk_scatter"), 69); /* 68 trunk + 1 MTP */
+
+    const auto pf1 = kit(b, {}, { 24576 }, 0);
+    const auto pf2 = kit(b, {}, { 12000, 12576 }, 0);
+    const auto pf_hist = kit(b, {}, { 16384 }, 9000);
+    for (const Kit* k : { pf1.get(), pf2.get(), pf_hist.get() }) {
+        auto v = run_passes(b, bailing_hybrid::step, { k }, 0, 2);
+        CHECK_PASSES(b, v);
+    }
+}
+
+TEST(router_sigmoid_group_topk_scatter_fallback) {
+    MetaKV mk = tiny_meta();
+    RadBuilder b;
+    b.undeclared.insert("router_sigmoid_group_topk_scatter");
+    iq8r_encs(&b);
+    RadBuildCtx ctx = ling_ctx(0, 1);
+    REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_op(b, "router_sigmoid_group_topk_scatter"), 0);
+    CHECK_EQ(count_op(b, "router_sigmoid_group_topk"), 23);
+    CHECK_EQ(count_op(b, "moe_scatter"), 23);
+    steps_lint_clean(b, 0, 1);
+}
+
+TEST(tiled_shape_probe_matches_real_declare_and_32768_plans) {
+    MetaKV mk = ling32_meta();
+    RadBuilder real_b;
+    flash_w4nl64_encs(&real_b);
+    RadBuildCtx real_ctx = ling_ctx(0, 2);
+    real_ctx.max_tok = 32768;
+    real_ctx.max_seqs = 4;
+    real_ctx.max_spec = 3;
+    REQUIRE_EQ(bailing_hybrid::declare(&real_b, mk.meta(), &real_ctx), RAD_OK);
+    REQUIRE(find_b(real_b, "tile_i32") != nullptr);
+
+    std::vector<std::string> real_names;
+    real_names.reserve(real_b.bufs.size());
+    for (const RecBuf& rb : real_b.bufs) real_names.push_back(rb.name);
+
+    /* Every sizing probe level used by probe_arena_levels() must declare the exact same buffers
+     * (including tile_i32) so plan_level() accepts every level when real max_tok > 8192. */
+    for (int64_t probe_tok : { 32, 256, 1024, 4096, 8192 }) {
+        RadBuilder pb;
+        flash_w4nl64_encs(&pb);
+        RadBuildCtx pctx = real_ctx;
+        pctx.max_tok = probe_tok;
+        pctx.shape_probe = 1;
+        REQUIRE_EQ(bailing_hybrid::declare(&pb, mk.meta(), &pctx), RAD_OK);
+        REQUIRE_EQ(pb.bufs.size(), real_b.bufs.size());
+        REQUIRE(find_b(pb, "tile_i32") != nullptr);
+        for (size_t i = 0; i < real_b.bufs.size(); ++i)
+            CHECK_EQ(pb.bufs[i].name, real_names[i]);
+    }
+
+    /* T=32768 tiled prefill across 130K context positions plus an interior ckpt_cut split. */
+    for (int64_t ctx0 : { 0, 32768, 65536, 98304 }) {
+        auto k = kit(real_b, {}, { 32768 }, ctx0);
+        auto v = run_passes(real_b, bailing_hybrid::step, { k.get() }, 0, 2);
+        CHECK_PASSES(real_b, v);
+    }
+    {
+        auto k = kit(real_b, {}, { 32768 }, 32768);
+        int32_t ckpt_cu[3] = { 0, 12345, 32768 };
+        k->b.ckpt_cut = 12345;
+        k->b.ckpt_cu = ckpt_cu;
+        auto v = run_passes(real_b, bailing_hybrid::step, { k.get() }, 0, 2);
+        CHECK_PASSES(real_b, v);
+    }
+
+    /* real max_tok <= 8192 must keep tile_i32 undeclared (identical to main). */
+    {
+        RadBuilder small_b;
+        flash_w4nl64_encs(&small_b);
+        RadBuildCtx small_ctx = real_ctx;
+        small_ctx.max_tok = 8192;
+        REQUIRE_EQ(bailing_hybrid::declare(&small_b, mk.meta(), &small_ctx), RAD_OK);
+        CHECK(find_b(small_b, "tile_i32") == nullptr);
     }
 }
 
