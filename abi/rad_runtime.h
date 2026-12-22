@@ -389,6 +389,9 @@ typedef struct RadBatch {
      * Count is zero without such an encoder; pointers are null without media rows. */
     int32_t        n_mm_aux;
     const void*    mm_aux[RAD_ENCODER_MAX_AUX];
+    /* Host mirrors of cu_seqlens and ctx_lens for multi-pass tiled prefill. */
+    const int32_t* cu_seqlens_h;
+    const int32_t* ctx_lens_h;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:
@@ -1051,6 +1054,10 @@ typedef struct RadPrefetchNext {
     const int32_t*    count_at;   /* [n_expert]: where the expert's count is in the layer's routing
                                      counts (rad_route_counts), -1 for nowhere; null when each
                                      expert's count is at its own index */
+    /* A sigmoid router (selection by sigmoid(logit) + score_bias, f32 [n_expert] or 0 for none)
+     * instead of softmax; router_f32: `router` is f32 rather than bf16. */
+    int32_t           sigmoid, router_f32;
+    rad_weight        score_bias;
 } RadPrefetchNext;
 
 /* At this layer's router input: `h` rows [r0, r0 + rows) of n_embd bf16, read in place on another

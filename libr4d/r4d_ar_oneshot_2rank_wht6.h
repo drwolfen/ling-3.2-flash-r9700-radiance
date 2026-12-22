@@ -47,6 +47,7 @@
 #define GPW (WAVE * EPL / GROUP)  // 4 groups per wave per iteration
 #define CHUNK_GROUPS 32           // groups per wave-chunk (makes 64 symbols/lane = 3 uint4)
 #define CHUNK_ELEMS (CHUNK_GROUPS * GROUP)
+static constexpr int kWht6StandaloneCG = 8; // standalone 512-elem chunks (4x wave count, matches fused)
 
 __device__ __forceinline__ void store_sys_rel(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -157,9 +158,23 @@ __device__ __forceinline__ void wht6_push_chunk(const Ld& ld, int c, int n_group
     a = fmaxf(a, r4d_xor_lane<4>(a));
     float sc = (a > 0.f) ? bf16_round(a * (1.0f / (float)qmax)) : 1.0f;
     if (!(sc > 0.f)) sc = 1.0f;
-    if (lig == 0 && live) {
-      const unsigned short sc16 = (unsigned short)(__float_as_uint(sc) >> 16);
+    const unsigned short sc16 = (lig == 0 && live) ? (unsigned short)(__float_as_uint(sc) >> 16) : 0u;
+    const unsigned int s0 = __shfl((unsigned int)sc16, 0, WAVE);
+    const unsigned int s1 = __shfl((unsigned int)sc16, 8, WAVE);
+    const unsigned int s2 = __shfl((unsigned int)sc16, 16, WAVE);
+    const unsigned int s3 = __shfl((unsigned int)sc16, 24, WAVE);
+    const int g0 = c * CG + t * GPW;
+    const bool coal_sc = (g0 + 4 <= n_groups) && (((uintptr_t)(p_sc + g0) & 7u) == 0u);
+    if (coal_sc) {
+      if (lane == 0) {
+        const uint64_t pk = (uint64_t)(s0 & 0xffffu) | ((uint64_t)(s1 & 0xffffu) << 16) |
+                            ((uint64_t)(s2 & 0xffffu) << 32) | ((uint64_t)(s3 & 0xffffu) << 48);
+        *reinterpret_cast<uint64_t*>(p_sc + g0) = pk;
+      }
+    } else if (lig == 0 && live) {
       p_sc[g] = sc16;
+    }
+    if (lig == 0 && live) {
       l_sc[g] = sc;
       hck += r4d_archk_mix(sc16, R4D_ARCHK_U16 + (unsigned)g);
     }
@@ -317,7 +332,7 @@ __device__ __forceinline__ Wht6Slot wht6_slot(char* peer_scratch, const char* my
   return w;
 }
 
-template <typename T>
+template <typename T, int CG = kWht6StandaloneCG, bool VEC16 = false>
 __global__ void r4d_ar_oneshot_2rank_wht6_kernel(
     const T* __restrict__ in, char* peer_scratch, const char* my_scratch, char* loc_pack,
     T* __restrict__ out, unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
@@ -337,27 +352,44 @@ __global__ void r4d_ar_oneshot_2rank_wht6_kernel(
   const int c0 = b * cpb; int c1 = c0 + cpb; if (c1 > n_chunks) c1 = n_chunks;
 
   const auto ld = [&](long off, float* v) {
+    if constexpr (VEC16) {
+      static_assert(EPL * sizeof(T) == sizeof(int4), "VEC16 requires 16B per lane per group");
+      const int4 q = *reinterpret_cast<const int4*>(in + off);
+      const T* e = reinterpret_cast<const T*>(&q);
 #pragma unroll
-    for (int i = 0; i < EPL; ++i) v[i] = rd_to_f(in[off + i]);
+      for (int i = 0; i < EPL; ++i) v[i] = rd_to_f(e[i]);
+    } else {
+#pragma unroll
+      for (int i = 0; i < EPL; ++i) v[i] = rd_to_f(in[off + i]);
+    }
   };
   unsigned int hck = 0u;   // the push check (r4d_ar_seq.h)
   for (int c = c0 + wid; c < c1; c += nwarp)
-    wht6_push_chunk(ld, c, n_groups, lane, lig, gw, w.p_pay, w.p_sc, w.l_pay, w.l_sc, hck);
+    wht6_push_chunk<CG>(ld, c, n_groups, lane, lig, gw, w.p_pay, w.p_sc, w.l_pay, w.l_sc, hck);
   r4d_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, s);
 
   wht6_handshake(peer_flags, my_flags, b, s, tid, drain, acq);
   r4d_archk_wait(my_flags, nbw, s_slot, (unsigned)b, s, [&](unsigned int& h) {
     for (int c = c0 + wid; c < c1; c += nwarp)
-      wht6_rehash_chunk(h, c, n_groups, lane, lig, gw, w.m_pay, w.m_sc, md);
+      wht6_rehash_chunk<CG>(h, c, n_groups, lane, lig, gw, w.m_pay, w.m_sc, md);
   });
   w.moved(md);
 
   const auto st = [&](long off, const float* v) {
+    if constexpr (VEC16) {
+      static_assert(EPL * sizeof(T) == sizeof(int4), "VEC16 requires 16B per lane per group");
+      int4 q;
+      T* e = reinterpret_cast<T*>(&q);
 #pragma unroll
-    for (int i = 0; i < EPL; ++i) rd_from_f(v[i], out[off + i]);
+      for (int i = 0; i < EPL; ++i) rd_from_f(v[i], e[i]);
+      *reinterpret_cast<int4*>(out + off) = q;
+    } else {
+#pragma unroll
+      for (int i = 0; i < EPL; ++i) rd_from_f(v[i], out[off + i]);
+    }
   };
   for (int c = c0 + wid; c < c1; c += nwarp)
-    wht6_reduce_chunk(st, c, n_groups, lane, lig, gw, w.m_pay, w.m_sc, w.l_pay, w.l_sc);
+    wht6_reduce_chunk<CG>(st, c, n_groups, lane, lig, gw, w.m_pay, w.m_sc, w.l_pay, w.l_sc);
 }
 
 static int clamp_blocks(int nb, int upper) {
@@ -380,15 +412,22 @@ static void r4d_ar_wht6_launch(int64_t peer_scratch, int64_t my_scratch, int64_t
   if (dtype != 0 && dtype != 1) throw std::runtime_error("pack ar: only bf16/fp16 payloads");
   if (n_elem % GROUP != 0) throw std::runtime_error("pack ar: n_elem not a multiple of GROUP");
   const int n_groups = (int)(n_elem / GROUP);
-  const int n_chunks = (n_groups + CHUNK_GROUPS - 1) / CHUNK_GROUPS;
+  const int n_chunks = (n_groups + kWht6StandaloneCG - 1) / kWht6StandaloneCG;
   const int nb = clamp_blocks((int)nblocks, n_chunks);
   const int nt = clamp_threads((int)nthreads);
-#define LF(T) r4d_ar_oneshot_2rank_wht6_kernel<T><<<nb, nt, 0, st>>>( \
+  const bool vec16 = (((uintptr_t)inp & 15u) == 0u) && (((uintptr_t)out & 15u) == 0u) &&
+                     ((n_elem % 8) == 0);
+#define LF(T, V16) r4d_ar_oneshot_2rank_wht6_kernel<T, kWht6StandaloneCG, V16><<<nb, nt, 0, st>>>( \
     (const T*)inp, (char*)peer_scratch, (const char*)my_scratch, (char*)loc_pack, (T*)out, \
     (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n_groups, n_chunks, \
     (long)slot_stride_bytes, (long)scale_off_bytes, (int)drain, (int)acq, \
     (unsigned)R4D_AR_MAX_BLOCKS, (long)stage)
-  if (dtype == 0) LF(__hip_bfloat16);
-  else LF(__half);
+  if (dtype == 0) {
+    if (vec16) LF(__hip_bfloat16, true);
+    else LF(__hip_bfloat16, false);
+  } else {
+    if (vec16) LF(__half, true);
+    else LF(__half, false);
+  }
 #undef LF
 }

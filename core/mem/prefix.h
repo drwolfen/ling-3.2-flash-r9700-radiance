@@ -588,6 +588,9 @@ private:
          * planned and the copy after the step that computes it; in between the slot still holds
          * the previous tenant's state and must not be handed out. */
         bool      valid = false;
+        /* Marked for retirement by clear() / drop_vram() while pinned in handed_ or reserved_:
+         * invisible to lookups and retired as soon as the pin clears (commit or begin_step). */
+        bool      doomed = false;
     };
 
     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,
@@ -595,9 +598,12 @@ private:
                                      int64_t n_blocks) const;
     void touch(Entry& e, uint64_t now_ns) const;
     void touch(const BlockHash& h, uint64_t now_ns) const;
-    /* trim(), leaving the entries in `spare` (when given) where they are. */
+    /* trim(), leaving the entries in `spare` (when given) where they are. When `lossless` is
+     * true and the host tier is active, only host-backed entries are dropped; otherwise a second
+     * pass may evict VRAM-only entries the full host tier refused (no_copy_coming). */
     int64_t trim_sparing(int64_t n_entries,
-                         const std::unordered_set<BlockHash, BlockHashHash>* spare);
+                         const std::unordered_set<BlockHash, BlockHashHash>* spare,
+                         bool lossless = false);
     /* A live sequence also holds one of this entry's blocks, so releasing it frees nothing. */
     bool shared_with_live(const Entry& e) const;
     /* Whether `e` holds the block_size_ token ids at `src`, so a hash collision is a miss. */
@@ -612,6 +618,8 @@ private:
     /* Retire one snapshot: free its slot and tell the tiers. The session index is left to the
      * caller. */
     void retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it);
+    /* Retire any doomed checkpoints whose step pins (handed_ / reserved_) have cleared. */
+    void retire_doomed();
     /* Move every snapshot on the chain `hs` at or below `upto` tokens under `session`. A
      * conversation's snapshots belong to its latest turn: sessions are request ids, so otherwise
      * each earlier turn's deepest snapshot would stay a protected tip, and a running turn would be

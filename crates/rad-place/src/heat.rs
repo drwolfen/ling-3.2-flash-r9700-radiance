@@ -354,7 +354,21 @@ impl HeatEngine {
     }
 
     /// Initializes the engine from plan dynamicity, movement units, and policy parameters.
-    pub fn init(&mut self, dynamic: bool, units: &[MoveUnitInfo], params: HeatParams) -> i32 {
+    pub fn init(&mut self, dynamic: bool, units: &[MoveUnitInfo], mut params: HeatParams) -> i32 {
+        if let Ok(s) = std::env::var("RADIANCE_HEAT_HYSTERESIS") {
+            if let Ok(v) = s.trim().parse::<f32>() {
+                if v.is_finite() && v >= 1.0 {
+                    params.hysteresis = v;
+                }
+            }
+        }
+        if let Ok(s) = std::env::var("RADIANCE_HEAT_MIN_GAIN") {
+            if let Ok(v) = s.trim().parse::<f32>() {
+                if v.is_finite() && v >= 0.0 {
+                    params.min_gain = v;
+                }
+            }
+        }
         self.params_ = params;
         self.stats_ = HeatCounters::default();
 

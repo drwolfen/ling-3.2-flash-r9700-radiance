@@ -16,9 +16,12 @@
 extern "C" int rad_xp_logits_launch(const uint16_t*, const uint16_t*, float*, uint32_t, uint32_t, uint32_t, void*) {
     return -1;
 }
+extern "C" int rad_xp_logits_f32_launch(const uint16_t*, const float*, float*, uint32_t, uint32_t, uint32_t, void*) {
+    return -1;
+}
 extern "C" int rad_xp_plan_launch(const float*, uint32_t, uint32_t, uint32_t, void** const*, const int32_t*,
                                   const int32_t*, rad::XpPools, uint64_t, uint64_t, rad::XpRec*, int32_t*,
-                                  rad::XpBox*, uint32_t, rad::XpStats*, void*) {
+                                  rad::XpBox*, uint32_t, rad::XpStats*, int, const float*, void*) {
     return -1;
 }
 extern "C" int rad_xp_step_launch(const rad::XpRec*, const int32_t*, const rad::XpRec*, const int32_t*,
@@ -50,6 +53,8 @@ constexpr int64_t kXpMarkHold = 4096;
 constexpr int64_t  kXpWindow    = 2048;
 constexpr double   kXpMinUse    = 0.30;
 constexpr uint32_t kXpMinJudged = 512;
+constexpr uint32_t kXpMinUsed   = 128;
+static_assert(kXpMinUsed <= (uint32_t)(kXpMinUse * kXpMinJudged), "would rest a window the share test passes");
 constexpr int64_t  kXpRest      = 8192;
 /* The serving thread's waits read the clock once every this many pauses (plus one, a mask): a
  * clock read is a system call on a host whose clocksource is not the TSC (HPET, ~1-2 us), which
@@ -123,6 +128,12 @@ void Ctx::xp_free(XpState& x) {
  * why the prefetch is off. */
 void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n) {
     if (xp_ || device_is_host() || route_.empty()) return;
+    if (const char* env = std::getenv("RADIANCE_EXPERT_PREFETCH")) {
+        if (!std::strcmp(env, "0")) {
+            RAD_INFO("rank %d: expert prefetch off: RADIANCE_EXPERT_PREFETCH=0", rank_);
+            return;
+        }
+    }
     if (!rad_xp_supported(device_)) {
         RAD_INFO("rank %d: expert prefetch off: the device backend has no DMA engine to spare for it",
                  rank_);
@@ -131,7 +142,7 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     auto x = std::make_unique<XpState>();
     x->device = device_;
     for (int i = 0; i < n && x->pools.n < kXpMaxPools; ++i) {
-        if (stride[i] == 0 || stride[i] > kXpMaxUnit || hi[i] <= lo[i]) continue;
+        if (stride[i] == 0 || stride[i] > kXpMaxUnit || hi[i] < lo[i]) continue;
         x->pools.lo[x->pools.n] = lo[i];
         x->pools.hi[x->pools.n] = hi[i];
         x->pools.stride[x->pools.n] = stride[i];
@@ -147,16 +158,26 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->nrec   = (int32_t*)rad_dev_alloc(4 * kXpGroups, RAD_MEM_DEVICE);
     x->stats  = (XpStats*)rad_dev_alloc((int64_t)sizeof(XpStats), RAD_MEM_DEVICE);
     x->logits = (float*)rad_dev_alloc(4 * (int64_t)kXpGroups * kXpMaxRows * kXpMaxNe, RAD_MEM_DEVICE);
-    x->maps   = (void**)rad_dev_alloc(nl * kXpMaxNe * kXpParts * (int64_t)sizeof(void*), RAD_MEM_DEVICE);
+    x->maps   = (void**)rad_dev_alloc(nl * kXpMaxNe * kXpEnts * (int64_t)sizeof(void*), RAD_MEM_DEVICE);
     x->places = (int32_t*)rad_dev_alloc(nl * kXpMaxNe * 4, RAD_MEM_DEVICE);
     x->box    = (XpBox*)rad_dev_alloc((int64_t)sizeof(XpBox) * kXpGroups, RAD_MEM_HOST_PINNED);
     x->done   = (uint32_t*)rad_dev_alloc(4 * kXpGroups, RAD_MEM_HOST_PINNED);
     x->stats_h = (XpStats*)rad_dev_alloc((int64_t)sizeof(XpStats), RAD_MEM_HOST_PINNED);
-    const bool ok = x->ring && x->rec && x->nrec && x->stats && x->logits && x->maps && x->places && x->box &&
-                    x->done && x->stats_h && rad_xp_stream_create(&x->stream) >= 0 &&
-                    rad_event_create_local(&x->tail) >= 0 && rad_event_create_local(&x->sync) >= 0 &&
-                    rad_memset_async(x->nrec, 0, 4 * kXpGroups, stream_) >= 0 &&
-                    rad_memset_async(x->stats, 0, sizeof(XpStats), stream_) >= 0 && rad_stream_sync(stream_) >= 0;
+    bool ok = x->ring && x->rec && x->nrec && x->stats && x->logits && x->maps && x->places && x->box &&
+              x->done && x->stats_h && rad_xp_stream_create(&x->stream) >= 0 &&
+              rad_event_create_local(&x->tail) >= 0 && rad_event_create_local(&x->sync) >= 0;
+    if (ok) {
+        bool enqueued = false;
+        if (rad_memset_async(x->nrec, 0, 4 * kXpGroups, stream_) >= 0) {
+            enqueued = true;
+            ok = rad_memset_async(x->stats, 0, sizeof(XpStats), stream_) >= 0;
+        } else {
+            ok = false;
+        }
+        if (enqueued && rad_stream_sync(stream_) < 0)
+            fatal("rank %d: compute stream did not drain during expert prefetch init; refusing to "
+                  "free its buffers", rank_);
+    }
     if (!ok) {
         const char* why = rad_dev_last_error();
         RAD_WARN("rank %d: expert prefetch off: %s", rank_, why && *why ? why : "no memory for it");
@@ -178,8 +199,12 @@ void Ctx::xp_close() {
     XpState& x = *xp_;
     /* Nothing may touch the ring when it is freed: issued compute work can read it through entries
      * still pointing at it, and queued DMA lists write it until they finish. */
-    if (stream_) rad_stream_sync(stream_);
-    if (lane1_) rad_stream_sync(lane1_);
+    if (stream_ && rad_stream_sync(stream_) < 0)
+        fatal("rank %d: compute stream did not drain during expert prefetch shutdown; refusing to "
+              "free its ring", rank_);
+    if (lane1_ && rad_stream_sync(lane1_) < 0)
+        fatal("rank %d: lane 1 compute stream did not drain during expert prefetch shutdown; "
+              "refusing to free its ring", rank_);
     {
         std::lock_guard<std::mutex> lk(x.mu);
         x.stop = true;
@@ -188,12 +213,22 @@ void Ctx::xp_close() {
     if (x.thr.joinable()) x.thr.join();
     const auto t0 = std::chrono::steady_clock::now();
     while (rad_xp_behind(x.device) > 0) {
-        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) {
-            RAD_WARN("rank %d: the prefetch DMA queue still has %lld lists after 5 s; its ring is freed anyway",
-                     rank_, (long long)rad_xp_behind(x.device));
-            break;
-        }
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5))
+            fatal("rank %d: the prefetch DMA queue still has %lld lists after 5 s; refusing to "
+                  "free its ring while DMA is still active", rank_, (long long)rad_xp_behind(x.device));
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (auto& m : x.marks)
+        if (m.first) rad_ride_release(m.first, nullptr, -1);
+    x.marks.clear();
+    for (XpReq& r : x.q)
+        if (r.mark) rad_ride_release(r.mark, nullptr, -1);
+    x.q.clear();
+    if (x.pend.valid) {
+        if (x.pend.mark) rad_ride_release(x.pend.mark, nullptr, -1);
+        x.pend.mark = nullptr;
+        x.pend.ms = nullptr;
+        x.pend.valid = false;
     }
     /* Summary: copies planned, and how many restored copies the step routed. */
     if (x.stream && rad_memcpy_async(x.stats_h, x.stats, sizeof(XpStats), x.stream) >= 0 &&
@@ -267,27 +302,30 @@ void Ctx::xp_serve(XpState& x) {
  * whose weights are not each in exactly one table is left out. */
 bool Ctx::xp_bind(XpLayer& L, int layer) {
     const RadPrefetchNext& nx = L.next;
-    std::vector<void**> hm((size_t)kXpMaxNe * kXpParts, nullptr);
+    std::vector<void**> hm((size_t)kXpMaxNe * kXpEnts, nullptr);
     std::vector<int32_t> hp((size_t)kXpMaxNe, -1);
     for (int64_t e = 0; e < nx.n_expert; ++e) {
-        void** ent[kXpParts] = {};
+        void** ent[kXpEnts] = {};
         bool usable = true;
         for (int64_t k = 0; k < nx.n_parts && usable; ++k) {
             const rad_weight w = nx.parts[e * nx.n_parts + k];
             if (!w) continue;
             if ((size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0) { usable = false; break; }
-            const WMemb& m = wmemb_[(size_t)wmemb_head_[w]];
-            if (m.next >= 0) { usable = false; break; }
-            const WeightTable& t = wtabs_[(size_t)m.slot];
-            if (!t.dev) return false;
-            ent[k] = (void**)t.dev + m.entry;
+            int a = 0;
+            for (int32_t mi = wmemb_head_[w]; mi >= 0; mi = wmemb_[(size_t)mi].next) {
+                if (a == kXpTabs) { usable = false; break; }
+                const WMemb& m = wmemb_[(size_t)mi];
+                const WeightTable& t = wtabs_[(size_t)m.slot];
+                if (!t.dev) return false;
+                ent[k * kXpTabs + a++] = (void**)t.dev + m.entry;
+            }
         }
         if (usable)
-            for (int k = 0; k < kXpParts; ++k) hm[(size_t)(e * kXpParts + k)] = ent[k];
+            for (int k = 0; k < kXpEnts; ++k) hm[(size_t)(e * kXpEnts + k)] = ent[k];
         hp[(size_t)e] = nx.count_at ? nx.count_at[e] : (int32_t)e;
     }
     XpState& x = *xp_;
-    void** map = x.maps + (size_t)layer * kXpMaxNe * kXpParts;
+    void** map = x.maps + (size_t)layer * kXpMaxNe * kXpEnts;
     int32_t* place = x.places + (size_t)layer * kXpMaxNe;
     /* Runs once per layer at first issue, so this host wait is off the step path. */
     if (rad_memcpy_async(map, hm.data(), (int64_t)hm.size() * (int64_t)sizeof(void*), stream_) < 0 ||
@@ -309,13 +347,21 @@ void Ctx::xp_judge(XpState& x) {
         const uint32_t dc = copied - x.snap_copied, dr = routed - x.snap_routed;
         x.snap_copied = copied;
         x.snap_routed = routed;
-        if (x.judge && dc >= kXpMinJudged && (double)dr < kXpMinUse * (double)dc) {
+        const bool low_share = dc >= kXpMinJudged && (double)dr < kXpMinUse * (double)dc;
+        const bool few_used = dr < kXpMinUsed;
+        if (x.judge && (low_share || few_used)) {
             x.rest_until = x.passes + kXpRest;
             x.judge = false;
-            if (x.rests++ == 0)
-                RAD_INFO("rank %d: expert prefetch resting: the steps used %.0f%% of its last %u copies, under the "
-                         "%.0f%% that pays for them; it measures again every %lld passes", rank_,
-                         100.0 * dr / dc, dc, 100.0 * kXpMinUse, (long long)kXpRest);
+            if (x.rests++ == 0) {
+                if (low_share)
+                    RAD_INFO("rank %d: expert prefetch resting: the steps used %.0f%% of its last %u copies, under "
+                             "the %.0f%% that pays for them; it measures again every %lld passes", rank_,
+                             100.0 * dr / dc, dc, 100.0 * kXpMinUse, (long long)kXpRest);
+                else
+                    RAD_INFO("rank %d: expert prefetch resting: the steps used %u of its copies in the last %lld "
+                             "predictions, under the %u that pay for its stream; it measures again every %lld "
+                             "passes", rank_, dr, (long long)kXpWindow, kXpMinUsed, (long long)kXpRest);
+            }
         } else {
             x.judge = true;
         }
@@ -405,18 +451,26 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
         x.cv.notify_one();
         x.pend.valid = false;
     }
-    const int g = layer % kXpGroups;
+    /* Choose the next group monotonically, never colliding with `restore_g`. */
+    int g = x.next_g;
+    if (g == x.restore_g) g = (g + 1) % kXpGroups;
+    x.next_g = (g + 1) % kXpGroups;
+    for (XpLayer& other : x.layers)
+        if (other.want && other.g == g) other.want = false;
     const uint32_t seq = ++x.seq[g];
     const uint16_t* hg = (const uint16_t*)(hb + r0 * n_embd * 2);
     float* lg = x.logits + (size_t)g * kXpMaxRows * kXpMaxNe;
     const int32_t* cnt = route_n_expert_ > 0 && nx.n_expert <= route_n_expert_
                              ? route_dev_ + (int64_t)layer * route_n_expert_ : nullptr;
     const uint64_t ring = (uint64_t)(uintptr_t)(x.ring + (size_t)g * kXpSlots * x.slot);
-    if (rad_xp_logits_launch(hg, (const uint16_t*)w, lg, (uint32_t)rows, (uint32_t)n_embd, (uint32_t)nx.n_expert,
-                             (void*)x.stream) ||
+    const float* bias = nx.score_bias ? (const float*)weight_ptr(nx.score_bias) : nullptr;
+    if ((nx.router_f32 ? rad_xp_logits_f32_launch(hg, (const float*)w, lg, (uint32_t)rows, (uint32_t)n_embd,
+                                                  (uint32_t)nx.n_expert, (void*)x.stream)
+                       : rad_xp_logits_launch(hg, (const uint16_t*)w, lg, (uint32_t)rows, (uint32_t)n_embd,
+                                              (uint32_t)nx.n_expert, (void*)x.stream)) ||
         rad_xp_plan_launch(lg, (uint32_t)rows, (uint32_t)nx.n_expert, (uint32_t)nx.top_k, (void** const*)L.map,
                            L.place, cnt, x.pools, ring, x.slot, x.rec + (size_t)g * kXpSlots, x.nrec + g,
-                           (XpBox*)rad_dev_device_ptr(x.box + g), seq, x.stats, (void*)x.stream))
+                           (XpBox*)rad_dev_device_ptr(x.box + g), seq, x.stats, nx.sigmoid, bias, (void*)x.stream))
         return RAD_E_DEVICE;
     x.tail_live = true;
     if (++x.calls % kXpWindow == 0) xp_judge(x);

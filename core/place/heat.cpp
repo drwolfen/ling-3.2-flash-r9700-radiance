@@ -1,11 +1,32 @@
 /* heat.cpp -- the heat engine's mechanics, backed by rad-place. See heat.h. */
 #include "heat.h"
 
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
 
+namespace {
+
+void apply_heat_env_overrides(HeatParams* p) {
+    auto parse_f = [](const char* name, float min_v, float* out) {
+        const char* s = std::getenv(name);
+        if (!s || !s[0]) return;
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || *end != '\0' || !std::isfinite(v) || v < min_v) return;
+        *out = v;
+    };
+    parse_f("RADIANCE_HEAT_HYSTERESIS", 1.0f, &p->hysteresis);
+    parse_f("RADIANCE_HEAT_MIN_GAIN", 0.0f, &p->min_gain);
+}
+
+}  // namespace
+
 int HeatEngine::init(const Plan& plan, const HeatParams& params) {
+    HeatParams eff = params;
+    apply_heat_env_overrides(&eff);
     if (!rust_) rust_ = rad_rust_heat_new();
     std::vector<RadRustMoveUnitInfo> units;
     units.reserve(plan.units.size());
@@ -24,7 +45,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     }
     static_assert(sizeof(HeatParams) == sizeof(RadRustHeatParams), "HeatParams layout mismatch");
     const int rc = rad_rust_heat_init(rust_, plan.dynamic, units.data(), units.size(),
-                                      reinterpret_cast<const RadRustHeatParams*>(&params));
+                                      reinterpret_cast<const RadRustHeatParams*>(&eff));
     if (rc != RAD_OK) return rc;
 
     if (!plan.dynamic) {
@@ -35,11 +56,11 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     } else {
         RAD_INFO("heat engine: %lld movable units, %d move%s a step, "
                  "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f",
-                 (long long)movable, params.moves_per_step,
-                 params.moves_per_step == 1 ? "" : "s",
-                 (double)params.decay, (double)params.hysteresis, (double)params.min_gain,
-                 (double)params.layer_floor_frac, (double)params.credit_cap,
-                 (double)params.admit_heat);
+                 (long long)movable, eff.moves_per_step,
+                 eff.moves_per_step == 1 ? "" : "s",
+                 (double)eff.decay, (double)eff.hysteresis, (double)eff.min_gain,
+                 (double)eff.layer_floor_frac, (double)eff.credit_cap,
+                 (double)eff.admit_heat);
     }
     return RAD_OK;
 }

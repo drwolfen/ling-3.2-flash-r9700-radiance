@@ -20,6 +20,7 @@
 //    selectable (default drain=1/acq=0 on fine-grained).
 #include "r4d.h"
 #include "r4d_chain.h"
+#include "r4d_common.h"
 #include "r4d_ar_seq.h"
 #include "r4d_ar_hc.h"      // the gather word and the hc write word, shared with the rotated wire
 #include "r4d_ar_arc.h"     // the lossless chunk codec of the coded pushes
@@ -48,6 +49,276 @@ __device__ __forceinline__ float rd_to_f(const __hip_bfloat16& x) { return (floa
 __device__ __forceinline__ void rd_from_f(float v, float& o) { o = v; }
 __device__ __forceinline__ void rd_from_f(float v, __half& o) { o = __float2half(v); }
 __device__ __forceinline__ void rd_from_f(float v, __hip_bfloat16& o) { o = (__hip_bfloat16)v; }
+
+namespace {
+
+constexpr uint32_t kExactWave = 32u;
+
+/* Packed kernel-argument block for the register-cached exact all-reduce kernel. */
+struct ArExactKargs {
+  const int4*   in4;
+  int4*         peer_base;
+  const int4*   my_base;
+  int4*         out4;
+  unsigned int* peer_flags;
+  unsigned int* my_flags;
+  unsigned int* seq_ctrs;
+  long          stage;
+  int           n16;
+  int           slot_stride16;
+  int           drain;
+  int           acq;
+  unsigned int  nbw;
+  int           S;
+};
+static_assert(sizeof(ArExactKargs) <= RAD_CHAIN_KARG_OFF, "ArExactKargs overlaps chain record");
+
+typedef const __attribute__((address_space(4))) ArExactKargs ArExactKargsKarg;
+using ArExactKarg = ArExactKargsKarg*;
+
+__device__ __forceinline__ ArExactKarg ar_exact_karg() {
+  ArExactKarg p = (ArExactKarg)__builtin_amdgcn_kernarg_segment_ptr();
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("" : "+s"(p));
+#endif
+  return p;
+}
+
+__device__ __forceinline__ unsigned int ar_wave_sum_u32(unsigned int h) {
+  h += r4d_xor_lane_u32<16>(h);
+  h += r4d_xor_lane_u32<8>(h);
+  h += r4d_xor_lane_u32<4>(h);
+  h += r4d_xor_lane_u32<2>(h);
+  h += r4d_xor_lane_u32<1>(h);
+  return h;
+}
+
+__device__ __forceinline__ r4d_u32x4 ar_i4_to_u4(int4 v) {
+  return r4d_u32x4{ (uint32_t)v.x, (uint32_t)v.y, (uint32_t)v.z, (uint32_t)v.w };
+}
+
+__device__ __forceinline__ int4 ar_u4_to_i4(r4d_u32x4 v) {
+  return make_int4((int)v[0], (int)v[1], (int)v[2], (int)v[3]);
+}
+
+__device__ __forceinline__ unsigned int ar_archk_u4v(r4d_u32x4 v, unsigned int e) {
+  return r4d_archk_mix(v[0], e) + r4d_archk_mix(v[1], e + 1u) +
+         r4d_archk_mix(v[2], e + 2u) + r4d_archk_mix(v[3], e + 3u);
+}
+
+/* Whole-32-bit exact bf16x8 add matching (__hip_bfloat16)((float)a + (float)b) bit-for-bit. */
+__device__ __forceinline__ r4d_u32x4 ar_add_bf16x8_u4(const r4d_u32x4& a, const r4d_u32x4& b) {
+  return r4d_u32x4{
+    bf16x2_rne_nan(bf16w_lo(a[0]) + bf16w_lo(b[0]), bf16w_hi(a[0]) + bf16w_hi(b[0])),
+    bf16x2_rne_nan(bf16w_lo(a[1]) + bf16w_lo(b[1]), bf16w_hi(a[1]) + bf16w_hi(b[1])),
+    bf16x2_rne_nan(bf16w_lo(a[2]) + bf16w_lo(b[2]), bf16w_hi(a[2]) + bf16w_hi(b[2])),
+    bf16x2_rne_nan(bf16w_lo(a[3]) + bf16w_lo(b[3]), bf16w_hi(a[3]) + bf16w_hi(b[3]))
+  };
+}
+
+template <typename T, int LANES>
+__device__ __forceinline__ r4d_u32x4 vadd_u4(const r4d_u32x4& a, const r4d_u32x4& b) {
+  int4 ra = ar_u4_to_i4(a);
+  int4 rb = ar_u4_to_i4(b);
+  int4 r;
+  const T* pa = reinterpret_cast<const T*>(&ra);
+  const T* pb = reinterpret_cast<const T*>(&rb);
+  T* pr = reinterpret_cast<T*>(&r);
+#pragma unroll
+  for (int j = 0; j < LANES; ++j) rd_from_f(rd_to_f(pa[j]) + rd_to_f(pb[j]), pr[j]);
+  return ar_i4_to_u4(r);
+}
+
+template <>
+__device__ __forceinline__ r4d_u32x4 vadd_u4<__hip_bfloat16, 8>(const r4d_u32x4& a,
+                                                                const r4d_u32x4& b) {
+  return ar_add_bf16x8_u4(a, b);
+}
+
+template <>
+__device__ __forceinline__ r4d_u32x4 vadd_u4<float, 4>(const r4d_u32x4& a, const r4d_u32x4& b) {
+  return r4d_u32x4{
+    __float_as_uint(__uint_as_float(a[0]) + __uint_as_float(b[0])),
+    __float_as_uint(__uint_as_float(a[1]) + __uint_as_float(b[1])),
+    __float_as_uint(__uint_as_float(a[2]) + __uint_as_float(b[2])),
+    __float_as_uint(__uint_as_float(a[3]) + __uint_as_float(b[3]))
+  };
+}
+
+/* Word handshake identical to r4d_ar_word_handshake, using DPP wave sums and invoking `prefetch`
+ * after pushing and publishing peer_flags[b] and before spinning on my_flags[b]. */
+template <typename P, typename PRE, typename F>
+__device__ __forceinline__ void ar_word_handshake_prefetch(
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int nbw,
+    unsigned int slot, unsigned int b, unsigned int seq, int drain,
+    uint32_t nw, const P& push, const PRE& prefetch, const F& rehash) {
+  __shared__ unsigned int s_wput[32];
+  __shared__ unsigned int s_wchk[32];
+  __shared__ unsigned int s_wok;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & (kExactWave - 1u);
+  const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
+  const bool late = (drain == 4);
+  if (late) {
+    if (tid == 0u) store_sys_rel(&peer_flags[b], seq);
+    const unsigned long long t0 = wall_clock64();
+    while (wall_clock64() - t0 < 2000ull) __builtin_amdgcn_s_sleep(8);
+  }
+  unsigned int hck = 0u;
+  push(hck);
+  hck = ar_wave_sum_u32(hck);
+  if (lane == 0u) s_wput[wave] = hck;
+  if (drain == 1 || late) __threadfence_system();
+  else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  r4d_lds_barrier();
+  if (tid == 0u) {
+    unsigned int t = 0u;
+    for (uint32_t w = 0u; w < nw; ++w) t += s_wput[w];
+    unsigned int* const cw = r4d_archk_word(peer_flags, nbw, slot, b);
+    if (late) {
+      store_sys_rel(cw, t + seq * R4D_ARCHK_SALT);
+    } else {
+      __hip_atomic_store(cw, t + seq * R4D_ARCHK_SALT, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+      if (drain == 2) __threadfence_system();
+      store_sys_rel(&peer_flags[b], seq);
+    }
+  }
+  prefetch();
+  if (tid == 0u) {
+    unsigned long long z = 0;
+    while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                               __HIP_MEMORY_SCOPE_SYSTEM), seq)) {
+      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+    }
+  }
+  r4d_lds_barrier();
+  const unsigned long long t0 = (tid == 0u) ? wall_clock64() : 0ull;
+  for (;;) {
+    const unsigned int want = (tid == 0u)
+        ? __hip_atomic_load(r4d_archk_word(my_flags, nbw, slot, b),
+                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)
+        : 0u;
+    unsigned int h = 0u;
+    rehash(h);
+    h = ar_wave_sum_u32(h);
+    if (lane == 0u) s_wchk[wave] = h;
+    r4d_lds_barrier();
+    if (tid == 0u) {
+      unsigned int t = 0u;
+      for (uint32_t w = 0u; w < nw; ++w) t += s_wchk[w];
+      const bool ok = (t + seq * R4D_ARCHK_SALT == want);
+      if (!ok && wall_clock64() - t0 > R4D_ARCHK_DEADLINE) __builtin_trap();
+      s_wok = ok ? 1u : 0u;
+    }
+    r4d_lds_barrier();
+    if (s_wok) return;
+    r4d_lds_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    __builtin_amdgcn_s_sleep(2);
+  }
+}
+
+}  // namespace
+
+// Register-cached P2P decode / small-message exact all-reduce (<= 4 words/thread).
+// Overlaps returning seq/parity atomics with in4 loads, defers parity tail updates into the PCIe
+// RTT, and caches peer scratch directly in registers during the push check (zero second read of
+// in4 or ms). Safe in place (in4 == out4).
+template <typename T, int LANES, int WPT, class CH>
+__global__ __launch_bounds__(1024) void r4d_ar_oneshot_2rank_exact_reg_kernel(ArExactKargs K_arg) {
+  (void)K_arg;
+  {
+    const ArExactKarg Kw = ar_exact_karg();
+    r4d_ar_link_wake(Kw->peer_flags, Kw->nbw);
+  }
+  if (CH::on) r4d_chain_wait();
+  __shared__ unsigned int s_seq, s_slot;
+  const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+  const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+  const uint32_t nw = (uint32_t)(nt >> 5);
+
+  int start, end;
+  r4d_u32x4 v[WPT];
+  {
+    const ArExactKarg K0 = ar_exact_karg();
+    unsigned int seq_old = 0u, slot_old = 0u;
+    if (tid == 0) seq_old = atomicAdd(&K0->seq_ctrs[b], 1u);
+    if (tid == (int)kExactWave) slot_old = atomicAdd(&K0->seq_ctrs[K0->nbw + (unsigned)b], 1u);
+    const int n16 = K0->n16;
+    const int w = (n16 + nb - 1) / nb;
+    start = b * w;
+    end = start + w;
+    if (end > n16) end = n16;
+    const r4d_u32x4* const in4 = reinterpret_cast<const r4d_u32x4*>(K0->in4);
+#pragma unroll
+    for (int p = 0; p < WPT; ++p) {
+      const int k = start + p * nt + tid;
+      v[p] = (k < end) ? in4[k] : r4d_u32x4{ 0u, 0u, 0u, 0u };
+    }
+    if (tid == 0) s_seq = seq_old + 1u;
+    if (tid == (int)kExactWave) s_slot = (slot_old + 1u) & 1u;
+    r4d_lds_barrier();
+  }
+
+  r4d_u32x4 m[WPT];
+#pragma unroll
+  for (int p = 0; p < WPT; ++p) m[p] = r4d_u32x4{ 0u, 0u, 0u, 0u };
+
+  {
+    const ArExactKarg Kh = ar_exact_karg();
+    const unsigned int sq = s_seq;
+    const unsigned int slot = s_slot;
+    r4d_u32x4* const ps =
+        reinterpret_cast<r4d_u32x4*>(Kh->peer_base + (size_t)slot * Kh->slot_stride16);
+    const r4d_u32x4* const ms =
+        reinterpret_cast<const r4d_u32x4*>(Kh->my_base + (size_t)slot * Kh->slot_stride16);
+    ar_word_handshake_prefetch(
+        Kh->peer_flags, Kh->my_flags, Kh->nbw, slot, (unsigned)b, sq, Kh->drain, nw,
+        [&](unsigned int& hh) {
+#pragma unroll
+          for (int p = 0; p < WPT; ++p) {
+            const int k = start + p * nt + tid;
+            if (k < end) {
+              ps[k] = v[p];
+              hh += ar_archk_u4v(v[p], 4u * (unsigned)k);
+            }
+          }
+        },
+        [&]() {
+          if (tid >= (int)kExactWave) {
+            const ArExactKarg Kp = ar_exact_karg();
+            unsigned int* const par = Kp->seq_ctrs + Kp->nbw;
+            const uint32_t ctid = (uint32_t)tid - kExactWave;
+            const uint32_t nt_tail = (uint32_t)nt - kExactWave;
+            for (unsigned int j = (unsigned)b + (ctid + 1u) * (unsigned)nb; j < Kp->nbw;
+                 j += nt_tail * (unsigned)nb)
+              atomicAdd(&par[j], 1u);
+          }
+        },
+        [&](unsigned int& hh) {
+#pragma unroll
+          for (int p = 0; p < WPT; ++p) {
+            const int k = start + p * nt + tid;
+            if (k < end) {
+              m[p] = ms[k];
+              hh += ar_archk_u4v(m[p], 4u * (unsigned)k);
+            }
+          }
+        });
+  }
+
+  {
+    const ArExactKarg Ko = ar_exact_karg();
+    r4d_u32x4* const out4 = reinterpret_cast<r4d_u32x4*>(Ko->out4);
+#pragma unroll
+    for (int p = 0; p < WPT; ++p) {
+      const int k = start + p * nt + tid;
+      if (k < end) out4[k] = vadd_u4<T, LANES>(v[p], m[p]);
+    }
+  }
+  if (CH::on) r4d_chain_done();
+}
 
 // Vectorised 128-bit add: an int4 packs LANES elements of T, summed in fp32.
 template <typename T, int LANES>
@@ -1248,6 +1519,65 @@ void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_fl
   // Tests only: every push lands after its flag (drain 4 above). Not in the tuning table, so no
   // tuner can pick it.
   if (g_ar_late_push) drain = 4;
+  // Register-cached P2P decode / small-message path (<= 4 words/thread, right-sized grid).
+  // Note: coded_staged (v2.12.0) skipped here because r4d_ar_arc2.h is absent in this tree.
+  if (!stage && g_ar_form != 0 && n16 > 0) {
+    int nb_r = nb;
+    if (n16 <= 384) {
+      nb_r = 1;
+    } else if (n16 <= 1536) {
+      const int nb_opt = (n16 + 383) / 384;
+      if (nb_r > nb_opt) nb_r = nb_opt;
+    }
+    const int w = (n16 + nb_r - 1) / nb_r;
+    if (w <= 4 * nt) {
+      int wpt = (w + nt - 1) / nt;
+      if (wpt == 3) wpt = 4;
+      int nt_r = (((w + wpt - 1) / wpt) + 31) & ~31;
+      if (nt_r < 64) nt_r = 64;
+      if (chain && nb_r * (nt_r >> 5) > 384) {
+        if (wpt < 2 && (w + 1) / 2 <= 1024) {
+          wpt = 2;
+          nt_r = (((w + 1) / 2) + 31) & ~31;
+          if (nt_r < 64) nt_r = 64;
+        }
+        if (nb_r * (nt_r >> 5) > 384 && wpt < 4 && (w + 3) / 4 <= 1024) {
+          wpt = 4;
+          nt_r = (((w + 3) / 4) + 31) & ~31;
+          if (nt_r < 64) nt_r = 64;
+        }
+      }
+      ArExactKargs K;
+      std::memset(&K, 0, sizeof(K));
+      K.in4           = (const int4*)inp;
+      K.peer_base     = (int4*)peer_scratch;
+      K.my_base       = (const int4*)my_scratch;
+      K.out4          = (int4*)out;
+      K.peer_flags    = (unsigned int*)peer_flags;
+      K.my_flags      = (unsigned int*)my_flags;
+      K.seq_ctrs      = (unsigned int*)seq_ctrs;
+      K.stage         = stage;
+      K.n16           = n16;
+      K.slot_stride16 = (int)slot_stride16;
+      K.drain         = (int)drain;
+      K.acq           = (int)acq;
+      K.nbw           = nbw;
+      K.S             = 1;
+#define LR(T, LN, W_, CH_) \
+  r4d_ar_oneshot_2rank_exact_reg_kernel<T, LN, W_, CH_><<<nb_r, nt_r, 0, st>>>(K)
+#define LRW(T, LN, CH_) \
+  do { if (wpt == 1) LR(T, LN, 1, CH_); else if (wpt == 2) LR(T, LN, 2, CH_); \
+       else LR(T, LN, 4, CH_); } while (0)
+#define LRC(T, LN) do { if (chain) LRW(T, LN, r4dchain); else LRW(T, LN, R4dUnchained); } while (0)
+      if (dtype == 0)      LRC(__hip_bfloat16, 8);
+      else if (dtype == 1) LRC(__half, 8);
+      else                 LRC(float, 4);
+#undef LRC
+#undef LRW
+#undef LR
+      return;
+    }
+  }
 #define LK(T, LN, CH_) r4d_ar_oneshot_2rank_exact_kernel<T, LN, CH_><<<nb, nt, 0, st>>>(   \
     (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,        \
     (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,              \

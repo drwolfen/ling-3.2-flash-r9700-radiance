@@ -1455,6 +1455,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.positions = on_rank(base, b0, s.d_pos);
         B.positions_h = s.h_pos;
         B.cu_seqlens = on_rank(base, b0, s.d_cu);
+        B.cu_seqlens_h = s.h_cu;
         B.seq_ids = on_rank(base, b0, s.d_sid);
         B.n_out = n_out;
         B.out_ids = n_out ? on_rank(base, b0, s.d_out) : nullptr;
@@ -1463,6 +1464,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.draft_out_ids = n_dout ? on_rank(base, b0, s.d_dout) : nullptr;
         B.q_lens = on_rank(base, b0, s.d_q);
         B.ctx_lens = on_rank(base, b0, s.d_ctx);
+        B.ctx_lens_h = s.h_ctx;
         B.max_q_len = max_q;
         B.n_seq_decode = plan.n_seq_decode;
         B.n_tok_decode = plan.n_tok_decode;

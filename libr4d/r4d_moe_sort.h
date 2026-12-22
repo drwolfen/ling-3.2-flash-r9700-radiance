@@ -34,12 +34,19 @@ struct Protect {
     uint16_t e[kMaxProtect];
 };
 
-/* Local expert `e`'s place in the sort: the protected ones last, the rest closed up in order. */
+/* Local expert `e`'s place in the sort: the protected ones last, the rest closed up in order.
+ * Unrolled over the fixed kMaxProtect bound (with a fast exit for p.n == 0) so `p.e[j]` never
+ * forces `Protect` / `SlotSink` into a dynamic-indexed stack alloca (48 B scratch spill at 8-16
+ * waves or 40 KiB AMDGPUPromoteAllocaToLDS at 32 waves under Clang 24). */
 __device__ __forceinline__ int32_t sort_place(int32_t e, uint32_t n_local, const Protect& p) {
+    if (p.n == 0) return e;
     int32_t below = 0;
-    for (uint32_t j = 0; j < p.n; ++j) {
-        if ((int32_t)p.e[j] == e) return (int32_t)(n_local - p.n + j);
-        below += (int32_t)p.e[j] < e;
+#pragma unroll
+    for (uint32_t j = 0; j < kMaxProtect; ++j) {
+        if (j < p.n) {
+            if ((int32_t)p.e[j] == e) return (int32_t)(n_local - p.n + j);
+            below += (int32_t)p.e[j] < e;
+        }
     }
     return e - below;
 }
@@ -177,7 +184,8 @@ __device__ __forceinline__ void scatter_small_place(
 }
 
 /* moe_scatter's small form: the slot list from `ids`, then the sort. A template only so a unit that
- * includes this header and does not launch it compiles no kernel. */
+ * includes this header and does not launch it compiles no kernel. CH = r4dchain is the chained form
+ * (r4d_chain.h): one workgroup, waiting before its first read and adding once after the sort. */
 constexpr uint32_t kScatWaves = 8;          /* 256 threads */
 template <bool INV, class CH = R4dUnchained>
 __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(

@@ -2014,7 +2014,17 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
     return RAD_OK;
 }
 
+static int64_t loan_cold_burst_cap(int64_t room) {
+    const char* env = std::getenv("RADIANCE_LOAN_COLD_BURST_MOVES");
+    if (!env || !env[0]) return room;
+    char* end = nullptr;
+    const long long v = std::strtoll(env, &end, 10);
+    if (end == env || *end != '\0' || v <= 0) return room;
+    return room > v ? (int64_t)v : room;
+}
+
 int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
+    room = loan_cold_burst_cap(room);
     if (room <= 0) return RAD_OK;
     struct Cand { float h; int32_t layer; int32_t unit; };
     std::vector<Cand> cand;
