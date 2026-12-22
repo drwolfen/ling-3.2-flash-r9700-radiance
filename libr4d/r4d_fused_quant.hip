@@ -71,7 +71,7 @@ __device__ __forceinline__ float block_sum(float v, float* lds) {
     v = r4d_wave_sum(v);
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     if (lane == 0) lds[wave] = v;
-    __syncthreads();
+    lds_barrier();
     float s = 0.0f;
 #pragma unroll
     for (uint32_t w = 0; w < NW; ++w) s += lds[w];
@@ -155,6 +155,9 @@ __device__ __forceinline__ void norm_quant_row(
     uint8_t* __restrict__ qr, float* __restrict__ s, size_t s_row, uint32_t n, uint32_t nkb,
     float rs, float wadd) {
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const bool vec_nr = ((uintptr_t)nr & 7u) == 0u;
+    const bool vec_w  = ((uintptr_t)w & (WF32 ? 15u : 7u)) == 0u;
+    const bool vec_yr = yr && (((uintptr_t)yr & 7u) == 0u);
     for (uint32_t kb = wave; kb < nkb; kb += THR / kWave) {
         float v[SUB][4];
         uint32_t c0[SUB];
@@ -168,18 +171,49 @@ __device__ __forceinline__ void norm_quant_row(
             if (c0[b] < n) {
                 float g[4];
                 uint16_t x[4];
+                if (vec_w) {
+                    if constexpr (WF32) {
+                        const float4 gv = *(const float4*)((const float*)w + c0[b]);
+                        g[0] = gv.x; g[1] = gv.y; g[2] = gv.z; g[3] = gv.w;
+                    } else {
+                        const uint2 gv = *(const uint2*)((const uint16_t*)w + c0[b]);
+                        g[0] = bf2f((uint16_t)(gv.x & 0xffffu));
+                        g[1] = bf2f((uint16_t)(gv.x >> 16));
+                        g[2] = bf2f((uint16_t)(gv.y & 0xffffu));
+                        g[3] = bf2f((uint16_t)(gv.y >> 16));
+                    }
+                } else {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    g[j] = WF32 ? ((const float*)w)[c0[b] + j]
-                                : bf2f(((const uint16_t*)w)[c0[b] + j]);
-                    x[j] = nr[c0[b] + j];
+                    for (int j = 0; j < 4; ++j)
+                        g[j] = WF32 ? ((const float*)w)[c0[b] + j]
+                                    : bf2f(((const uint16_t*)w)[c0[b] + j]);
                 }
+                if (vec_nr) {
+                    const uint2 xv = *(const uint2*)(nr + c0[b]);
+                    x[0] = (uint16_t)(xv.x & 0xffffu);
+                    x[1] = (uint16_t)(xv.x >> 16);
+                    x[2] = (uint16_t)(xv.y & 0xffffu);
+                    x[3] = (uint16_t)(xv.y >> 16);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) x[j] = nr[c0[b] + j];
+                }
+                uint16_t h[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     // The bf16 round trip is deliberate: the unfused quantiser reads these bytes.
-                    const uint16_t h = f2bf(bf2f(x[j]) * rs * (g[j] + wadd));
-                    if (yr) yr[c0[b] + j] = h;
-                    v[b][j] = bf2f(h);
+                    h[j] = f2bf(bf2f(x[j]) * rs * (g[j] + wadd));
+                    v[b][j] = bf2f(h[j]);
+                }
+                if (yr) {
+                    if (vec_yr) {
+                        *(uint2*)(yr + c0[b]) =
+                            make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16),
+                                       (uint32_t)h[2] | ((uint32_t)h[3] << 16));
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) yr[c0[b] + j] = h[j];
+                    }
                 }
             }
             if constexpr (HI8) r4d_fwht_wave<(int)kGroup>(v[b], (int)lane);
@@ -242,6 +276,7 @@ __device__ __forceinline__ void rmsnorm_quant_fp8_body(R4D_RQ_PARAMS) {
         ss = lanes_sumsq(nr, n);
     }
     const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
+    if constexpr (THR == kR4dSumLanes && RES) __syncthreads();
 
     norm_quant_row<WF32, THR, HI8, SUB>(nr, w, y ? y + (size_t)row * y_ld : nullptr,
                                         q + (size_t)row * q_ld, s, (size_t)row * s_ld, n, nkb, rs,
@@ -526,9 +561,6 @@ __device__ __forceinline__ void arq_wht(float* v, int lig) {
 __device__ __forceinline__ void arq_store_rel(unsigned int* p, unsigned int v) {
     __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ unsigned int arq_load_acq(const unsigned int* p) {
-    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-}
 
 // POST: a sandwich-norm junction (Gemma 3): the reduced sum is post-normed against `wp` before the
 // residual add, `v = bf16(sum * s1 * (wp + wadd))` with s1 the sum's own rms, as rmsnorm_quant_i8's
@@ -556,8 +588,11 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     float eps, float wadd, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
     int slot_stride16, int drain, int acq, unsigned int nbw, long stage) {
     if (CH::on) r4d_chain_wait();
+    constexpr int kArqLdsChunks = 32;  // 32 * (384 + 32) = 13,312 B (< 16 KiB)
     __shared__ float lds[THR / kWave];
     __shared__ unsigned int s_seq, s_slot;
+    __shared__ unsigned int s_lpk[WIRE == 6 ? kArqLdsChunks * ARQ_NWORD * ARQ_WV : 1];
+    __shared__ float        s_lsc[WIRE == 6 ? kArqLdsChunks * ARQ_CG : 1];
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const uint32_t tid = threadIdx.x;
     /* Integer arithmetic only, so both ranks land on the same split. */
@@ -568,6 +603,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     const int gpr = (int)(n / ARQ_GROUP);   /* the real groups a row has; the rest of its last chunk pads */
     (void)gpr;
     const int c00 = r0 * cpr, cpb = (r1 - r0) * cpr;
+    const bool use_lds_loc = (WIRE == 6) && (cpb <= kArqLdsChunks);
     const uint32_t lane = tid & (ARQ_WV - 1), wave = tid / ARQ_WV;
     const int lig = (int)(lane & (ARQ_LPG - 1)), gw = (int)(lane / ARQ_LPG);
 
@@ -635,10 +671,29 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                 a = fmaxf(a, r4d_xor_lane<4>(a));
                 float sc = (a > 0.0f) ? bf2f(f2bf(a * (1.0f / (float)ARQ_QMAX))) : 1.0f;
                 if (!(sc > 0.0f)) sc = 1.0f;
-                if (lig == 0) {
-                    const unsigned short sc16 = (unsigned short)(__float_as_uint(sc) >> 16);
+                const unsigned short sc16 =
+                    (lig == 0) ? (unsigned short)(__float_as_uint(sc) >> 16) : 0u;
+                const unsigned int s0 = __shfl((unsigned int)sc16, 0, ARQ_WV);
+                const unsigned int s1 = __shfl((unsigned int)sc16, 8, ARQ_WV);
+                const unsigned int s2 = __shfl((unsigned int)sc16, 16, ARQ_WV);
+                const unsigned int s3 = __shfl((unsigned int)sc16, 24, ARQ_WV);
+                const int g0 = c * ARQ_CG + t * ARQ_GPW;
+                const bool coal_sc = (((uintptr_t)(p_sc + g0) & 7u) == 0u);
+                if (coal_sc) {
+                    if (lane == 0) {
+                        const uint64_t pk = (uint64_t)(s0 & 0xffffu) |
+                                            ((uint64_t)(s1 & 0xffffu) << 16) |
+                                            ((uint64_t)(s2 & 0xffffu) << 32) |
+                                            ((uint64_t)(s3 & 0xffffu) << 48);
+                        *reinterpret_cast<uint64_t*>(p_sc + g0) = pk;
+                    }
+                } else if (lig == 0) {
                     p_sc[g] = sc16;
-                    Lsc[g] = sc;
+                }
+                if (lig == 0) {
+                    const int gl = t * ARQ_GPW + gw;
+                    if (use_lds_loc) s_lsc[ci * ARQ_CG + gl] = sc;
+                    else             Lsc[g] = sc;
                     hck += r4d_archk_mix(sc16, R4D_ARCHK_U16 + (unsigned)g);
                 }
                 const float inv = 1.0f / sc;
@@ -674,9 +729,15 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                 hck += r4d_archk_mix(acc[ARQ_NWORD - 1],
                                      cd + (unsigned)((ARQ_NWORD - 1) * ARQ_WV) + lane);
             }
+            if (use_lds_loc) {
 #pragma unroll
-            for (int wi = 0; wi < ARQ_NWORD; ++wi)
-                Lpk[((size_t)c * ARQ_NWORD + wi) * ARQ_WV + lane] = acc[wi];
+                for (int wi = 0; wi < ARQ_NWORD; ++wi)
+                    s_lpk[(ci * ARQ_NWORD + wi) * ARQ_WV + lane] = acc[wi];
+            } else {
+#pragma unroll
+                for (int wi = 0; wi < ARQ_NWORD; ++wi)
+                    Lpk[((size_t)c * ARQ_NWORD + wi) * ARQ_WV + lane] = acc[wi];
+            }
         }
     }
     r4d_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, sq);
@@ -690,9 +751,16 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
         unsigned long long z = 0;
         /* A handshake that cannot complete is a lockstep violation; trap rather than sum a slot the
          * peer never filled. */
-        while (r4d_ar_seq_behind(arq_load_acq(&my_flags[b]), sq)) {
+        while (r4d_ar_seq_behind(
+            __hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
             if (++z > R4D_ARQ_SPIN_MAX) __builtin_trap();
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_s_sleep(1);
+#endif
         }
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+#endif
     }
     __syncthreads();
     if (acq) __threadfence_system();
@@ -756,15 +824,21 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
             if constexpr (ARQ_NWORD % 2 == 1)
                 pac[ARQ_NWORD - 1] =
                     *(const unsigned int*)(pb + (ARQ_NWORD - 1) * 4 * ARQ_WV + lane * 4);
+            if (use_lds_loc) {
 #pragma unroll
-            for (int wi = 0; wi < ARQ_NWORD; ++wi)
-                lac[wi] = Lpk[((size_t)c * ARQ_NWORD + wi) * ARQ_WV + lane];
+                for (int wi = 0; wi < ARQ_NWORD; ++wi)
+                    lac[wi] = s_lpk[(ci * ARQ_NWORD + wi) * ARQ_WV + lane];
+            } else {
+#pragma unroll
+                for (int wi = 0; wi < ARQ_NWORD; ++wi)
+                    lac[wi] = Lpk[((size_t)c * ARQ_NWORD + wi) * ARQ_WV + lane];
+            }
 #pragma unroll
             for (int t = 0; t < ARQ_ITERS; ++t) {
                 const int gl = t * ARQ_GPW + gw;
                 const int g = c * ARQ_CG + gl;
                 const float psc = __uint_as_float((unsigned int)m_sc[g] << 16);
-                const float lsc = Lsc[g];
+                const float lsc = use_lds_loc ? s_lsc[ci * ARQ_CG + gl] : Lsc[g];
                 float v[ARQ_EPL];
 #pragma unroll
                 for (int i = 0; i < ARQ_EPL; ++i) {
@@ -809,20 +883,50 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
         const uint16_t* __restrict__ nr = RES ? rr : xr;
 
         (void)pr;
+        const bool vec_w0 = (WIRE == 0) && (THR != kR4dSumLanes) && ((n & 7u) == 0u) &&
+                            (((uintptr_t)xr & 15u) == 0u) && (((uintptr_t)pr & 15u) == 0u) &&
+                            (!RES || (((uintptr_t)rr & 15u) == 0u));
         float ss = 0.0f;
         if constexpr (POST && RES) {
             /* Pass one reduces and takes the sum's sum of squares; pass two post-norms it, adds it
              * into the stream and takes the stream's. Each thread reads back only its own columns. */
             float s1s = 0.0f;
-            for (uint32_t i = tid; i < n; i += THR) {
-                uint16_t a;
-                if constexpr (WIRE == 0) { a = f2bf(bf2f(xr[i]) + bf2f(pr[i])); xr[i] = a; }
-                else                     { a = xr[i]; }
-                if constexpr (THR == kR4dSumLanes) { const float av = bf2f(a); s1s += av * av; }
+            if (vec_w0) {
+                const uint32_t nw = n >> 3;
+                int4* const x4 = (int4*)xr;
+                const int4* const p4 = (const int4*)pr;
+                for (uint32_t k = tid; k < nw; k += THR) {
+                    const uint32_t xa[4] = { (uint32_t)x4[k].x, (uint32_t)x4[k].y,
+                                             (uint32_t)x4[k].z, (uint32_t)x4[k].w };
+                    const uint32_t pa[4] = { (uint32_t)p4[k].x, (uint32_t)p4[k].y,
+                                             (uint32_t)p4[k].z, (uint32_t)p4[k].w };
+                    uint32_t oa[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint16_t a0 = f2bf(bf2f((uint16_t)(xa[j] & 0xffffu)) +
+                                                 bf2f((uint16_t)(pa[j] & 0xffffu)));
+                        const uint16_t a1 = f2bf(bf2f((uint16_t)(xa[j] >> 16)) +
+                                                 bf2f((uint16_t)(pa[j] >> 16)));
+                        oa[j] = (uint32_t)a0 | ((uint32_t)a1 << 16);
+                        if constexpr (THR == kR4dSumLanes) {
+                            const float f0 = bf2f(a0), f1 = bf2f(a1);
+                            s1s += f0 * f0;
+                            s1s += f1 * f1;
+                        }
+                    }
+                    x4[k] = make_int4((int)oa[0], (int)oa[1], (int)oa[2], (int)oa[3]);
+                }
+            } else {
+                for (uint32_t i = tid; i < n; i += THR) {
+                    uint16_t a;
+                    if constexpr (WIRE == 0) { a = f2bf(bf2f(xr[i]) + bf2f(pr[i])); xr[i] = a; }
+                    else                     { a = xr[i]; }
+                    if constexpr (THR == kR4dSumLanes) { const float av = bf2f(a); s1s += av * av; }
+                }
             }
             if constexpr (THR != kR4dSumLanes) { __syncthreads(); s1s = lanes_sumsq(xr, n); }
             const float s1 = rsqrtf(block_sum<THR / kWave>(s1s, lds) / (float)n + eps);
-            __syncthreads();   // lds is reused by the second sum
+            lds_barrier();   // lds is reused by the second sum
             for (uint32_t i = tid; i < n; i += THR) {
                 const float g = WF32 ? ((const float*)wp)[i] : bf2f(((const uint16_t*)wp)[i]);
                 const uint16_t pv = f2bf(bf2f(xr[i]) * s1 * (g + wadd));
@@ -830,28 +934,74 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                 rr[i] = h;
                 if constexpr (THR == kR4dSumLanes) { const float v = bf2f(h); ss += v * v; }
             }
-        } else
-        for (uint32_t i = tid; i < n; i += THR) {
-            /* The exact wire reduces here, in the norm's first pass; the compressed one already
-             * reduced into `x`. */
-            uint16_t a;
-            if constexpr (WIRE == 0) { a = f2bf(bf2f(xr[i]) + bf2f(pr[i])); xr[i] = a; }
-            else                     { a = xr[i]; }
-            float v;
-            if (RES) { const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(a)); rr[i] = h; v = bf2f(h); }
-            else     { v = bf2f(a); }
-            if constexpr (THR == kR4dSumLanes) ss += v * v;
-            else (void)v;
+        } else if (vec_w0) {
+            const uint32_t nw = n >> 3;
+            int4* const x4 = (int4*)xr;
+            const int4* const p4 = (const int4*)pr;
+            int4* const r4 = RES ? (int4*)rr : nullptr;
+            for (uint32_t k = tid; k < nw; k += THR) {
+                const uint32_t xa[4] = { (uint32_t)x4[k].x, (uint32_t)x4[k].y,
+                                         (uint32_t)x4[k].z, (uint32_t)x4[k].w };
+                const uint32_t pa[4] = { (uint32_t)p4[k].x, (uint32_t)p4[k].y,
+                                         (uint32_t)p4[k].z, (uint32_t)p4[k].w };
+                uint32_t oa[4];
+                uint32_t ra[4] = { 0u, 0u, 0u, 0u };
+                if constexpr (RES) {
+                    const int4 rv = r4[k];
+                    ra[0] = (uint32_t)rv.x; ra[1] = (uint32_t)rv.y;
+                    ra[2] = (uint32_t)rv.z; ra[3] = (uint32_t)rv.w;
+                }
+                uint32_t ha[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint16_t a0 = f2bf(bf2f((uint16_t)(xa[j] & 0xffffu)) +
+                                             bf2f((uint16_t)(pa[j] & 0xffffu)));
+                    const uint16_t a1 = f2bf(bf2f((uint16_t)(xa[j] >> 16)) +
+                                             bf2f((uint16_t)(pa[j] >> 16)));
+                    oa[j] = (uint32_t)a0 | ((uint32_t)a1 << 16);
+                    if constexpr (RES) {
+                        const uint16_t h0 = f2bf(bf2f((uint16_t)(ra[j] & 0xffffu)) + bf2f(a0));
+                        const uint16_t h1 = f2bf(bf2f((uint16_t)(ra[j] >> 16)) + bf2f(a1));
+                        ha[j] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                        if constexpr (THR == kR4dSumLanes) {
+                            const float f0 = bf2f(h0), f1 = bf2f(h1);
+                            ss += f0 * f0;
+                            ss += f1 * f1;
+                        }
+                    } else if constexpr (THR == kR4dSumLanes) {
+                        const float f0 = bf2f(a0), f1 = bf2f(a1);
+                        ss += f0 * f0;
+                        ss += f1 * f1;
+                    }
+                }
+                x4[k] = make_int4((int)oa[0], (int)oa[1], (int)oa[2], (int)oa[3]);
+                if constexpr (RES)
+                    r4[k] = make_int4((int)ha[0], (int)ha[1], (int)ha[2], (int)ha[3]);
+            }
+        } else {
+            for (uint32_t i = tid; i < n; i += THR) {
+                /* The exact wire reduces here, in the norm's first pass; the compressed one already
+                 * reduced into `x`. */
+                uint16_t a;
+                if constexpr (WIRE == 0) { a = f2bf(bf2f(xr[i]) + bf2f(pr[i])); xr[i] = a; }
+                else                     { a = xr[i]; }
+                float v;
+                if (RES) { const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(a)); rr[i] = h; v = bf2f(h); }
+                else     { v = bf2f(a); }
+                if constexpr (THR == kR4dSumLanes) ss += v * v;
+                else (void)v;
+            }
         }
         if constexpr (THR != kR4dSumLanes) { __syncthreads(); ss = lanes_sumsq(nr, n); }
-        /* block_sum's barrier is also what publishes pass one's stores to pass two's reads. */
+        /* block_sum uses lds_barrier(); publish pass one's global stores when THR == kR4dSumLanes. */
         const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
+        if constexpr (THR == kR4dSumLanes && (RES || WIRE == 0)) __syncthreads();
         norm_quant_row<WF32, THR, HI8, SUB, QZ>(nr, w, y ? y + (size_t)row * y_ld : nullptr,
                                                 QZ ? q + (size_t)row * q_ld : nullptr, s,
                                                 (size_t)row * s_ld, n, nkb, rs, wadd);
         /* lds is reused by this block's next row; without the barrier a thread still reading it
          * would race the next row's write. */
-        __syncthreads();
+        lds_barrier();
     }
     if (CH::on) r4d_chain_done();
 }

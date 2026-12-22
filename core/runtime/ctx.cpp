@@ -641,9 +641,9 @@ int Ctx::bind_routing() {
             r.step[i]    = -1;          /* never written (distinct from step 0) */
         }
     }
-    /* Local scope is enough: the preceding copy's own packets carry the system-scope release that
-     * makes the bank visible to the host. */
-    for (RadEvent& e : route_done_) RAD_TRY(rad_event_create_local(&e));
+    /* System scope (v2.12.0 port): ensures the bank event carries the full release/visibility
+     * barrier required before the host heat engine reads the staged histograms. */
+    for (RadEvent& e : route_done_) RAD_TRY(rad_event_create_as(&e, 0));
     return RAD_OK;
 }
 
@@ -1410,13 +1410,12 @@ int Ctx::play_pass(PassTape& t) {
             }
             break;
         }
-        case kTapeCtTable: {
-            WeightTable& wt = wtabs_[(size_t)st.a];
-            if (wt.full || !wt.pend.empty()) {
+        case kTapeCtLayerTable: {
+            if (ct_layer_dirty(st.a)) {
                 rc = flush_play();
                 if (rc >= 0) {
                     lane_ = st.lane;
-                    rc = ct_refresh_live(wt);
+                    rc = ct_refresh_layer_live(st.a);
                     lane_ = l0;
                 }
             }

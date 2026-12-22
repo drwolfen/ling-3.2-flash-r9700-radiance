@@ -113,7 +113,15 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
                 lv[j]    = i >= 0;
                 wj[j]    = cached ? s_w[j] : gather_weight<F32>(ew, (size_t)t * ew_ld + j);
                 yv[j]    = make_uint4(0, 0, 0, 0);
-                if (lv[j]) yv[j] = *(const uint4*)(ye + (size_t)i * ye_ld + c);
+                if (lv[j]) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                    const r4d_u32x4 v = __builtin_nontemporal_load(
+                        (const r4d_u32x4*)(ye + (size_t)i * ye_ld + c));
+                    yv[j] = make_uint4(v[0], v[1], v[2], v[3]);
+#else
+                    yv[j] = *(const uint4*)(ye + (size_t)i * ye_ld + c);
+#endif
+                }
             }
             const uint4 shv = sh ? *(const uint4*)(sh + (size_t)t * sh_ld + c) : make_uint4(0, 0, 0, 0);
             float acc[COLS];

@@ -87,6 +87,8 @@ pub struct DraftController {
 
     prior: [f32; RAD_SCHED_MAX_SPEC],
     prior_n: i64,
+    bucket_prior: [[f32; RAD_SCHED_MAX_SPEC]; Self::K_CTX_BUCKETS],
+    bucket_prior_n: [i64; Self::K_CTX_BUCKETS],
 
     cost: StepCost,
     timed: i64,
@@ -130,6 +132,8 @@ impl DraftController {
     pub const K_PRIOR: f64 = 0.8;
     pub const K_PRIOR_MIN_SEQS: i64 = 4;
     pub const K_PRIOR_HALF_LIFE_SEQS: f64 = 32.0;
+    /// Context-length EMA buckets: `<8K`, `8-32K`, `32-128K`, `>=128K`.
+    pub const K_CTX_BUCKETS: usize = 4;
     pub const K_MIN_DEPTH: i32 = 1;
     pub const K_DRAFT_MIN_CHANCE: f64 = 0.1;
     pub const K_ROW_COST: f64 = 0.12;
@@ -157,6 +161,8 @@ impl DraftController {
             step_held: 0,
             prior: [0.0; RAD_SCHED_MAX_SPEC],
             prior_n: 0,
+            bucket_prior: [[0.0; RAD_SCHED_MAX_SPEC]; Self::K_CTX_BUCKETS],
+            bucket_prior_n: [0; Self::K_CTX_BUCKETS],
             cost: StepCost::new(Self::K_ROW_COST),
             timed: 0,
             depth0: false,
@@ -203,6 +209,10 @@ impl DraftController {
         self.step_held = 0;
         self.prior_n = 0;
         self.prior.fill(0.0);
+        self.bucket_prior_n.fill(0);
+        for bp in &mut self.bucket_prior {
+            bp.fill(0.0);
+        }
         self.by_depth.fill(0);
         self.cost.reset(Self::K_ROW_COST);
         self.timed = 0;
@@ -353,6 +363,27 @@ impl DraftController {
         d.max(Self::K_MIN_DEPTH)
     }
 
+    /// Maps a sequence context length (tokens) to one of four EMA buckets:
+    /// `0: <8K`, `1: 8-32K`, `2: 32-128K`, `3: >=128K`.
+    #[inline]
+    pub fn ctx_bucket(ctx_len: usize) -> usize {
+        if ctx_len < 8_192 {
+            0
+        } else if ctx_len < 32_768 {
+            1
+        } else if ctx_len < 131_072 {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Number of retired sequences folded into context-length bucket `bucket`.
+    #[inline]
+    pub fn bucket_samples(&self, bucket: usize) -> i64 {
+        self.bucket_prior_n.get(bucket).copied().unwrap_or(0)
+    }
+
     /// Prior acceptance probability for position `j` given to newly started sequences.
     #[inline]
     pub fn prior_at(&self, j: i32) -> f64 {
@@ -366,11 +397,37 @@ impl DraftController {
         }
     }
 
-    /// Initializes a sequence's adaptive state from the current prior.
+    /// Prior acceptance probability for position `j` in `ctx_len`'s bucket, falling back to the
+    /// global prior until that bucket reaches `K_PRIOR_MIN_SEQS`.
+    #[inline]
+    pub fn prior_at_ctx(&self, j: i32, ctx_len: usize) -> f64 {
+        if j < 0 || j >= RAD_SCHED_MAX_SPEC as i32 {
+            return 0.0;
+        }
+        let b = Self::ctx_bucket(ctx_len);
+        if self.bucket_prior_n[b] >= Self::K_PRIOR_MIN_SEQS {
+            self.bucket_prior[b][j as usize] as f64
+        } else {
+            self.prior_at(j)
+        }
+    }
+
+    /// Initializes a sequence's adaptive state from the current global prior.
     pub fn start(&self, s: &mut DraftAdapt) {
         let max_d = self.p.max_depth.max(0) as usize;
         for j in 0..max_d {
             s.a[j] = self.prior_at(j as i32) as f32;
+            s.n[j] = 0;
+        }
+        s.depth = self.stop_of(&s.a);
+        s.held = 0;
+    }
+
+    /// Initializes a sequence's adaptive state from `ctx_len`'s EMA bucket prior.
+    pub fn start_for_ctx(&self, s: &mut DraftAdapt, ctx_len: usize) {
+        let max_d = self.p.max_depth.max(0) as usize;
+        for j in 0..max_d {
+            s.a[j] = self.prior_at_ctx(j as i32, ctx_len) as f32;
             s.n[j] = 0;
         }
         s.depth = self.stop_of(&s.a);
@@ -391,6 +448,25 @@ impl DraftController {
             };
         }
         self.prior_n += 1;
+    }
+
+    /// Folds a finished sequence's estimate into both the global prior and `ctx_len`'s bucket.
+    pub fn adapt_retire_ctx(&mut self, s: &DraftAdapt, ctx_len: usize) {
+        if !self.adapt || s.depth <= 0 || (s.n[0] as f64) < Self::K_HALF_LIFE {
+            return;
+        }
+        self.adapt_retire(s);
+        let b = Self::ctx_bucket(ctx_len);
+        let w = settle_weight(Self::K_PRIOR_HALF_LIFE_SEQS, self.bucket_prior_n[b]);
+        for j in 0..(self.p.max_depth.max(0) as usize) {
+            self.bucket_prior[b][j] = if self.bucket_prior_n[b] != 0 {
+                (self.bucket_prior[b][j] as f64
+                    + w * (s.a[j] as f64 - self.bucket_prior[b][j] as f64)) as f32
+            } else {
+                s.a[j]
+            };
+        }
+        self.bucket_prior_n[b] += 1;
     }
 
     /// Expected tokens emitted by a verify of `d` drafts, including the verified token itself.
@@ -427,6 +503,17 @@ impl DraftController {
         }
         if s.depth <= 0 {
             self.start(s);
+        }
+        self.window_of(s)
+    }
+
+    /// Sequence window `min(D, s.depth)`, starting `s` from `ctx_len`'s bucket prior on first ask.
+    pub fn window_for_ctx(&self, s: &mut DraftAdapt, ctx_len: usize) -> i32 {
+        if !self.adapt {
+            return self.next_depth();
+        }
+        if s.depth <= 0 {
+            self.start_for_ctx(s, ctx_len);
         }
         self.window_of(s)
     }
@@ -1054,6 +1141,20 @@ pub unsafe extern "C" fn rad_rust_draft_window_of(
 /// # Safety
 /// `dc` and `s` must be valid pointers.
 #[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_window_for_ctx(
+    dc: *const DraftController,
+    s: *mut DraftAdapt,
+    ctx_len: usize,
+) -> i32 {
+    match (dc.as_ref(), s.as_mut()) {
+        (Some(c), Some(ad)) => c.window_for_ctx(ad, ctx_len),
+        _ => 0,
+    }
+}
+
+/// # Safety
+/// `dc` and `s` must be valid pointers.
+#[no_mangle]
 pub unsafe extern "C" fn rad_rust_draft_adapt_observe(
     dc: *const DraftController,
     s: *mut DraftAdapt,
@@ -1083,6 +1184,35 @@ pub unsafe extern "C" fn rad_rust_draft_adapt_retire(
 #[no_mangle]
 pub unsafe extern "C" fn rad_rust_draft_prior_at(dc: *const DraftController, j: i32) -> f64 {
     dc.as_ref().map_or(0.0, |c| c.prior_at(j))
+}
+
+#[no_mangle]
+pub extern "C" fn rad_rust_draft_ctx_bucket(ctx_len: usize) -> usize {
+    DraftController::ctx_bucket(ctx_len)
+}
+
+/// # Safety
+/// `dc` must be null or a valid `DraftController` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_prior_at_ctx(
+    dc: *const DraftController,
+    j: i32,
+    ctx_len: usize,
+) -> f64 {
+    dc.as_ref().map_or(0.0, |c| c.prior_at_ctx(j, ctx_len))
+}
+
+/// # Safety
+/// `dc` and `s` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_draft_adapt_retire_ctx(
+    dc: *mut DraftController,
+    s: *const DraftAdapt,
+    ctx_len: usize,
+) {
+    if let (Some(c), Some(ad)) = (dc.as_mut(), s.as_ref()) {
+        c.adapt_retire_ctx(ad, ctx_len);
+    }
 }
 
 /// # Safety
@@ -1477,5 +1607,83 @@ mod tests {
                 s.a[j - 1]
             );
         }
+    }
+
+    #[test]
+    fn ctx_buckets_boundaries_and_independent_emas() {
+        assert_eq!(DraftController::K_CTX_BUCKETS, 4);
+        assert_eq!(DraftController::ctx_bucket(0), 0);
+        assert_eq!(DraftController::ctx_bucket(8_191), 0);
+        assert_eq!(DraftController::ctx_bucket(8_192), 1);
+        assert_eq!(DraftController::ctx_bucket(32_767), 1);
+        assert_eq!(DraftController::ctx_bucket(32_768), 2);
+        assert_eq!(DraftController::ctx_bucket(131_071), 2);
+        assert_eq!(DraftController::ctx_bucket(131_072), 3);
+        assert_eq!(DraftController::ctx_bucket(524_288), 3);
+
+        let mut dc = DraftController::new();
+        assert_eq!(
+            dc.configure(DraftParams {
+                max_depth: 6,
+                adapt: true,
+                ..Default::default()
+            }),
+            RAD_OK
+        );
+
+        let retire = |dc: &mut DraftController, ctx_len: usize, p: f32, count: usize| {
+            for _ in 0..count {
+                let mut seq = DraftAdapt::default();
+                dc.start_for_ctx(&mut seq, ctx_len);
+                seq.n[0] = 16;
+                for j in 0..6 {
+                    seq.a[j] = p;
+                }
+                dc.adapt_retire_ctx(&seq, ctx_len);
+            }
+        };
+
+        // Short context (<8K) warms bucket 0 to 0.9; bucket 3 (>=128K) falls back to global.
+        retire(&mut dc, 4_096, 0.9, 4);
+        assert_eq!(dc.bucket_samples(0), 4);
+        assert_eq!(dc.bucket_samples(3), 0);
+        assert!((dc.prior_at_ctx(0, 1_024) - 0.9).abs() < 1e-6);
+        assert!((dc.prior_at_ctx(0, 200_000) - 0.9).abs() < 1e-6);
+
+        // Long context (>=128K) gets its own EMA (0.3) without overwriting bucket 0 (0.9).
+        retire(&mut dc, 131_072, 0.3, 4);
+        assert_eq!(dc.bucket_samples(3), 4);
+        assert!((dc.prior_at_ctx(0, 4_096) - 0.9).abs() < 1e-6);
+        assert!((dc.prior_at_ctx(0, 200_000) - 0.3).abs() < 1e-6);
+
+        // Middle buckets remain untouched and independently configurable.
+        retire(&mut dc, 16_384, 0.7, 4);
+        retire(&mut dc, 65_536, 0.5, 4);
+        assert!((dc.prior_at_ctx(0, 8_192) - 0.7).abs() < 1e-6);
+        assert!((dc.prior_at_ctx(0, 32_768) - 0.5).abs() < 1e-6);
+
+        let mut short_seq = DraftAdapt::default();
+        let mut long_seq = DraftAdapt::default();
+        dc.start_for_ctx(&mut short_seq, 2_048);
+        dc.start_for_ctx(&mut long_seq, 196_608);
+        assert!(short_seq.depth > long_seq.depth);
+
+        let mut short_win = DraftAdapt::default();
+        let mut long_win = DraftAdapt::default();
+        assert!(dc.window_for_ctx(&mut short_win, 2_048) > dc.window_for_ctx(&mut long_win, 196_608));
+
+        // Reconfigure resets all buckets.
+        assert_eq!(
+            dc.configure(DraftParams {
+                max_depth: 6,
+                adapt: true,
+                ..Default::default()
+            }),
+            RAD_OK
+        );
+        for b in 0..DraftController::K_CTX_BUCKETS {
+            assert_eq!(dc.bucket_samples(b), 0);
+        }
+        assert!((dc.prior_at_ctx(0, 4_096) - DraftController::K_PRIOR).abs() < 1e-12);
     }
 }

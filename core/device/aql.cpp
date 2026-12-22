@@ -729,8 +729,9 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * another computes on the card, so a model's queues outlive it here and the next engine on that
  * card takes them over. A kept queue holds its context save area on the card, about 41 MiB on an
  * R9700 (24 of them 0.99 GiB, measured). The queues of a card are destroyed at process exit, and
- * where the caller answers for nothing computing on the card (a_stream_trim). Keyed by card and
- * priority.
+ * where the caller answers for nothing computing on the card (a_stream_trim). One oldest-first
+ * pool per card; priority is updated on reuse via hsa_amd_queue_set_priority so a high-priority
+ * caller reuses an existing queue instead of opening an extra one and breaking pipe order.
  *
  * Handed out oldest first. The firmware puts a card's queues on its pipes in the order they were
  * created, alternating; an engine's two compute lanes on one pipe run ~50% slower in decode than on
@@ -740,7 +741,7 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * the stock plugins (27B with DFlash2, Gemma 4 31B with MTP, tp 2): the same step times either way,
  * the second lane being nearly idle in decode there. */
 std::mutex                g_spare_mu;
-std::vector<Stream*>      g_spare[kMaxDevices][2];
+std::vector<Stream*>      g_spare[kMaxDevices];
 
 /* The queue an id names, or null once it is destroyed. The slot's id is stored before its queue
  * (release), so a queue read here that belongs to a later generation is seen with that
@@ -1293,6 +1294,9 @@ struct Tape {
     std::vector<TapeRec> rec;
     std::vector<unsigned char> karg_host;   /* the argument blocks, kept to compare tapes by */
     char*                karg = nullptr;    /* placed at the end of the capture */
+    /* Every dispatch's argument block fits one queue argument slot: play writes it beside the
+     * packet instead of giving the tape a VRAM copy of its own. */
+    bool                 queue_kargs = false;
     std::string          bad;               /* why this tape cannot be played, if it cannot */
     /* Last packet the latest play wrote on each queue; the argument block is freed only after
      * all of them are consumed. */
@@ -1409,10 +1413,11 @@ inline bool chain_bare(const Stream* s) {
  * once. Nothing advances from there: Qwen3.8-27B prefilling beside Gemma 4 12B decoding, both on
  * the same two R9700, stopped within 12 s.
  *
- * So on a card that more than one engine has claimed (a_cards_claim), a chained packet
- * keeps its barrier bit while a collective's packet may be running on its queue. Only the
- * collectives' own blocks then wait on the card for another card; everything else waiting there
- * waits for kernels that finish by themselves. An engine alone on its cards pays nothing. */
+ * So a chained packet keeps its barrier bit while a collective's packet may be running on its
+ * queue. Only the collectives' own blocks then wait on the card for another card; everything else
+ * waiting there waits for kernels that finish by themselves. Those need no bound on how many slots
+ * the waiting blocks take: the packet processor launches a queue's packets in order, so by the time
+ * a chained block holds a slot, every block it waits for already holds one or has finished. */
 std::atomic<int> g_card_claims[kMaxDevices];
 inline bool card_shared(const Stream* s) {
     return s->ord < kMaxDevices && g_card_claims[s->ord].load(std::memory_order_relaxed) > 1;
@@ -1532,10 +1537,12 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const int rel = ((fence & kFenceReleaseSystem) || has_ride) ? HSA_FENCE_SCOPE_SYSTEM
                                                                 : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
-     * the bit, since its completion must cover everything before it. Also keep the bit once
-     * `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg slot. */
+     * the bit, since its completion must cover everything before it. Also keep the bit behind a
+     * peer collective (so downstream spinning blocks cannot starve a collective waiting on peers),
+     * or once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg
+     * slot. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !(s->peer_inflight && card_shared(s)) && s->unbarred < kChainUnbarredMax);
+                        !s->peer_inflight && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1652,20 +1659,25 @@ struct PlayRun {
          * this one runs. */
         const bool chain = r.chain && tape && s->chain_ctr && s->chain_ok &&
                            r.karg_len <= RAD_CHAIN_KARG_OFF && !(r.fence & kFenceReleaseSystem);
+        const bool qkarg = tape && (tape->queue_kargs || (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF));
         /* A dispatch that depends on what precedes it; the rest overlap the packets in flight
          * (they touch nothing issued since the last dependent one). A plain overlap counts as
          * dependent while the frontier is open: the analysis let it start beside the last
          * dependent packet because that packet's barrier held both behind everything earlier, and
          * a chained packet that dropped the bit holds only itself, in its prologue. */
         const bool dependent = foreign || !r.overlap || done.handle || (!chain && s->frontier_open);
-        if (r.chain && tape) {
+        if (r.kind == kTapeDispatch && qkarg) {
             char* slot = s->karg + (size_t)(idx & s->mask) * kKargSlot;
+            std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
+            p->kernarg_address = slot;
             if (chain) {
-                std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
-                p->kernarg_address = slot;
                 /* An overlap waits for the blocks before the packet it runs beside, and adds its
                  * own, so the next dependent chained kernel waits for it too. */
                 chain_record(s, slot, true, dependent ? s->chain_issued : s->chain_frontier);
+            } else if (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF) {
+                /* Clear any stale chain record in this recycled queue slot so a non-chained play
+                 * of a chain-capable kernel does not spin on or touch s->chain_ctr. */
+                chain_record(s, slot, false, 0);
             }
         }
         bool asked = false;
@@ -1682,9 +1694,9 @@ struct PlayRun {
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
-        /* Nor behind a collective on a shared card, which covers a chained overlap as well: its
-         * prologue waits for blocks that may be the collective's. */
-        if (chain && s->peer_inflight && card_shared(s)) ordered = true;
+        /* Keep a barrier behind any peer collective (single- or multi-engine) so downstream
+         * spinning blocks cannot starve it. */
+        if (chain && s->peer_inflight) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
@@ -2060,7 +2072,7 @@ int a_stream_create(RadStream* out, int high_priority) {
         Stream* r = nullptr;
         {
             std::lock_guard<std::mutex> lk(g_spare_mu);
-            auto& v = g_spare[ord][high_priority ? 1 : 0];
+            auto& v = g_spare[ord];
             if (!v.empty()) { r = v.front(); v.erase(v.begin()); }
         }
         if (r) {
@@ -2079,6 +2091,12 @@ int a_stream_create(RadStream* out, int high_priority) {
             r->plain_inflight = false;
             r->peer_inflight = false;
             r->ride.handle = 0;
+            const bool want_high = high_priority != 0;
+            if (r->high != want_high &&
+                hsa_amd_queue_set_priority(r->q, want_high ? HSA_AMD_QUEUE_PRIORITY_HIGH
+                                                           : HSA_AMD_QUEUE_PRIORITY_NORMAL) == HSA_STATUS_SUCCESS) {
+                r->high = want_high;
+            }
             *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
             _mm_sfence();
             {
@@ -2197,7 +2215,7 @@ void a_stream_destroy(RadStream rs) {
         }
         g_queue_by_id[s->id % kMaxQueues].store(nullptr, std::memory_order_release);
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        g_spare[s->ord][s->high ? 1 : 0].push_back(s);
+        g_spare[s->ord].push_back(s);
         return;
     }
     stream_close(s);
@@ -2213,7 +2231,7 @@ void a_stream_counts(int ord, int* open, int* idle) {
             for (const Stream* s : G().streams) n += s->ord == ord;
         }
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        k = (int)(g_spare[ord][0].size() + g_spare[ord][1].size());
+        k = (int)g_spare[ord].size();
     }
     if (open) *open = n;
     if (idle) *idle = k;
@@ -2240,14 +2258,12 @@ int a_stream_trim(int ord, int keep) {
                                          hsa_queue_load_write_index_scacquire(s->q))
                     return 0;
         }
-        size_t left = g_spare[ord][0].size() + g_spare[ord][1].size();
-        for (int hi = 1; hi >= 0; --hi) {
-            auto& v = g_spare[ord][hi];
-            while (!v.empty() && left > (size_t)std::max(keep, 0)) {
-                go.push_back(v.back());
-                v.pop_back();
-                --left;
-            }
+        size_t left = g_spare[ord].size();
+        auto& v = g_spare[ord];
+        while (!v.empty() && left > (size_t)std::max(keep, 0)) {
+            go.push_back(v.back());
+            v.pop_back();
+            --left;
         }
     }
     for (Stream* s : go) stream_close(s);
@@ -2630,6 +2646,18 @@ RadTape a_tape_end(int keep) {
             tape_free(t);
             return nullptr;
         }
+    }
+    bool all_fit = true;
+    for (const TapeRec& r : t->rec)
+        if (r.kind == kTapeDispatch && r.karg_len > (r.chain ? RAD_CHAIN_KARG_OFF : kKargSlot)) {
+            all_fit = false;
+            break;
+        }
+    if (!t->karg_host.empty() && all_fit) {
+        t->queue_kargs = true;
+        for (TapeRec& r : t->rec)
+            if (r.kind == kTapeDispatch) r.pkt.kernarg_address = nullptr;
+        return t;
     }
     if (!t->karg_host.empty()) {
         Dev& d = G().dev[(size_t)ord];

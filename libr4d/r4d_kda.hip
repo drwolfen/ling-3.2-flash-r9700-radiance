@@ -46,11 +46,19 @@ template <int SDT, bool NT = false>
 __device__ __forceinline__ float kda_get(const void* p, long i) {
     if constexpr (SDT) {
         const uint16_t* q = (const uint16_t*)p + i;
+#if defined(__HIP_DEVICE_COMPILE__)
         const uint16_t u = NT ? __builtin_nontemporal_load(q) : *q;
+#else
+        const uint16_t u = *q;
+#endif
         return (float)__builtin_bit_cast(_Float16, u);
     } else {
         const float* q = (const float*)p + i;
+#if defined(__HIP_DEVICE_COMPILE__)
         return NT ? __builtin_nontemporal_load(q) : *q;
+#else
+        return *q;
+#endif
     }
 }
 
@@ -59,12 +67,76 @@ __device__ __forceinline__ void kda_set(void* p, long i, float v) {
     if constexpr (SDT) {
         uint16_t* q = (uint16_t*)p + i;
         const uint16_t u = __builtin_bit_cast(uint16_t, (_Float16)v);
+#if defined(__HIP_DEVICE_COMPILE__)
         if constexpr (NT) __builtin_nontemporal_store(u, q);
         else              *q = u;
+#else
+        *q = u;
+#endif
     } else {
         float* q = (float*)p + i;
+#if defined(__HIP_DEVICE_COMPILE__)
         if constexpr (NT) __builtin_nontemporal_store(v, q);
         else              *q = v;
+#else
+        *q = v;
+#endif
+    }
+}
+
+template <int SDT, bool NT = false>
+__device__ __forceinline__ void kda_get4(const void* p, long base, float (&out)[4]) {
+    if constexpr (SDT) {
+        const uint64_t* q = (const uint64_t*)((const uint16_t*)p + base);
+#if defined(__HIP_DEVICE_COMPILE__)
+        const uint64_t u = NT ? __builtin_nontemporal_load(q) : *q;
+#else
+        const uint64_t u = *q;
+#endif
+        const uint16_t h[4] = { (uint16_t)(u & 0xffffu), (uint16_t)((u >> 16) & 0xffffu),
+                                (uint16_t)((u >> 32) & 0xffffu), (uint16_t)(u >> 48) };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out[i] = (float)__builtin_bit_cast(_Float16, h[i]);
+    } else {
+        const r4d_u32x4* q = (const r4d_u32x4*)((const float*)p + base);
+#if defined(__HIP_DEVICE_COMPILE__)
+        const r4d_u32x4 u = NT ? __builtin_nontemporal_load(q) : *q;
+#else
+        const r4d_u32x4 u = *q;
+#endif
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out[i] = __uint_as_float(u[i]);
+    }
+}
+
+template <int SDT, bool NT = false>
+__device__ __forceinline__ void kda_set4(void* p, long base, const float (&v)[4]) {
+    if constexpr (SDT) {
+        typedef float    f4 __attribute__((ext_vector_type(4)));
+        typedef _Float16 h4 __attribute__((ext_vector_type(4)));
+        f4 f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) f[i] = v[i];
+        const h4 hv = __builtin_convertvector(f, h4);
+        const uint64_t u = __builtin_bit_cast(uint64_t, hv);
+        uint64_t* q = (uint64_t*)((uint16_t*)p + base);
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (NT) __builtin_nontemporal_store(u, q);
+        else              *q = u;
+#else
+        *q = u;
+#endif
+    } else {
+        r4d_u32x4 u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) u[i] = __float_as_uint(v[i]);
+        r4d_u32x4* q = (r4d_u32x4*)((float*)p + base);
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (NT) __builtin_nontemporal_store(u, q);
+        else              *q = u;
+#else
+        *q = u;
+#endif
     }
 }
 
@@ -100,9 +172,18 @@ __device__ __forceinline__ void kda_replay_body(void* state, const int* idx, con
         return;
     const long fb = (long)scratch * m.ss0 + (long)head * m.ss1;
     const long sb = (long)anchor * m.ss0 + (long)head * m.ss1 + (long)e * m.ss2;
+    const bool vec_s =
+        (((uintptr_t)state & (SDT ? 7u : 15u)) == 0u) && ((m.ss0 & 3) == 0) &&
+        ((m.ss1 & 3) == 0) && ((m.ss2 & 3) == 0);
+    const int c0 = lane * 4;
     if (init && !init[(long)seq * m.hs0]) {
+        if (vec_s) {
+            const float z4[4] = { 0.f, 0.f, 0.f, 0.f };
+            kda_set4<SDT, true>(state, sb + c0, z4);
+        } else {
 #pragma unroll
-        for (int d = 0; d < 4; ++d) kda_set<SDT, true>(state, sb + lane + d * 32, 0);
+            for (int d = 0; d < 4; ++d) kda_set<SDT, true>(state, sb + c0 + d, 0);
+        }
         return;
     }
     const float count = kda_get<SDT, false>(state, fb);
@@ -111,14 +192,17 @@ __device__ __forceinline__ void kda_replay_body(void* state, const int* idx, con
         (count > 0 && na > count))
         return;
     float s[4];
+    if (vec_s) kda_get4<SDT, true>(state, sb + c0, s);
+    else {
 #pragma unroll
-    for (int d = 0; d < 4; ++d) s[d] = kda_get<SDT, true>(state, sb + lane + d * 32);
+        for (int d = 0; d < 4; ++d) s[d] = kda_get<SDT, true>(state, sb + c0 + d);
+    }
     for (int t = 0; t < (count > 0 ? na : 0); ++t) {
         const int f = 1 + t * 385;
         float k[4], prediction = 0;
 #pragma unroll
         for (int d = 0; d < 4; ++d) {
-            const int c = lane + d * 32;
+            const int c = c0 + d;
             k[d] = kda_get<SDT, false>(state, factor_offset(fb, f + c, m.ss2));
             s[d] *= kda_get<SDT, false>(state, factor_offset(fb, f + 256 + c, m.ss2));
             prediction += s[d] * k[d];
@@ -130,8 +214,11 @@ __device__ __forceinline__ void kda_replay_body(void* state, const int* idx, con
 #pragma unroll
         for (int d = 0; d < 4; ++d) s[d] += delta * k[d];
     }
+    if (vec_s) kda_set4<SDT, true>(state, sb + c0, s);
+    else {
 #pragma unroll
-    for (int d = 0; d < 4; ++d) kda_set<SDT, true>(state, sb + lane + d * 32, s[d]);
+        for (int d = 0; d < 4; ++d) kda_set<SDT, true>(state, sb + c0 + d, s[d]);
+    }
 }
 
 __device__ __forceinline__ float kda_fast_expf(float x) {
@@ -195,36 +282,78 @@ __device__ __forceinline__ void kda_rows_body(const uint16_t* q, const uint16_t*
     if (j.anchor && (scratch < 0 || scratch >= j.slots || scratch == read)) return;
     const long fb = (long)scratch * j.ss0 + (long)head * j.ss1;
     const long initial = (long)read * j.ss0 + (long)head * j.ss1 + (long)e0 * j.ss2;
+    const bool vec_s =
+        (((uintptr_t)j.state & (SDT ? 7u : 15u)) == 0u) && ((j.ss0 & 3) == 0) &&
+        ((j.ss1 & 3) == 0) && ((j.ss2 & 3) == 0);
+    const int c0 = lane * 4;
     float state[R][4];
 #pragma unroll
-    for (int r = 0; r < R; ++r)
+    for (int r = 0; r < R; ++r) {
+        if (!initialized) {
 #pragma unroll
-        for (int d = 0; d < 4; ++d)
-            state[r][d] = initialized
-                              ? kda_get<SDT, true>(j.state, initial + r * j.ss2 + lane + 32 * d)
-                              : 0;
+            for (int d = 0; d < 4; ++d) state[r][d] = 0.0f;
+        } else if (vec_s) {
+            kda_get4<SDT, true>(j.state, initial + r * j.ss2 + c0, state[r]);
+        } else {
+#pragma unroll
+            for (int d = 0; d < 4; ++d)
+                state[r][d] = kda_get<SDT, true>(j.state, initial + r * j.ss2 + c0 + d);
+        }
+    }
     const float gain = expf(j.alog[head]);
     float shift[4];
+    if ((((uintptr_t)(j.bias + head * 128) & 15u) == 0u)) {
+        const float4 sv = *(const float4*)(j.bias + head * 128 + c0);
+        shift[0] = sv.x; shift[1] = sv.y; shift[2] = sv.z; shift[3] = sv.w;
+    } else {
 #pragma unroll
-    for (int d = 0; d < 4; ++d) shift[d] = j.bias[head * 128 + lane + 32 * d];
-    const uint16_t* const qb = j.input[0] + (long)head * j.head[0] + lane;
-    const uint16_t* const kb = j.input[1] + (long)head * j.head[1] + lane;
+        for (int d = 0; d < 4; ++d) shift[d] = j.bias[head * 128 + c0 + d];
+    }
+    const uint16_t* const qb = j.input[0] + (long)head * j.head[0] + c0;
+    const uint16_t* const kb = j.input[1] + (long)head * j.head[1] + c0;
     const uint16_t* const vb = j.input[2] + (long)head * j.head[2] + e0;
-    const uint16_t* const gb = j.input[3] + (long)head * j.head[3] + lane;
+    const uint16_t* const gb = j.input[3] + (long)head * j.head[3] + c0;
     const uint16_t* const bb = j.input[4] + (long)head * j.head[4];
+    const bool vec_q = (((uintptr_t)qb & 7u) == 0u) && ((j.row[0] & 3) == 0);
+    const bool vec_k = (((uintptr_t)kb & 7u) == 0u) && ((j.row[1] & 3) == 0);
+    const bool vec_g = (((uintptr_t)gb & 7u) == 0u) && ((j.row[3] & 3) == 0);
+    const bool vec_v = (((uintptr_t)vb & (R == 8 ? 15u : 7u)) == 0u) &&
+                       ((j.row[2] & (R - 1)) == 0);
     struct Token {
         uint32_t q[4], k[4], g[4], beta, value[R];
     };
-    auto fetch = [&](int t, Token& o) {
+    auto ld4_bf16 = [](const uint16_t* p, bool vec, uint32_t (&dst)[4]) {
+        if (vec) {
+            const uint2 u = *(const uint2*)p;
+            dst[0] = u.x & 0xffffu; dst[1] = u.x >> 16;
+            dst[2] = u.y & 0xffffu; dst[3] = u.y >> 16;
+        } else {
 #pragma unroll
-        for (int d = 0; d < 4; ++d) {
-            o.q[d] = ldg_u16(qb + (long)t * j.row[0] + 32 * d);
-            o.k[d] = ldg_u16(kb + (long)t * j.row[1] + 32 * d);
-            o.g[d] = ldg_u16(gb + (long)t * j.row[3] + 32 * d);
+            for (int d = 0; d < 4; ++d) dst[d] = ldg_u16(p + d);
         }
+    };
+    auto fetch = [&](int t, Token& o) {
+        ld4_bf16(qb + (long)t * j.row[0], vec_q, o.q);
+        ld4_bf16(kb + (long)t * j.row[1], vec_k, o.k);
+        ld4_bf16(gb + (long)t * j.row[3], vec_g, o.g);
         o.beta = ldg_u16(bb + (long)t * j.row[4]);
+        const uint16_t* const vt = vb + (long)t * j.row[2];
+        if (vec_v) {
+            if constexpr (R == 8) {
+                const uint4 u = *(const uint4*)vt;
+                o.value[0] = u.x & 0xffffu; o.value[1] = u.x >> 16;
+                o.value[2] = u.y & 0xffffu; o.value[3] = u.y >> 16;
+                o.value[4] = u.z & 0xffffu; o.value[5] = u.z >> 16;
+                o.value[6] = u.w & 0xffffu; o.value[7] = u.w >> 16;
+            } else {
+                const uint2 u = *(const uint2*)vt;
+                o.value[0] = u.x & 0xffffu; o.value[1] = u.x >> 16;
+                o.value[2] = u.y & 0xffffu; o.value[3] = u.y >> 16;
+            }
+        } else {
 #pragma unroll
-        for (int r = 0; r < R; ++r) o.value[r] = ldg_u16(vb + (long)t * j.row[2] + r);
+            for (int r = 0; r < R; ++r) o.value[r] = ldg_u16(vt + r);
+        }
     };
     Token cur;
     if (begin < end) fetch(begin, cur);
@@ -270,7 +399,7 @@ __device__ __forceinline__ void kda_rows_body(const uint16_t* q, const uint16_t*
                 if (e0 == 0) {
 #pragma unroll
                     for (int d = 0; d < 4; ++d) {
-                        const int c = lane + 32 * d;
+                        const int c = c0 + d;
                         kda_set<SDT, false>(j.state, factor_offset(fb, f + c, j.ss2), kv[d]);
                         kda_set<SDT, false>(j.state, factor_offset(fb, f + 256 + c, j.ss2),
                                             decay[d]);
@@ -313,12 +442,17 @@ __device__ __forceinline__ void kda_rows_body(const uint16_t* q, const uint16_t*
             const int write = j.idx[(long)seq * j.is0 + (j.verify ? t - begin : 0) * j.is1];
             if (write >= 0 && write < j.slots) {
                 const long target = (long)write * j.ss0 + (long)head * j.ss1 + (long)e0 * j.ss2;
+                if (vec_s) {
 #pragma unroll
-                for (int r = 0; r < R; ++r)
+                    for (int r = 0; r < R; ++r)
+                        kda_set4<SDT, true>(j.state, target + r * j.ss2 + c0, state[r]);
+                } else {
 #pragma unroll
-                    for (int d = 0; d < 4; ++d)
-                        kda_set<SDT, true>(j.state, target + r * j.ss2 + lane + 32 * d,
-                                           state[r][d]);
+                    for (int r = 0; r < R; ++r)
+#pragma unroll
+                        for (int d = 0; d < 4; ++d)
+                            kda_set<SDT, true>(j.state, target + r * j.ss2 + c0 + d, state[r][d]);
+                }
             }
         }
         cur = next;
@@ -533,11 +667,16 @@ __device__ __forceinline__ void r4d_ple_conv_w4_vec8_body(
     const uint16_t* __restrict__ hc = warm ? dst + off * cs_tok : nullptr;
     uint16_t* __restrict__ yc = y + (size_t)bos * yld + c8;
 
+    const bool cs_vec_ch =
+        dst && cs_ch == 1 && (((uintptr_t)dst & 15u) == 0u) && ((cs_tok & 7LL) == 0LL);
+    const bool hc_vec_ch =
+        hc && cs_ch == 1 && (((uintptr_t)hc & 15u) == 0u) && ((cs_tok & 7LL) == 0LL);
     auto ld_hist = [&](int32_t src) -> uint4 {
         if (src >= 0) return *(const uint4*)(xc + (size_t)src * xld);
         if (!hc) return make_uint4(0u, 0u, 0u, 0u);
-        uint16_t h[8];
         const size_t ho = (size_t)(src + 3) * (size_t)cs_tok;
+        if (hc_vec_ch) return *(const uint4*)(hc + ho);
+        uint16_t h[8];
 #pragma unroll
         for (int k = 0; k < 8; ++k) h[k] = hc[(size_t)k * (size_t)cs_ch + ho];
         return make_uint4((uint32_t)h[0] | ((uint32_t)h[1] << 16),
@@ -582,17 +721,39 @@ __device__ __forceinline__ void r4d_ple_conv_w4_vec8_body(
     }
 
     if (!dst || blockIdx.y != 0) return;
+    const bool cs_vec_tok =
+        cs_tok == 1 && (((uintptr_t)dst & 3u) == 0u) && ((cs_ch & 1LL) == 0LL);
     if (nacc) {
+        if (cs_vec_ch && (!hc || hc_vec_ch)) {
+            const uint4 keep0 = hc ? *(const uint4*)(hc + (size_t)cs_tok)
+                                   : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 keep1 = hc ? *(const uint4*)(hc + 2u * (size_t)cs_tok)
+                                   : make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)(dst + 0u) = keep0;
+            *(uint4*)(dst + (size_t)cs_tok) = keep1;
+            for (int32_t t = 0; t < slen && 2LL + t < state_len; ++t)
+                *(uint4*)(dst + (size_t)(2 + t) * (size_t)cs_tok) =
+                    *(const uint4*)(xc + (size_t)t * xld);
+            return;
+        }
         uint16_t keep[8][2];
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             keep[k][0] = hc ? hc[(size_t)k * (size_t)cs_ch + 1u * (size_t)cs_tok] : (uint16_t)0;
             keep[k][1] = hc ? hc[(size_t)k * (size_t)cs_ch + 2u * (size_t)cs_tok] : (uint16_t)0;
         }
+        if (cs_vec_tok) {
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            dst[(size_t)k * (size_t)cs_ch + 0u] = keep[k][0];
-            dst[(size_t)k * (size_t)cs_ch + (size_t)cs_tok] = keep[k][1];
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t pk = (uint32_t)keep[k][0] | ((uint32_t)keep[k][1] << 16);
+                *(uint32_t*)(dst + (size_t)k * (size_t)cs_ch) = pk;
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                dst[(size_t)k * (size_t)cs_ch + 0u] = keep[k][0];
+                dst[(size_t)k * (size_t)cs_ch + (size_t)cs_tok] = keep[k][1];
+            }
         }
         for (int32_t t = 0; t < slen && 2LL + t < state_len; ++t) {
             const uint4 xv = *(const uint4*)(xc + (size_t)t * xld);
@@ -610,9 +771,27 @@ __device__ __forceinline__ void r4d_ple_conv_w4_vec8_body(
     const uint4 k0v = ld_hist(slen - 3);
     const uint4 k1v = ld_hist(slen - 2);
     const uint4 k2v = ld_hist(slen - 1);
+    if (cs_vec_ch) {
+        *(uint4*)(dst + 0u * (size_t)cs_tok) = k0v;
+        *(uint4*)(dst + 1u * (size_t)cs_tok) = k1v;
+        *(uint4*)(dst + 2u * (size_t)cs_tok) = k2v;
+        return;
+    }
     const uint32_t kv0[4] = { k0v.x, k0v.y, k0v.z, k0v.w };
     const uint32_t kv1[4] = { k1v.x, k1v.y, k1v.z, k1v.w };
     const uint32_t kv2[4] = { k2v.x, k2v.y, k2v.z, k2v.w };
+    if (cs_vec_tok) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t a0 = (kv0[p] & 0xffffu) | ((kv1[p] & 0xffffu) << 16);
+            const uint32_t a1 = (kv0[p] >> 16) | (kv1[p] & 0xffff0000u);
+            *(uint32_t*)(dst + (size_t)(2 * p) * (size_t)cs_ch) = a0;
+            *(uint32_t*)(dst + (size_t)(2 * p + 1) * (size_t)cs_ch) = a1;
+            dst[(size_t)(2 * p) * (size_t)cs_ch + 2u] = (uint16_t)(kv2[p] & 0xffffu);
+            dst[(size_t)(2 * p + 1) * (size_t)cs_ch + 2u] = (uint16_t)(kv2[p] >> 16);
+        }
+        return;
+    }
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
         dst[(size_t)(2 * p) * (size_t)cs_ch + 0u * (size_t)cs_tok] = (uint16_t)(kv0[p] & 0xffffu);

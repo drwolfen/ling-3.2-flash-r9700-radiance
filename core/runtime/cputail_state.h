@@ -76,11 +76,21 @@ struct CtLayer {
     bool    seen = false;
 };
 
+/* One LPT-scheduled fused Phase A+B task: 128 gate + 128 up rows of `job` for block `blk`,
+ * immediately followed by swiglu * up -> FWHT128 -> int8 quantize + prep. */
+struct CtFuseTask {
+    int32_t job = 0;
+    int32_t blk = 0;
+    int32_t nr  = 0;
+};
+
 struct CtState {
     int      rank = 0;
     int      nthr = 0;
     int      cap = kCtMaxJobs;
     int      check = 0;
+    int      fuse_ab_mode = -1;        /* RADIANCE_CPU_TAIL_FUSE_AB (-1 auto, 0 off, 1 on) */
+    bool     fuse_ab_now = false;      /* per-layer resolved fused Phase A+B flag */
     CtPools  pools{};
     /* Pinned host memory (same address on the card). */
     CtBox*    box = nullptr;
@@ -134,9 +144,11 @@ struct CtState {
     /* Thread 0's futex sleeps, and those it left with a mailbox already waiting (a late wake). */
     uint64_t t0_sleeps = 0, t0_late = 0;
     alignas(64) std::atomic<uint64_t> bar{ 0 };
+    alignas(64) std::atomic<uint64_t> gen{ 0 };
     alignas(64) std::atomic<uint64_t> items[3] = {};
     uint64_t base[3] = { 0, 0, 0 };
     int      n_items[3] = { 0, 0, 0 };
+    std::vector<CtFuseTask> fuse_tasks;
 
     /* The layer being worked (written by thread 0 before `go`). */
     int      n_jobs = 0, rows = 0, top_k = 0, layer = 0, n_embd = 0, a_group = 128;

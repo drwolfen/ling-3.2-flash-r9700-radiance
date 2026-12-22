@@ -1699,8 +1699,9 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
             }
 
             /* Anthropic's stream ends with message_stop and the Responses API's with
-             * response.completed, which final_chunk wrote; chat completions' with [DONE]. */
-            if (st->r.shape == ApiShape::OpenAI) out += SSE_DONE;
+             * response.completed, which final_chunk wrote; chat completions' with [DONE] unless
+             * the stream terminated with an error. */
+            if (st->r.shape == ApiShape::OpenAI && overall != Finish::Error) out += SSE_DONE;
             st->done_sent = true;
             self->record(st->r, st->gens, overall);
             self->retire(st->gens);

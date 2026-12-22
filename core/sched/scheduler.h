@@ -782,7 +782,10 @@ private:
      * Every site that caps a proposal applies it: step(), set_draft(), expect_draft() and the
      * rounds in serial_begin(). With the policy off it is next_depth(). */
     int draft_cap(SchedReq& s) const {
-        return draft_.adaptive() ? draft_.window_for(s.adapt) : draft_.next_depth();
+        if (!draft_.adaptive()) return draft_.next_depth();
+        const int64_t ctx_len =
+            s.req ? (int64_t)(s.req->prompt.size() + s.req->output.size()) : 0;
+        return draft_.window_for_ctx(s.adapt, ctx_len);
     }
 
     /* The step's head depth D is chosen once per cycle by draft_cycle(), the first thing step()

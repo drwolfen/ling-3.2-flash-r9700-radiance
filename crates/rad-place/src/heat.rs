@@ -336,6 +336,7 @@ pub struct HeatEngine {
     n_hot_: Vec<i32>,
     n_cold_: Vec<i32>,
     m_of_: Vec<i32>,
+    mc_of_: Vec<usize>,
     min_unit_: Vec<i32>,
 
     // Incremental per-slot extrema for fast no-op steps.
@@ -410,6 +411,7 @@ impl HeatEngine {
         self.n_hot_ = vec![0; nc];
         self.n_cold_ = vec![0; nc];
         self.m_of_ = vec![0; nc];
+        self.mc_of_ = vec![0; nc];
 
         self.n_layer_ = 0;
         for mu in units {
@@ -716,13 +718,25 @@ impl HeatEngine {
                 let nl = self.n_layer_ as usize;
                 let delta = if t == Tier::VRAM { 1 } else { -1 };
                 let idx = cu * nl + lu;
+                let frac = self.params_.layer_floor_frac;
+                let active = self.cls_active_layers_[cu];
+                let old_total = self.cls_total_res_[cu];
                 self.cls_layer_res_[idx] += delta;
                 if self.busy_[u] != 0 {
                     self.cls_layer_busy_res_[idx] += delta;
                 }
-                self.cls_total_res_[cu] += delta;
-                if self.params_.layer_floor_frac > 0.0 && self.cls_active_layers_[cu] >= 2 {
-                    self.end_ok_.fill(0);
+                let new_total = old_total + delta;
+                self.cls_total_res_[cu] = new_total;
+                if frac > 0.0 && active >= 2 {
+                    let old_floor = ((old_total as f32) * frac / (active as f32)) as i32;
+                    let new_floor = ((new_total as f32) * frac / (active as f32)) as i32;
+                    if old_floor != new_floor {
+                        for l2 in 0..nl {
+                            if self.cls_layer_res_[cu * nl + l2] > 0 {
+                                self.end_ok_[l2] = 0;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1128,7 +1142,8 @@ impl HeatEngine {
         }
 
         self.m_of_.fill(0);
-        let mut mc_of = vec![0usize; nc];
+        self.mc_of_.clear();
+        self.mc_of_.resize(nc, 0);
         let mut made: i64 = 0;
         let mut short_of_budget = false;
         loop {
@@ -1142,17 +1157,17 @@ impl HeatEngine {
                     }
                     continue;
                 }
-                while mc_of[c] < self.n_cold_[c] as usize {
-                    let cu = self.rank_cold_[c * k + mc_of[c]].unit as usize;
+                while self.mc_of_[c] < self.n_cold_[c] as usize {
+                    let cu = self.rank_cold_[c * k + self.mc_of_[c]].unit as usize;
                     if self.busy_[cu] == 0 && self.layer_can_demote(c as i32, self.layer_of_[cu]) {
                         break;
                     }
-                    mc_of[c] += 1;
+                    self.mc_of_[c] += 1;
                 }
                 let mut cur_cold = zero_ranked;
                 let mut have_cold = false;
-                if mc_of[c] < self.n_cold_[c] as usize {
-                    cur_cold = self.rank_cold_[c * k + mc_of[c]];
+                if self.mc_of_[c] < self.n_cold_[c] as usize {
+                    cur_cold = self.rank_cold_[c * k + self.mc_of_[c]];
                     have_cold = true;
                 } else if self.n_cold_[c] as usize == k && self.params_.layer_floor_frac > 0.0 {
                     if let Some(found) = self.find_next_cold(c) {
@@ -1189,10 +1204,10 @@ impl HeatEngine {
                 demote: best_cold.unit,
             };
             self.m_of_[b] += 1;
-            if mc_of[b] < self.n_cold_[b] as usize
-                && self.rank_cold_[b * k + mc_of[b]].unit == best_cold.unit
+            if self.mc_of_[b] < self.n_cold_[b] as usize
+                && self.rank_cold_[b * k + self.mc_of_[b]].unit == best_cold.unit
             {
-                mc_of[b] += 1;
+                self.mc_of_[b] += 1;
             }
             self.set_busy(s.promote, true);
             self.set_busy(s.demote, true);

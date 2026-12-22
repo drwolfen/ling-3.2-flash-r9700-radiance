@@ -178,10 +178,13 @@ __device__ __forceinline__ int ct_dot8_w4nl(const int8_t* a, uint32_t dw) {
     return s;
 }
 
+constexpr int kFbMaxRows = 16;
+
 /* The on-card fallback for one job: the CPU's arithmetic (gate_up, bf16, silu x up [+ clip],
  * bf16, FWHT128, int8 per 128, down, bf16) by one block, reading the weights over the link. Only
  * after a timeout. Reads `box->aq` directly from L2, runs Phase B FWHT in-place inside `fb`
- * (freeing 40 KiB of static LDS), and tiles rows by 4 (zero VGPR spills, zero scratch). */
+ * (freeing 40 KiB of static LDS), and tiles rows by kFbMaxRows (so LDS stays 12.4 KiB even when
+ * kCtMaxRows is raised) and inner dot loops by 4 (zero VGPR spills, zero scratch). */
 __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, float* fb,
                                 uint16_t* edn, int n_embd, unsigned char* lds) {
     constexpr int kFbNbE = rad::kCtFbEmbd / 128;
@@ -190,188 +193,192 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     constexpr float kW4nlUnit = 0x1p-13f * 0.18965f;
     const int tid = threadIdx.x, nt = blockDim.x;
     const int fc = jb.cls & 1 ? box->wq1 : box->wq0, wmax = box->wmax;
-    const int nr = jb.n, top_k = box->top_k, ag = box->a_group, n_as = n_embd / ag;
+    const int total_nr = jb.n, top_k = box->top_k, ag = box->a_group, n_as = n_embd / ag;
     const int ash = ag == 256 ? 1 : 0, nb = n_embd / 128, nbk = fc / 128;
     const int fmt = box->fmt;
     int8_t* s_q   = (int8_t*)lds;                                      /* [16][kCtFbFf] = 10240 B */
-    float*  s_as  = (float*)(s_q + rad::kCtMaxRows * rad::kCtFbFf);    /* [16][kFbNbE]  =  2048 B */
-    float*  s_qs  = s_as + rad::kCtMaxRows * kFbNbE;                   /* [16][kFbNbF]  =   320 B */
-    int*    s_tok = (int*)(s_qs + rad::kCtMaxRows * kFbNbF);           /* [16]          =    64 B */
-    if (tid < nr) s_tok[tid] = box->slot[jb.row0 + tid] / top_k;
-    __syncthreads();
-    for (int r = 0; r < nr; ++r) {
-        const int tk = s_tok[r];
-        for (int i = tid; i < n_as; i += nt) s_as[r * kFbNbE + i] = box->as[tk * n_as + i];
-    }
-    __syncthreads();
-    if (fmt == rad::kCtFmtW4nl64) {
-        const uint8_t* W = (const uint8_t*)(uintptr_t)jb.gu;
-        const uint8_t* WS = (const uint8_t*)(uintptr_t)jb.gus;
-        const int n_s64 = n_embd / 64;
-        for (int r0 = 0; r0 < nr; r0 += kRowTile) {
-            const int rcnt = (nr - r0 < kRowTile) ? (nr - r0) : kRowTile;
-            int tk_t[kRowTile];
+    float*  s_as  = (float*)(s_q + kFbMaxRows * rad::kCtFbFf);         /* [16][kFbNbE]  =  2048 B */
+    float*  s_qs  = s_as + kFbMaxRows * kFbNbE;                        /* [16][kFbNbF]  =   320 B */
+    int*    s_tok = (int*)(s_qs + kFbMaxRows * kFbNbF);                /* [16]          =    64 B */
+    for (int r_base = 0; r_base < total_nr; r_base += kFbMaxRows) {
+        const int nr = (total_nr - r_base < kFbMaxRows) ? (total_nr - r_base) : kFbMaxRows;
+        const int row0 = jb.row0 + r_base;
+        if (tid < nr) s_tok[tid] = box->slot[row0 + tid] / top_k;
+        __syncthreads();
+        for (int r = 0; r < nr; ++r) {
+            const int tk = s_tok[r];
+            for (int i = tid; i < n_as; i += nt) s_as[r * kFbNbE + i] = box->as[tk * n_as + i];
+        }
+        __syncthreads();
+        if (fmt == rad::kCtFmtW4nl64) {
+            const uint8_t* W = (const uint8_t*)(uintptr_t)jb.gu;
+            const uint8_t* WS = (const uint8_t*)(uintptr_t)jb.gus;
+            const int n_s64 = n_embd / 64;
+            for (int r0 = 0; r0 < nr; r0 += kRowTile) {
+                const int rcnt = (nr - r0 < kRowTile) ? (nr - r0) : kRowTile;
+                int tk_t[kRowTile];
 #pragma unroll
-            for (int r = 0; r < kRowTile; ++r) tk_t[r] = r < rcnt ? s_tok[r0 + r] : 0;
-            for (int o = tid; o < 2 * fc; o += nt) {
-                float acc[kRowTile] = { 0.f, 0.f, 0.f, 0.f };
-                for (int b = 0; b < nb; ++b) {
-                    int id0[kRowTile] = { 0, 0, 0, 0 };
-                    int id1[kRowTile] = { 0, 0, 0, 0 };
-                    const uint32_t* w32 = (const uint32_t*)(W + (size_t)o * (n_embd / 2) + b * 64);
-                    for (int g = 0; g < 8; ++g) {
-                        const uint32_t d0 = w32[g], d1 = w32[8 + g];
+                for (int r = 0; r < kRowTile; ++r) tk_t[r] = r < rcnt ? s_tok[r0 + r] : 0;
+                for (int o = tid; o < 2 * fc; o += nt) {
+                    float acc[kRowTile] = { 0.f, 0.f, 0.f, 0.f };
+                    for (int b = 0; b < nb; ++b) {
+                        int id0[kRowTile] = { 0, 0, 0, 0 };
+                        int id1[kRowTile] = { 0, 0, 0, 0 };
+                        const uint32_t* w32 = (const uint32_t*)(W + (size_t)o * (n_embd / 2) + b * 64);
+                        for (int g = 0; g < 8; ++g) {
+                            const uint32_t d0 = w32[g], d1 = w32[8 + g];
+#pragma unroll
+                            for (int r = 0; r < kRowTile; ++r)
+                                if (r < rcnt) {
+                                    const int8_t* ar = box->aq + (size_t)tk_t[r] * n_embd + b * 128;
+                                    id0[r] += ct_dot8_w4nl(ar + g * 8, d0);
+                                    id1[r] += ct_dot8_w4nl(ar + 64 + g * 8, d1);
+                                }
+                        }
+                        const float ws0 = ct_e4m3_to_f32(WS[(size_t)o * n_s64 + 2 * b + 0]) * kW4nlUnit;
+                        const float ws1 = ct_e4m3_to_f32(WS[(size_t)o * n_s64 + 2 * b + 1]) * kW4nlUnit;
 #pragma unroll
                         for (int r = 0; r < kRowTile; ++r)
                             if (r < rcnt) {
-                                const int8_t* ar = box->aq + (size_t)tk_t[r] * n_embd + b * 128;
-                                id0[r] += ct_dot8_w4nl(ar + g * 8, d0);
-                                id1[r] += ct_dot8_w4nl(ar + 64 + g * 8, d1);
+                                const float as_r = s_as[(r0 + r) * kFbNbE + (b >> ash)];
+                                acc[r] += (float)id0[r] * (as_r * ws0) + (float)id1[r] * (as_r * ws1);
                             }
                     }
-                    const float ws0 = ct_e4m3_to_f32(WS[(size_t)o * n_s64 + 2 * b + 0]) * kW4nlUnit;
-                    const float ws1 = ct_e4m3_to_f32(WS[(size_t)o * n_s64 + 2 * b + 1]) * kW4nlUnit;
-#pragma unroll
-                    for (int r = 0; r < kRowTile; ++r)
-                        if (r < rcnt) {
-                            const float as_r = s_as[(r0 + r) * kFbNbE + (b >> ash)];
-                            acc[r] += (float)id0[r] * (as_r * ws0) + (float)id1[r] * (as_r * ws1);
-                        }
+                    const int col = (o / fc) * wmax + (o % fc);
+                    for (int r = 0; r < rcnt; ++r)
+                        fb[(size_t)(row0 + r0 + r) * (2 * rad::kCtFbFf) + col] = ct_bf(ct_f2bf(acc[r]));
                 }
-                const int col = (o / fc) * wmax + (o % fc);
-                for (int r = 0; r < rcnt; ++r)
-                    fb[(size_t)(jb.row0 + r0 + r) * (2 * rad::kCtFbFf) + col] = ct_bf(ct_f2bf(acc[r]));
             }
-        }
-    } else {
-        const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
-        const uint16_t* WS = (const uint16_t*)(uintptr_t)jb.gus;
-        for (int r0 = 0; r0 < nr; r0 += kRowTile) {
-            const int rcnt = (nr - r0 < kRowTile) ? (nr - r0) : kRowTile;
-            int tk_t[kRowTile];
+        } else {
+            const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
+            const uint16_t* WS = (const uint16_t*)(uintptr_t)jb.gus;
+            for (int r0 = 0; r0 < nr; r0 += kRowTile) {
+                const int rcnt = (nr - r0 < kRowTile) ? (nr - r0) : kRowTile;
+                int tk_t[kRowTile];
 #pragma unroll
-            for (int r = 0; r < kRowTile; ++r) tk_t[r] = r < rcnt ? s_tok[r0 + r] : 0;
-            for (int o = tid; o < 2 * fc; o += nt) {
-                float acc[kRowTile] = { 0.f, 0.f, 0.f, 0.f };
-                for (int b = 0; b < nb; ++b) {
-                    int id[kRowTile] = { 0, 0, 0, 0 };
-                    for (int c = 0; c < 8; ++c) {
-                        const uint4 w16 = *(const uint4*)(W + (size_t)o * n_embd + b * 128 + c * 16);
+                for (int r = 0; r < kRowTile; ++r) tk_t[r] = r < rcnt ? s_tok[r0 + r] : 0;
+                for (int o = tid; o < 2 * fc; o += nt) {
+                    float acc[kRowTile] = { 0.f, 0.f, 0.f, 0.f };
+                    for (int b = 0; b < nb; ++b) {
+                        int id[kRowTile] = { 0, 0, 0, 0 };
+                        for (int c = 0; c < 8; ++c) {
+                            const uint4 w16 = *(const uint4*)(W + (size_t)o * n_embd + b * 128 + c * 16);
+#pragma unroll
+                            for (int r = 0; r < kRowTile; ++r)
+                                if (r < rcnt)
+                                    id[r] += ct_dot16(*(const uint4*)(box->aq + (size_t)tk_t[r] * n_embd + b * 128 + c * 16), w16);
+                        }
+                        const float ws = ct_bf(WS[(size_t)o * nb + b]);
 #pragma unroll
                         for (int r = 0; r < kRowTile; ++r)
-                            if (r < rcnt)
-                                id[r] += ct_dot16(*(const uint4*)(box->aq + (size_t)tk_t[r] * n_embd + b * 128 + c * 16), w16);
+                            if (r < rcnt) acc[r] += (float)id[r] * (s_as[(r0 + r) * kFbNbE + (b >> ash)] * ws);
                     }
-                    const float ws = ct_bf(WS[(size_t)o * nb + b]);
-#pragma unroll
-                    for (int r = 0; r < kRowTile; ++r)
-                        if (r < rcnt) acc[r] += (float)id[r] * (s_as[(r0 + r) * kFbNbE + (b >> ash)] * ws);
+                    const int col = (o / fc) * wmax + (o % fc);
+                    for (int r = 0; r < rcnt; ++r)
+                        fb[(size_t)(row0 + r0 + r) * (2 * rad::kCtFbFf) + col] = ct_bf(ct_f2bf(acc[r]));
                 }
-                const int col = (o / fc) * wmax + (o % fc);
-                for (int r = 0; r < rcnt; ++r)
-                    fb[(size_t)(jb.row0 + r0 + r) * (2 * rad::kCtFbFf) + col] = ct_bf(ct_f2bf(acc[r]));
             }
         }
-    }
-    __syncthreads();
-    /* silu x up (+ optional swiglu_step/clamped limit), rotation and quantiser in-place in `fb`
-     * (disjoint from `up` since b0 + 128 <= fc <= wmax), one thread a (row, 128-block). */
-    const float lim = box->swiglu_limit;
-    const bool step_clip = box->swiglu_step != 0 && lim > 0.f;
-    for (int p = tid; p < nr * nbk; p += nt) {
-        const int r = p / nbk, b0 = (p % nbk) * 128;
-        float* g = fb + (size_t)(jb.row0 + r) * (2 * rad::kCtFbFf);
-        float* v = g + b0;
-        for (int i = 0; i < 128; ++i) {
-            const float gt = g[b0 + i], up = g[wmax + b0 + i];
-            float gv = gt / (1.0f + __expf(-gt));
-            float uv = up;
-            if (step_clip) {
-                gv = fminf(gv, lim);
-                uv = fminf(fmaxf(uv, -lim), lim);
-            } else if (lim > 0.f) {
-                const float gc = fminf(gt, lim);
-                gv = gc / (1.0f + __expf(-gc));
-                uv = fminf(fmaxf(uv, -lim), lim);
+        __syncthreads();
+        /* silu x up (+ optional swiglu_step/clamped limit), rotation and quantiser in-place in `fb`
+         * (disjoint from `up` since b0 + 128 <= fc <= wmax), one thread a (row, 128-block). */
+        const float lim = box->swiglu_limit;
+        const bool step_clip = box->swiglu_step != 0 && lim > 0.f;
+        for (int p = tid; p < nr * nbk; p += nt) {
+            const int r = p / nbk, b0 = (p % nbk) * 128;
+            float* g = fb + (size_t)(row0 + r) * (2 * rad::kCtFbFf);
+            float* v = g + b0;
+            for (int i = 0; i < 128; ++i) {
+                const float gt = g[b0 + i], up = g[wmax + b0 + i];
+                float gv = gt / (1.0f + __expf(-gt));
+                float uv = up;
+                if (step_clip) {
+                    gv = fminf(gv, lim);
+                    uv = fminf(fmaxf(uv, -lim), lim);
+                } else if (lim > 0.f) {
+                    const float gc = fminf(gt, lim);
+                    gv = gc / (1.0f + __expf(-gc));
+                    uv = fminf(fmaxf(uv, -lim), lim);
+                }
+                v[i] = ct_bf(ct_f2bf(gv * uv));
             }
-            v[i] = ct_bf(ct_f2bf(gv * uv));
+            for (int h = 1; h < 128; h <<= 1)
+                for (int i = 0; i < 128; i += 2 * h)
+                    for (int j = i; j < i + h; ++j) { const float x = v[j], y = v[j + h]; v[j] = x + y; v[j + h] = x - y; }
+            float amax = 0.f;
+            for (int i = 0; i < 128; ++i) amax = fmaxf(amax, fabsf(v[i]));
+            const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
+            for (int i = 0; i < 128; ++i) {
+                const float c = fminf(fmaxf(v[i] * inv, -127.f), 127.f);
+                s_q[r * rad::kCtFbFf + b0 + i] = (int8_t)__float2int_rn(c);
+            }
+            s_qs[r * kFbNbF + b0 / 128] = sc;
         }
-        for (int h = 1; h < 128; h <<= 1)
-            for (int i = 0; i < 128; i += 2 * h)
-                for (int j = i; j < i + h; ++j) { const float x = v[j], y = v[j + h]; v[j] = x + y; v[j + h] = x - y; }
-        float amax = 0.f;
-        for (int i = 0; i < 128; ++i) amax = fmaxf(amax, fabsf(v[i]));
-        const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
-        for (int i = 0; i < 128; ++i) {
-            const float c = fminf(fmaxf(v[i] * inv, -127.f), 127.f);
-            s_q[r * rad::kCtFbFf + b0 + i] = (int8_t)__float2int_rn(c);
-        }
-        s_qs[r * kFbNbF + b0 / 128] = sc;
-    }
-    __syncthreads();
-    if (fmt == rad::kCtFmtW4nl64) {
-        const uint8_t* D = (const uint8_t*)(uintptr_t)jb.dn;
-        const uint8_t* DS = (const uint8_t*)(uintptr_t)jb.dns;
-        const int n_s64 = fc / 64;
-        for (int r0 = 0; r0 < nr; r0 += kRowTile) {
-            const int rcnt = (nr - r0 < kRowTile) ? (nr - r0) : kRowTile;
-            for (int o = tid; o < n_embd; o += nt) {
-                float acc[kRowTile] = { 0.f, 0.f, 0.f, 0.f };
-                for (int b = 0; b < nbk; ++b) {
-                    int id0[kRowTile] = { 0, 0, 0, 0 };
-                    int id1[kRowTile] = { 0, 0, 0, 0 };
-                    const uint32_t* w32 = (const uint32_t*)(D + (size_t)o * (fc / 2) + b * 64);
-                    for (int g = 0; g < 8; ++g) {
-                        const uint32_t d0 = w32[g], d1 = w32[8 + g];
+        __syncthreads();
+        if (fmt == rad::kCtFmtW4nl64) {
+            const uint8_t* D = (const uint8_t*)(uintptr_t)jb.dn;
+            const uint8_t* DS = (const uint8_t*)(uintptr_t)jb.dns;
+            const int n_s64 = fc / 64;
+            for (int r0 = 0; r0 < nr; r0 += kRowTile) {
+                const int rcnt = (nr - r0 < kRowTile) ? (nr - r0) : kRowTile;
+                for (int o = tid; o < n_embd; o += nt) {
+                    float acc[kRowTile] = { 0.f, 0.f, 0.f, 0.f };
+                    for (int b = 0; b < nbk; ++b) {
+                        int id0[kRowTile] = { 0, 0, 0, 0 };
+                        int id1[kRowTile] = { 0, 0, 0, 0 };
+                        const uint32_t* w32 = (const uint32_t*)(D + (size_t)o * (fc / 2) + b * 64);
+                        for (int g = 0; g < 8; ++g) {
+                            const uint32_t d0 = w32[g], d1 = w32[8 + g];
+#pragma unroll
+                            for (int r = 0; r < kRowTile; ++r)
+                                if (r < rcnt) {
+                                    const int8_t* qr = s_q + (r0 + r) * rad::kCtFbFf + b * 128;
+                                    id0[r] += ct_dot8_w4nl(qr + g * 8, d0);
+                                    id1[r] += ct_dot8_w4nl(qr + 64 + g * 8, d1);
+                                }
+                        }
+                        const float ws0 = ct_e4m3_to_f32(DS[(size_t)o * n_s64 + 2 * b + 0]) * kW4nlUnit;
+                        const float ws1 = ct_e4m3_to_f32(DS[(size_t)o * n_s64 + 2 * b + 1]) * kW4nlUnit;
 #pragma unroll
                         for (int r = 0; r < kRowTile; ++r)
                             if (r < rcnt) {
-                                const int8_t* qr = s_q + (r0 + r) * rad::kCtFbFf + b * 128;
-                                id0[r] += ct_dot8_w4nl(qr + g * 8, d0);
-                                id1[r] += ct_dot8_w4nl(qr + 64 + g * 8, d1);
+                                const float qs_r = s_qs[(r0 + r) * kFbNbF + b];
+                                acc[r] += (float)id0[r] * (qs_r * ws0) + (float)id1[r] * (qs_r * ws1);
                             }
                     }
-                    const float ws0 = ct_e4m3_to_f32(DS[(size_t)o * n_s64 + 2 * b + 0]) * kW4nlUnit;
-                    const float ws1 = ct_e4m3_to_f32(DS[(size_t)o * n_s64 + 2 * b + 1]) * kW4nlUnit;
-#pragma unroll
-                    for (int r = 0; r < kRowTile; ++r)
-                        if (r < rcnt) {
-                            const float qs_r = s_qs[(r0 + r) * kFbNbF + b];
-                            acc[r] += (float)id0[r] * (qs_r * ws0) + (float)id1[r] * (qs_r * ws1);
-                        }
+                    for (int r = 0; r < rcnt; ++r) edn[(size_t)(row0 + r0 + r) * n_embd + o] = ct_f2bf(acc[r]);
                 }
-                for (int r = 0; r < rcnt; ++r) edn[(size_t)(jb.row0 + r0 + r) * n_embd + o] = ct_f2bf(acc[r]);
             }
-        }
-    } else {
-        const int8_t* D = (const int8_t*)(uintptr_t)jb.dn;
-        const uint16_t* DS = (const uint16_t*)(uintptr_t)jb.dns;
-        for (int r0 = 0; r0 < nr; r0 += kRowTile) {
-            const int rcnt = (nr - r0 < kRowTile) ? (nr - r0) : kRowTile;
-            for (int o = tid; o < n_embd; o += nt) {
-                float acc[kRowTile] = { 0.f, 0.f, 0.f, 0.f };
-                for (int b = 0; b < nbk; ++b) {
-                    int id[kRowTile] = { 0, 0, 0, 0 };
-                    for (int c = 0; c < 8; ++c) {
-                        const uint4 w16 = *(const uint4*)(D + (size_t)o * fc + b * 128 + c * 16);
+        } else {
+            const int8_t* D = (const int8_t*)(uintptr_t)jb.dn;
+            const uint16_t* DS = (const uint16_t*)(uintptr_t)jb.dns;
+            for (int r0 = 0; r0 < nr; r0 += kRowTile) {
+                const int rcnt = (nr - r0 < kRowTile) ? (nr - r0) : kRowTile;
+                for (int o = tid; o < n_embd; o += nt) {
+                    float acc[kRowTile] = { 0.f, 0.f, 0.f, 0.f };
+                    for (int b = 0; b < nbk; ++b) {
+                        int id[kRowTile] = { 0, 0, 0, 0 };
+                        for (int c = 0; c < 8; ++c) {
+                            const uint4 w16 = *(const uint4*)(D + (size_t)o * fc + b * 128 + c * 16);
+#pragma unroll
+                            for (int r = 0; r < kRowTile; ++r)
+                                if (r < rcnt) id[r] += ct_dot16(*(const uint4*)(s_q + (r0 + r) * rad::kCtFbFf + b * 128 + c * 16), w16);
+                        }
+                        const float ws = ct_bf(DS[(size_t)o * nbk + b]);
 #pragma unroll
                         for (int r = 0; r < kRowTile; ++r)
-                            if (r < rcnt) id[r] += ct_dot16(*(const uint4*)(s_q + (r0 + r) * rad::kCtFbFf + b * 128 + c * 16), w16);
+                            if (r < rcnt) acc[r] += (float)id[r] * (s_qs[(r0 + r) * kFbNbF + b] * ws);
                     }
-                    const float ws = ct_bf(DS[(size_t)o * nbk + b]);
-#pragma unroll
-                    for (int r = 0; r < kRowTile; ++r)
-                        if (r < rcnt) acc[r] += (float)id[r] * (s_qs[(r0 + r) * kFbNbF + b] * ws);
+                    for (int r = 0; r < rcnt; ++r) edn[(size_t)(row0 + r0 + r) * n_embd + o] = ct_f2bf(acc[r]);
                 }
-                for (int r = 0; r < rcnt; ++r) edn[(size_t)(jb.row0 + r0 + r) * n_embd + o] = ct_f2bf(acc[r]);
             }
         }
+        __syncthreads();
     }
-    __syncthreads();
 }
 
-constexpr int kFbLds = rad::kCtMaxRows * rad::kCtFbFf +
-                       4 * rad::kCtMaxRows * (rad::kCtFbEmbd / 128 + rad::kCtFbFf / 128 + 1);
+constexpr int kFbLds = kFbMaxRows * rad::kCtFbFf +
+                       4 * kFbMaxRows * (rad::kCtFbEmbd / 128 + rad::kCtFbFf / 128 + 1);
 
 __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, const uint32_t* done,
                                                           const uint16_t* plane, uint16_t* edn,

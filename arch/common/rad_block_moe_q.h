@@ -2142,10 +2142,14 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
     const bool rfused = op_router_fused && rows <= router_fused_rows;
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
-    const bool sh_router = shared && T <= sh_router_rows && c.sigmoid_router && !sfused &&
+    const bool sh_router = shared && T <= sh_router_rows && c.sigmoid_router &&
                            !(glm_router.masked() && vl_mask_);
     if (sfused) {
         glm_router.project(c_, r0, rows, r0);
+        if (sh_router) {
+            shared_up(c_, T, r0, rows, sigmoid_scatter_gate);
+            if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
+        }
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
                     RAD_W(glm_router.correction), brow_slice(w.ids, r0, rows, k),
                     brow_slice(w.ew, r0, rows, k), brows(w.sorted, rows * k),
@@ -2228,7 +2232,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     (void)rad_expert_prefetch_step(c_, layer);
     /* The CPU tail: host-pool experts leave the GEMMs' runs and are computed on the CPU. */
     bool ct_posted = false;
-    if (ct_ok && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
+    if (ct_ok && rows <= 256 && rows * k <= 2048 && !op_pgu && rad_cpu_tail_on(c_)) {
         RadCpuTail d{};
         d.layer = layer;
         d.r0 = r0; d.rows = rows; d.top_k = k; d.n_reg = n_reg;
@@ -2489,17 +2493,17 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) 
 }
 
 inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter) const {
-    /* Read RADIANCE_CPU_TAIL_PREFILL_MAX (default 64, clamped [0, 512]) without including
-     * core/runtime/cputail.h. Medium tails step in 16-row slices so they hit CPU-TAIL. */
+    /* Read RADIANCE_CPU_TAIL_PREFILL_MAX (default 256, clamped [0, 2048]) without including
+     * core/runtime/cputail.h. Medium tails step in ct_cap-row slices so they hit CPU-TAIL. */
     static const int64_t ct_prefill_max = []() -> int64_t {
         const char* s = std::getenv("RADIANCE_CPU_TAIL_PREFILL_MAX");
-        if (!s || !*s) return 64;
+        if (!s || !*s) return 256;
         char* end = nullptr;
         const long long n = std::strtoll(s, &end, 10);
         if (end == s || n < 0) return 0;
-        return n > 512 ? 512 : n;
+        return n > 2048 ? 2048 : n;
     }();
-    const int64_t ct_cap = c.top_k > 0 ? std::min<int64_t>(16, 256 / c.top_k) : 16;
+    const int64_t ct_cap = c.top_k > 0 ? std::min<int64_t>(256, 2048 / c.top_k) : 256;
     const bool ct_chunk = ct_ok && !op_pgu && !split_tok && ct_cap > 0 &&
                           T > ct_cap && T <= ct_prefill_max && rad_cpu_tail_on(c_);
     const int64_t stride = ct_chunk ? std::min<int64_t>(c.rows, ct_cap) : c.rows;

@@ -1110,7 +1110,9 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     /* Fold what the draft head did on this text into the next text's starting estimate, once:
      * marking it unstarted makes a second close add nothing. */
     if (draft_.adaptive()) {
-        draft_.adapt_retire(s.adapt);
+        const int64_t ctx_len =
+            s.req ? (int64_t)(s.req->prompt.size() + s.req->output.size()) : 0;
+        draft_.adapt_retire_ctx(s.adapt, ctx_len);
         s.adapt.depth = 0;
     }
 
@@ -2630,6 +2632,7 @@ bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
 /* ------------------------------------------------------------------ the step */
 const RadBatch* Scheduler::step(int* status) {
     if (status) *status = RAD_OK;
+    const auto plan_start = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mu_);
     /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
     draft_cycle();
@@ -3438,7 +3441,10 @@ const RadBatch* Scheduler::step(int* status) {
         lost_restore = true;
     }
 
-    step_start_ = std::chrono::steady_clock::now();
+    /* Start the step clock from entry to step() so any synchronous KV-loan reclaim inside
+     * kv_->ensure_from() (which drains in-flight GPU work from earlier non-waiting steps) is
+     * charged to step_ns instead of disappearing into PH_PLAN. */
+    step_start_ = plan_start;
     BatchBuilder::BuildFault fault;
     const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_, &fault);
     if (!b) {
