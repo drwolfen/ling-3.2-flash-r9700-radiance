@@ -430,20 +430,22 @@ TEST(bf16_and_four_bit_containers_keep_their_graphs) {
     /* Hash pins reflect Step 2A LayerFold + ar_rmsnorm fusion + shared_one_external +
      * mw.ecnt RAD_BUF_PERSIST + world=2 decode decl_prefetch beside all-reduce +
      * native BF16 glm_router.weight with w_dtype="bf16" when stored BF16 +
-     * Subtask 2B router_fuse = 1 (router_sigmoid_group_topk_scatter). */
+     * Subtask 2B router_fuse = 1 (router_sigmoid_group_topk_scatter) +
+     * v3.4.0 mw.sgate RAD_BUF_PERSIST + GlmMtp op_copy removal + RADIANCE_MTP_EH_SHARD=1 +
+     * L72 d.moe AR+RMSNorm fold into mt.op_norm. */
     const Case cases[] = {
-        { false, false, 1, 0, (uint64_t)-3241453106829319587LL },
-        { false, false, 2, 0, 1601027701512421826ull },
-        { false, false, 2, 1, 8387737589720116430ull },
-        { false, true,  1, 0, 6987559033317645570ull },
-        { false, true,  2, 0, (uint64_t)-7682837217590878146LL },
-        { false, true,  2, 1, 623695119538591762ull },
-        { true,  false, 1, 0, (uint64_t)-5500938532042879364LL },
-        { true,  false, 2, 0, 3616574500884244280ull },
-        { true,  false, 2, 1, (uint64_t)-6594429512655336990LL },
-        { true,  true,  1, 0, 6152714048660005515ull },
-        { true,  true,  2, 0, (uint64_t)-4198052521775857588LL },
-        { true,  true,  2, 1, (uint64_t)-115854647967578896LL },
+        { false, false, 1, 0, (uint64_t)-6193943408519060258LL },
+        { false, false, 2, 0, 2789344251063963511ull },
+        { false, false, 2, 1, 5506492852536175183ull },
+        { false, true,  1, 0, 742338659840118129ull },
+        { false, true,  2, 0, (uint64_t)-1854644955002823645LL },
+        { false, true,  2, 1, 7302306357293521431ull },
+        { true,  false, 1, 0, (uint64_t)-1005322347240264023LL },
+        { true,  false, 2, 0, (uint64_t)-7132743354198156291LL },
+        { true,  false, 2, 1, (uint64_t)-2801349058287543505LL },
+        { true,  true,  1, 0, (uint64_t)-2008256228636228536LL },
+        { true,  true,  2, 0, 1921112994668030724ull },
+        { true,  true,  2, 1, 2818824376214224304ull },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();

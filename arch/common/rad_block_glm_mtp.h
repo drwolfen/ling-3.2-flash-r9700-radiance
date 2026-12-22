@@ -25,6 +25,9 @@
 #define RAD_BLOCK_GLM_MTP_H
 #include "rad_glm_tp.h"
 #include "rad_block_vit.h"
+#include "rad_linear.h"
+#include <cstdlib>
+#include <cstring>
 
 namespace rad {
 namespace arch {
@@ -42,11 +45,13 @@ struct GlmMtp {
     Names nm{ "mtp" };
     Geom g{};
     Wire w{};
-    rad_buf x = 0, hidden = 0, embedding = 0, concat = 0, out = 0;
+    bool eh_shard = false;
+    rad_buf x = 0, hidden = 0, embedding = 0, concat = 0;
     rad_weight en = 0, hn = 0, eh = 0, norm = 0;
-    rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0;
+    rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0,
+           op_eh_ar = 0;
     rad_op op_residual = 0, op_select = 0, op_back = 0;
-    rad_op op_norm = 0, op_copy = 0, op_head = 0;
+    rad_op op_add = 0, op_head_arn = 0, op_norm = 0, op_head = 0;
     MediaRows mrows{};
 
     /* The buffers, the weights, and the ops up to the layer's input. `media`: the encoder's rows
@@ -59,11 +64,14 @@ struct GlmMtp {
         if (!b || !w.final_hidden || !w.logits || !w.token || !w.head || g.max_spec < 1)
             return RAD_E_INVAL;
         const int64_t E = width;
+        const char* eh_env = std::getenv("RADIANCE_MTP_EH_SHARD");
+        const bool eh_want = !eh_env || !*eh_env || std::strcmp(eh_env, "0") != 0;
+        eh_shard = eh_want && g.world == 2 && (E % 2) == 0;
+        const int64_t K = eh_shard ? E : 2 * E;
         x = decl_b(b, nm.f("x"), RAD_BF16, { g.max_tok, E });
         hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { g.max_tok, E }, RAD_BUF_PERSIST);
         embedding = decl_b(b, nm.f("embedding"), RAD_BF16, { g.max_tok, E });
-        concat = decl_b(b, nm.f("concat"), RAD_BF16, { g.max_tok, 2 * E });
-        out = decl_b(b, nm.f("final"), RAD_BF16, { g.max_tok, E });
+        concat = decl_b(b, nm.f("concat"), RAD_BF16, { g.max_tok, K });
         const char* pre = prefix;
         auto gain = [&](const char* n, const char* src) {
             const char* name = nm.f("%s", n);
@@ -75,9 +83,9 @@ struct GlmMtp {
         hn = gain("hnorm.weight", "hnorm.weight");
         norm = gain("output_norm.weight", norm_src);
         RAD_ARCH_TRY(map_copy(b, nm.f("eh_proj.weight"), nm.ckpt("%s.eh_proj.weight", pre)));
-        eh = decl_w(b, nm.f("eh_proj.weight"), RAD_BF16, { E, 2 * E }, RAD_ACCESS_PER_TOKEN,
-                    RAD_SHARD_NONE, grp_layer(layer));
-        if (!x || !hidden || !embedding || !concat || !out || !en || !hn || !norm || !eh)
+        eh = decl_w(b, nm.f("eh_proj.weight"), RAD_BF16, { E, K }, RAD_ACCESS_PER_TOKEN,
+                    eh_shard ? RAD_SHARD_COL : RAD_SHARD_NONE, grp_layer(layer));
+        if (!x || !hidden || !embedding || !concat || !en || !hn || !norm || !eh)
             return RAD_E_INVAL;
         op_prev = rw(b,
                      RAD_OP(b, "gather_rows",
@@ -99,10 +107,12 @@ struct GlmMtp {
         op_eh = rw(b,
                    RAD_OP(b, "gemm_nt",
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", E),
-                                     RAD_INT("K", 2 * E), RAD_STR("dtype", "bf16")),
+                                     RAD_INT("K", K), RAD_STR("dtype", "bf16")),
                           RAD_WEIGHTS(eh)),
                    { concat }, { x });
-        return op_prev && op_embed && op_en && op_hn && op_eh && (g.world == 1 || op_embed_ar)
+        if (eh_shard) op_eh_ar = GlmTp::reduce(b, g, x, true);
+        return op_prev && op_embed && op_en && op_hn && op_eh && (g.world == 1 || op_embed_ar) &&
+                       (!eh_shard || op_eh_ar)
                    ? RAD_OK
                    : RAD_E_INVAL;
     }
@@ -125,11 +135,31 @@ struct GlmMtp {
         op_back = cast(b, hidden, x);
         return op_residual && op_select && op_back ? RAD_OK : RAD_E_INVAL;
     }
-    /* After the layer: the head's norm, its output kept as the next round's hidden, the logits,
-     * and the drafter's declaration. */
-    int declare_head(RadBuilder* b) {
-        op_norm = rmsnorm(b, norm, x, out);
-        op_copy = cast(b, out, hidden);
+    /* After the layer: optionally fold the draft MoE's all-reduce + residual add into the head's
+     * norm (`ar_rmsnorm`), write straight to persistent `hidden` (next round's `h`), run logits,
+     * and declare the drafter. No `out -> hidden` copy is needed. */
+    int declare_head(RadBuilder* b, rad_buf delta = 0, bool fold_ar = false) {
+        if (fold_ar && delta) {
+            op_add = rw(b,
+                        RAD_OP(b, "add",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", width),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_NOWEIGHTS),
+                        { x, delta }, { x });
+            if (!op_add) return RAD_E_INVAL;
+            if (g.world == 2) {
+                op_head_arn = rw(b,
+                                 RAD_OP(b, "ar_rmsnorm",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                                   RAD_INT("n", width), RAD_F64("eps", g.eps),
+                                                   RAD_INT("world_size", g.world),
+                                                   RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
+                                        RAD_WEIGHTS(norm)),
+                                 { delta, x }, { delta, x, hidden });
+                if (!op_head_arn) return RAD_E_INVAL;
+            }
+        }
+        op_norm = rmsnorm(b, norm, x, hidden);
         op_head = rw(b,
                      RAD_OP(b, "logits_gemm",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
@@ -137,7 +167,7 @@ struct GlmMtp {
                                        RAD_STR("dtype", "bf16")),
                             RAD_WEIGHTS(w.head)),
                      { hidden }, { w.logits });
-        if (!op_norm || !op_copy || !op_head) return RAD_E_INVAL;
+        if (!op_norm || !op_head) return RAD_E_INVAL;
         RadDrafterDecl dd{};
         dd.name = "mtp";
         dd.kind = RAD_DRAFT_SERIAL;
@@ -160,23 +190,38 @@ struct GlmMtp {
                     brows(embedding, T));
         mrows.step(c, batch, embedding, T);
         if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * width, brows(embedding, T), RAD_NONE);
-        RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, width, T));
-        RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, width, width, T));
-        RAD_ISSUE_N(c, op_eh, T, brows(concat, T), RAD_W(eh), brows(x, T));
+        if (eh_shard) {
+            if (g.rank == 0)
+                RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), brows(concat, T));
+            else
+                RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), brows(concat, T));
+            RAD_ISSUE_N(c, op_eh, T, brows(concat, T), RAD_W(eh), brows(x, T));
+            RAD_ISSUE_N(c, op_eh_ar, T * width, brows(x, T), RAD_NONE);
+        } else {
+            RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, width, T));
+            RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, width, width, T));
+            RAD_ISSUE_N(c, op_eh, T, brows(concat, T), RAD_W(eh), brows(x, T));
+        }
     }
     void step_join(RadCtx* c, const RadBatch* batch, rad_buf y) const {
         const int64_t T = batch->n_tok, L = head_rows(batch);
         RAD_ISSUE_N(c, op_residual, T, brows(x, T), brows(y, T), brows(x, T));
-        if (batch->draft_pass < 0) {
+        if (batch->draft_pass < 0 && L < T) {
             RAD_ISSUE_N(c, op_select, L, RAD_B(x), praw(batch->draft_out_ids, RAD_I32, L),
                         brows(hidden, L));
             RAD_ISSUE_N(c, op_back, L, brows(hidden, L), brows(x, L));
         }
     }
-    void step_head(RadCtx* c, const RadBatch* batch) const {
+    void step_head(RadCtx* c, const RadBatch* batch, rad_buf delta = 0) const {
         const int64_t L = head_rows(batch);
-        RAD_ISSUE_N(c, op_norm, L, brows(x, L), RAD_W(norm), brows(out, L));
-        RAD_ISSUE_N(c, op_copy, L, brows(out, L), brows(hidden, L));
+        if (op_head_arn && delta && ar_wire_is_exact(g, L)) {
+            RAD_ISSUE_N(c, op_head_arn, L, brows(delta, L), brows(x, L), RAD_W(norm),
+                        brows(hidden, L));
+        } else {
+            if (op_add && delta)
+                RAD_ISSUE_N(c, op_add, L, brows(x, L), brows(delta, L), brows(x, L));
+            RAD_ISSUE_N(c, op_norm, L, brows(x, L), RAD_W(norm), brows(hidden, L));
+        }
         RAD_ISSUE_N(c, op_head, L, brows(hidden, L), RAD_W(w.head), brows(w.logits, L));
     }
 

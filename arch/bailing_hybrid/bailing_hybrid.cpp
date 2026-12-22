@@ -895,8 +895,10 @@ struct Model {
     MoeQ::Wire mw{};
     rad_weight token = 0, head = 0, final_gain = 0;
     rad_op embed = 0, embed_ar = 0, norm = 0, gather = 0, head_op = 0, op_shared_one = 0;
+    int64_t shared_one_filled = 0;
     /* The draft head and its layer, declared only when the deployment speculates. */
     bool have_mtp = false;
+    bool mtp_fold_moe = false;
     GlmMtp mtp{};
     Layer draft{};
     /* Transient device tuple array + pinned host ring for tiled prefill (max_tok > 8192). */
@@ -1157,7 +1159,7 @@ static int moe_buffers(RadBuilder* b, Model& m, const MoeQ::Config& mc, int64_t 
         else
             RAD_ARCH_TRY(mw.sff.declare_qs(b, nm, g, "shared_ff", mc.n_ff_shared));
         mw.sout = bf("shared_out", { T, E });
-        mw.sgate = bf("shared_one", { T, 1 });
+        mw.sgate = decl_b(b, nm.f("shared_one"), RAD_BF16, { T, 1 }, RAD_BUF_PERSIST);
     }
     return RAD_OK;
 }
@@ -1480,6 +1482,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.embed_ar = GlmTp::reduce(b, g, m.x, true);
 
+    const char* shexp_ov_env = std::getenv("RADIANCE_LING_SHEXP_OVERLAP");
+    const bool shexp_overlap =
+        !shexp_ov_env || !*shexp_ov_env || std::strcmp(shexp_ov_env, "0") != 0;
     m.layers.resize((size_t)s.n_layer);
     for (int l = 0; l < (int)s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
@@ -1527,6 +1532,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.mw, msrc[(size_t)l], m.fold_ar, f.mlp_add,
                                          f.mlp_ar_in, f.mlp_ar_out));
+            if (shexp_overlap) {
+                lay.moe.sh_router_rows = 16;
+                lay.moe.sh_down_first_lo = 1;
+                lay.moe.sh_down_first_hi = 16;
+            }
         }
     }
     for (int l = 0; l + 1 < (int)s.n_layer; ++l) {
@@ -1606,8 +1616,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(mt.declare_join(b, m.y));
         auto mw = m.mw;
         mw.x = mt.x;
-        RAD_ARCH_TRY(d.moe.declare(b, nm, g, l, mw, msrc[(size_t)l]));
-        RAD_ARCH_TRY(mt.declare_head(b));
+        m.mtp_fold_moe = m.fold_ar && g.world == 2 && rad_op_declared(b, "ar_rmsnorm") != 0;
+        if (m.mtp_fold_moe) d.moe.ar_out_take = kArOutExact;
+        RAD_ARCH_TRY(d.moe.declare(b, nm, g, l, mw, msrc[(size_t)l], false, !m.mtp_fold_moe,
+                                   kArNone, m.mtp_fold_moe));
+        if (shexp_overlap) {
+            d.moe.sh_router_rows = 16;
+            d.moe.sh_down_first_lo = 1;
+            d.moe.sh_down_first_hi = 16;
+        }
+        RAD_ARCH_TRY(mt.declare_head(b, m.mtp_fold_moe ? m.act.x : 0, m.mtp_fold_moe));
         m.have_mtp = true;
     }
     rad_note(b,
@@ -1800,9 +1818,12 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     l.attn.step(c, batch, false, false, &tp);
     m.mtp.step_join(c, batch, m.y);
     const int64_t hr = GlmMtp::head_rows(batch);
-    if (m.op_shared_one && hr > 0) RAD_ISSUE_N(c, m.op_shared_one, hr, brows(m.mw.sgate, hr));
+    if (m.op_shared_one && hr > m.shared_one_filled) {
+        RAD_ISSUE_N(c, m.op_shared_one, hr, brows(m.mw.sgate, hr));
+        m.shared_one_filled = hr;
+    }
     l.moe.step_rows(c, hr);
-    m.mtp.step_head(c, batch);
+    m.mtp.step_head(c, batch, m.mtp_fold_moe ? m.act.x : 0);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -1827,7 +1848,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.media) m.mrows.step(c, batch, m.x, T);
     if (m.embed_ar && (!m.fold_ar || !m.layers[0].norm.takes_ar(T)))
         RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.x, T), RAD_NONE);
-    if (m.op_shared_one) RAD_ISSUE_N(c, m.op_shared_one, T, brows(m.mw.sgate, T));
+    if (m.op_shared_one && T > m.shared_one_filled) {
+        RAD_ISSUE_N(c, m.op_shared_one, T, brows(m.mw.sgate, T));
+        m.shared_one_filled = T;
+    }
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const Layer& l = m.layers[i];
         l.norm.step(c, T);
@@ -1839,18 +1863,20 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.kda.step(c, batch, skip_ar, &tp);
         if (l.op_add) RAD_ISSUE_N(c, l.op_add, T, brows(m.x, T), brows(m.y, T), brows(m.x, T));
         dump(c, batch, m.x, E, (int)i, "attn");
-        if (l.dense)
+        if (l.dense) {
             l.mlp.step(c, batch);
-        else
+        } else {
             l.moe.step(c, batch);
+        }
         dump(c, batch, m.x, E, (int)i, "ffn");
     }
     RAD_ISSUE_N(c, m.norm, T, brows(m.x, T), RAD_W(m.final_gain), brows(m.final_hidden, T));
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.gather, batch->n_out, brows(m.final_hidden, T),
-                    praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.logit_input, batch->n_out));
-        RAD_ISSUE_N(c, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
-                    brows(m.logits, batch->n_out));
+                    praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.logit_input, batch->n_out));
+        RAD_ISSUE_N(c, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out),
+                    RAD_W(m.head), brows(m.logits, batch->n_out));
     }
 }
 

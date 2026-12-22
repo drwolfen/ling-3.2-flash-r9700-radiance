@@ -65,9 +65,23 @@ double DraftController::prior_at(int j) const {
     return rad_rust_draft_prior_at(rust_, j);
 }
 
+double DraftController::prior_at_ctx(int j, int64_t ctx_len) const {
+    return rad_rust_draft_prior_at_ctx(rust_, j, (size_t)std::max<int64_t>(0, ctx_len));
+}
+
+int DraftController::ctx_bucket(int64_t ctx_len) {
+    return (int)rad_rust_draft_ctx_bucket((size_t)std::max<int64_t>(0, ctx_len));
+}
+
 void DraftController::adapt_retire(const DraftAdapt& s) {
     if (rust_)
         rad_rust_draft_adapt_retire(rust_, reinterpret_cast<const RadRustDraftAdapt*>(&s));
+}
+
+void DraftController::adapt_retire_ctx(const DraftAdapt& s, int64_t ctx_len) {
+    if (rust_)
+        rad_rust_draft_adapt_retire_ctx(rust_, reinterpret_cast<const RadRustDraftAdapt*>(&s),
+                                        (size_t)std::max<int64_t>(0, ctx_len));
 }
 
 double DraftController::yield(const DraftAdapt& s, int d) const {
@@ -80,6 +94,11 @@ int DraftController::window_of(const DraftAdapt& s) const {
 
 int DraftController::window_for(DraftAdapt& s) const {
     return rad_rust_draft_window_for(rust_, reinterpret_cast<RadRustDraftAdapt*>(&s));
+}
+
+int DraftController::window_for_ctx(DraftAdapt& s, int64_t ctx_len) const {
+    return rad_rust_draft_window_for_ctx(rust_, reinterpret_cast<RadRustDraftAdapt*>(&s),
+                                         (size_t)std::max<int64_t>(0, ctx_len));
 }
 
 int DraftController::adapt_observe(DraftAdapt& s, int drafted, int accepted) const {

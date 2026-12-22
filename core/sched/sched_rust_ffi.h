@@ -62,6 +62,8 @@ int64_t                 rad_rust_draft_probe_cycles(const RadRustDraftController
 int64_t                 rad_rust_draft_zero_moves(const RadRustDraftController* dc);
 int32_t                 rad_rust_draft_window_for(const RadRustDraftController* dc,
                                                   RadRustDraftAdapt* s);
+int32_t                 rad_rust_draft_window_for_ctx(const RadRustDraftController* dc,
+                                                      RadRustDraftAdapt* s, size_t ctx_len);
 int32_t                 rad_rust_draft_window_of(const RadRustDraftController* dc,
                                                  const RadRustDraftAdapt* s);
 int32_t                 rad_rust_draft_adapt_observe(const RadRustDraftController* dc,
@@ -70,6 +72,12 @@ int32_t                 rad_rust_draft_adapt_observe(const RadRustDraftControlle
 void                    rad_rust_draft_adapt_retire(RadRustDraftController* dc,
                                                     const RadRustDraftAdapt* s);
 double                  rad_rust_draft_prior_at(const RadRustDraftController* dc, int32_t j);
+size_t                  rad_rust_draft_ctx_bucket(size_t ctx_len);
+double                  rad_rust_draft_prior_at_ctx(const RadRustDraftController* dc, int32_t j,
+                                                    size_t ctx_len);
+void                    rad_rust_draft_adapt_retire_ctx(RadRustDraftController* dc,
+                                                        const RadRustDraftAdapt* s,
+                                                        size_t ctx_len);
 int32_t                 rad_rust_draft_plan_step(RadRustDraftController* dc,
                                                  RadRustDraftAdapt* const* seq, int32_t n_seq,
                                                  int32_t n_rows);

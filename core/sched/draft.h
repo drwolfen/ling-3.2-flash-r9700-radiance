@@ -234,6 +234,7 @@ public:
     /* The window this sequence may draft into: min(D, its stop), starting its estimate on the
      * first ask; max_depth when the policy is off. Before any step chooses D, D is the ceiling. */
     int  window_for(DraftAdapt& s) const;
+    int  window_for_ctx(DraftAdapt& s, int64_t ctx_len) const;
     /* As window_for() but never starts an estimate; 0 if not started. For reporting. */
     int  window_of(const DraftAdapt& s) const;
     /* One verify of this sequence: `drafted` proposed, a prefix of `accepted` taken. Updates the
@@ -247,8 +248,11 @@ public:
      * reached (adapt_observe), so shallow texts pull deep positions down as much as deep ones hold
      * them up. */
     void adapt_retire(const DraftAdapt& s);
+    void adapt_retire_ctx(const DraftAdapt& s, int64_t ctx_len);
     /* The prior a sequence starting now is given at position `j`. For tests and logs. */
     double prior_at(int j) const;
+    double prior_at_ctx(int j, int64_t ctx_len) const;
+    static int ctx_bucket(int64_t ctx_len);
 
     /* D for the step being opened. `seq` holds the estimates of the `n_seq` drafting sequences
      * (started here if needed), `n_rows` all decode rows (the rest emit one token and draft

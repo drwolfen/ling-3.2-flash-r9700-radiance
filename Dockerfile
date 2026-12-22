@@ -258,6 +258,7 @@ RUN --mount=type=cache,id=radiance-cargo-registry,target=/root/.cargo/registry \
     cargo fetch --locked \
  && RUSTFLAGS="-D warnings" cargo test --offline --workspace --release --target-dir /build/rust-target \
  && bash /src/docker/llvm-check.sh /build \
+ && python3 /src/scripts/audit_cpu_isa.py --mode portable /build \
  && RAD_TEST_CPU_BUDGET_SCALE="${TEST_CPU_BUDGET_SCALE}" \
     ctest --test-dir /build -LE 'gpu|oot|parity' ${TEST_EXCLUDE:+-E "${TEST_EXCLUDE}"} \
       -j"${TEST_JOBS:-${JOBS:-$(( ($(nproc) + 1) / 2 ))}}" --output-on-failure \
@@ -337,7 +338,7 @@ ENV PATH=/opt/radiance/bin:/usr/bin:/bin \
     RADIANCE_CPU_TAIL=1 \
     RADIANCE_CPU_TAIL_THREADS=23 \
     RADIANCE_CPU_TAIL_PF=2 \
-    RADIANCE_CPU_TAIL_PREFILL_MAX=64 \
+    RADIANCE_CPU_TAIL_PREFILL_MAX=256 \
     RADIANCE_MLA_PAGED_MR=0 \
     RADIANCE_HOST_WAIT_SPIN_US=150 \
     RADIANCE_KFD_PREFLIGHT=1 \
