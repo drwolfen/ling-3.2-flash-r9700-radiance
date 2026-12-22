@@ -255,7 +255,8 @@ ARG TEST_EXCLUDE=
 # left out until libhalo has ported the ops libr4d added after it (the test names each one).
 RUN --mount=type=cache,id=radiance-cargo-registry,target=/root/.cargo/registry \
     echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
-    RUSTFLAGS="-D warnings" cargo test --offline --workspace --release --target-dir /build/rust-target \
+    cargo fetch --locked \
+ && RUSTFLAGS="-D warnings" cargo test --offline --workspace --release --target-dir /build/rust-target \
  && bash /src/docker/llvm-check.sh /build \
  && RAD_TEST_CPU_BUDGET_SCALE="${TEST_CPU_BUDGET_SCALE}" \
     ctest --test-dir /build -LE 'gpu|oot|parity' ${TEST_EXCLUDE:+-E "${TEST_EXCLUDE}"} \
@@ -334,7 +335,10 @@ ENV PATH=/opt/radiance/bin:/usr/bin:/bin \
     RADIANCE_PLE_NUMA_THP=1 \
     RADIANCE_DUAL_NUMA_POOL=1 \
     RADIANCE_CPU_TAIL=1 \
-    RADIANCE_CPU_TAIL_THREADS=22 \
+    RADIANCE_CPU_TAIL_THREADS=23 \
+    RADIANCE_CPU_TAIL_PF=2 \
+    RADIANCE_CPU_TAIL_PREFILL_MAX=64 \
+    RADIANCE_MLA_PAGED_MR=0 \
     RADIANCE_HOST_WAIT_SPIN_US=150 \
     RADIANCE_KFD_PREFLIGHT=1 \
     RADIANCE_DRY_GEN_ONLY=1 \

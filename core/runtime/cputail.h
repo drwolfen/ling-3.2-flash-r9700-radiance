@@ -45,6 +45,9 @@
  */
 #pragma once
 #include <cstdint>
+#if !defined(__HIP_DEVICE_COMPILE__)
+#include <cstdlib>
+#endif
 
 namespace rad {
 
@@ -151,6 +154,19 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
 }
 
 #undef RAD_CT_HD
+
+#if !defined(__HIP_DEVICE_COMPILE__)
+/* Maximum pass rows eligible for medium-tail CPU-TAIL chunked MoE execution
+ * (RADIANCE_CPU_TAIL_PREFILL_MAX, default 64, clamped to [0, 512]). */
+inline int ct_prefill_max() {
+    static const int v = [] {
+        const char* s = std::getenv("RADIANCE_CPU_TAIL_PREFILL_MAX");
+        const int n = (s && *s) ? std::atoi(s) : 64;
+        return n < 0 ? 0 : (n > 512 ? 512 : n);
+    }();
+    return v;
+}
+#endif
 
 }  /* namespace rad */
 
