@@ -1048,7 +1048,10 @@ TEST(static_first_work_split_covers_every_item_exactly_once) {
             if (N < (int64_t)n_thr * 4) CHECK_EQ(ctr.load(), base);
         }
     }
-    CHECK_EQ(ct_prefill_max(), 64);
+    CHECK_EQ(ct_prefill_max(), 256);
+    CHECK_EQ(kCtMaxRows, 256);
+    CHECK_EQ(kCtMaxSlots, 2048);
+    CHECK_EQ(kCtMaxJobs, 512);
 }
 
 TEST(pool_w4nl64_multi_token_exercises_2w_and_phase_b_split) {
@@ -1346,6 +1349,176 @@ TEST(pool_w4nl64_fc384_nembd4096_avx512bw_matches_scalar_all_modes) {
             CHECK(pa_rel < 5e-4);
             CHECK(pc_rel < 1e-4);
         }
+    }
+    p.stop();
+}
+
+TEST(pool_w4nl64_fc640_nb5_multirow_and_fuse_ab_match_scalar) {
+    const int isa = ct_isa();
+    if (isa != 2 && isa != 3) SKIP("host lacks AVX-512BW");
+    static constexpr int8_t kMag[8] = { 6, 17, 29, 42, 58, 74, 95, 116 };
+    static constexpr float kUnit = 0x1p-13f * 0.18965f;
+    auto w4_val = [&](uint8_t nib) -> int {
+        const int m = kMag[nib & 7u];
+        return (nib & 8u) ? -m : m;
+    };
+    /* Ling-3.2 TP=2 down width fc=640 (nb=5, w_stride=320 B, s_stride=10 B) exercises the
+     * full-row outer prefetch fix (line b=4 + scale row), InnerPf=false, Ash1 hoisting, and
+     * dot_1w_rows_w4nl64_avx512bw<5..8> for nr=5..8, plus FUSE_AB=0 vs FUSE_AB=1 parity. */
+    const int64_t E = 4096, fc = 640;
+    const int nb_e = (int)(E / 128), nb_f = (int)(fc / 128);
+    std::vector<uint8_t> gu((size_t)(2 * fc * (E / 2))), dn((size_t)(E * (fc / 2)));
+    std::vector<uint8_t> gus((size_t)(2 * fc * (E / 64))), dns((size_t)(E * (fc / 64)));
+    for (auto& c : gu) c = (uint8_t)(rnd() & 0xFFu);
+    for (auto& c : dn) c = (uint8_t)(rnd() & 0xFFu);
+    for (auto& s : gus) s = (uint8_t)(0x24u + (rnd() % 24u));
+    for (auto& s : dns) s = (uint8_t)(0x24u + (rnd() % 24u));
+
+    std::vector<int8_t> aq_all((size_t)(8 * E));
+    for (auto& c : aq_all) c = (int8_t)((int)(rnd() % 256u) - 128);
+
+    auto ref_dot = [&](const uint8_t* w, const uint8_t* ws, int nb, const int8_t* a,
+                       const float* asc, int ash) -> float {
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            for (int h = 0; h < 2; ++h) {
+                int32_t s = 0;
+                const uint8_t* wp = w + (size_t)b * 64 + h * 32;
+                const int8_t* ap = a + (size_t)b * 128 + h * 64;
+                for (int dw = 0; dw < 8; ++dw)
+                    for (int j = 0; j < 4; ++j) {
+                        const uint8_t by = wp[dw * 4 + j];
+                        int a0 = ap[dw * 8 + j];
+                        int a1 = ap[dw * 8 + 4 + j];
+                        if (a0 == -128) a0 = -127;
+                        if (a1 == -128) a1 = -127;
+                        s += a0 * w4_val(by & 0xFu) + a1 * w4_val(by >> 4);
+                    }
+                const float wsc = rad_fp8e4m3_to_f32(ws[2 * b + h]) * kUnit;
+                acc += (float)s * (asc[b >> ash] * wsc);
+            }
+        }
+        return acc;
+    };
+
+    Pool p(7);
+    const int layer = 6;
+    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = fc;
+    p.x.layers[(size_t)layer].wmax = fc;
+    p.x.layers[(size_t)layer].fmt = kCtFmtW4nl64;
+    p.start();
+
+    uint32_t seq = 0;
+    for (int a_group : { 128, 256 }) {
+        const int nas = (int)(E / a_group);
+        const int ash = a_group == 256 ? 1 : 0;
+        std::vector<float> as_all((size_t)(8 * nas));
+        for (auto& s : as_all) s = 0.005f + 0.01f * (float)(rnd() % 1000u) / 1000.0f;
+
+        std::vector<std::vector<float>> ref_out(8, std::vector<float>((size_t)E));
+        for (int r = 0; r < 8; ++r) {
+            const int8_t* a = aq_all.data() + (size_t)r * E;
+            const float* as = as_all.data() + (size_t)r * nas;
+            std::vector<float> g((size_t)(2 * fc)), v((size_t)fc);
+            for (int64_t n = 0; n < 2 * fc; ++n)
+                g[(size_t)n] = bfr(ref_dot(gu.data() + (size_t)n * (E / 2),
+                                           gus.data() + (size_t)n * (E / 64), nb_e, a, as, ash));
+            for (int64_t i = 0; i < fc; ++i) {
+                const float gt = g[(size_t)i], up = g[(size_t)(fc + i)];
+                const float gv = std::min(gt / (1.0f + std::exp(-gt)), 10.0f);
+                const float uv = std::clamp(up, -10.0f, 10.0f);
+                v[(size_t)i] = bfr(gv * uv);
+            }
+            std::vector<int8_t> q((size_t)fc);
+            std::vector<float> qs((size_t)nb_f);
+            for (int bk = 0; bk < nb_f; ++bk) {
+                float* ptr = v.data() + bk * 128;
+                for (int h = 1; h < 128; h <<= 1)
+                    for (int i = 0; i < 128; i += 2 * h)
+                        for (int j = i; j < i + h; ++j) {
+                            const float l = ptr[j], rr = ptr[j + h];
+                            ptr[j] = l + rr;
+                            ptr[j + h] = l - rr;
+                        }
+                float amax = 0.f;
+                for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(ptr[i]));
+                const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
+                for (int i = 0; i < 128; ++i)
+                    q[(size_t)(bk * 128 + i)] =
+                        (int8_t)std::nearbyint(std::clamp(ptr[i] * inv, -127.f, 127.f));
+                qs[(size_t)bk] = sc;
+            }
+            for (int64_t n = 0; n < E; ++n)
+                ref_out[(size_t)r][(size_t)n] = bfr(ref_dot(dn.data() + (size_t)n * (fc / 2),
+                                                             dns.data() + (size_t)n * (fc / 64),
+                                                             nb_f, q.data(), qs.data(), 0));
+        }
+
+        for (int nr = 1; nr <= 8; ++nr) {
+            std::vector<uint16_t> plane_unfused((size_t)nr * E);
+            for (int fuse : { 0, 1 }) {
+                p.x.fuse_ab_mode = (fuse != 0) ? 1 : 0;
+                CtBox* b = p.box.get();
+                b->n_jobs = 1;
+                b->jobs[0] = { (uint64_t)(uintptr_t)gu.data(), (uint64_t)(uintptr_t)gus.data(),
+                               (uint64_t)(uintptr_t)dn.data(), (uint64_t)(uintptr_t)dns.data(),
+                               0, 0, nr, 0 };
+                for (int r = 0; r < nr; ++r) b->slot[r] = r;
+                b->rows = nr; b->top_k = 1; b->layer = layer;
+                b->n_embd = (int32_t)E; b->a_group = a_group; b->check = 0;
+                b->fmt = kCtFmtW4nl64; b->swiglu_step = 1; b->swiglu_limit = 10.0f;
+                std::memcpy(b->aq, aq_all.data(), (size_t)(nr * E));
+                std::memcpy(b->as, as_all.data(), (size_t)(nr * nas) * sizeof(float));
+                std::fill(p.plane.begin(), p.plane.begin() + (size_t)nr * E, (uint16_t)0xFFFF);
+                __atomic_store_n(&b->seq, ++seq, __ATOMIC_RELEASE);
+                REQUIRE(p.wait_done(seq, 5000));
+
+                double d2 = 0.0, r2 = 0.0;
+                for (int r = 0; r < nr; ++r) {
+                    for (int64_t n = 0; n < E; ++n) {
+                        const double w = ref_out[(size_t)r][(size_t)n];
+                        const double gg = rad_bf16_to_f32(p.plane[(size_t)r * E + n]);
+                        d2 += (gg - w) * (gg - w);
+                        r2 += w * w;
+                    }
+                }
+                const double rel = r2 > 0.0 ? std::sqrt(d2 / r2) : 0.0;
+                CHECK(rel < 1e-3);
+                if (fuse == 0) {
+                    std::memcpy(plane_unfused.data(), p.plane.data(), (size_t)nr * E * 2);
+                } else {
+                    CHECK(std::memcmp(plane_unfused.data(), p.plane.data(),
+                                      (size_t)nr * E * 2) == 0);
+                }
+            }
+        }
+    }
+    p.stop();
+}
+
+TEST(pool_wide_256_rows_2048_slots_matches_scalar_both_modes) {
+    if (!have_vnni()) SKIP("the host has no supported CPU-tail ISA");
+    const int64_t E = 128, fc = 128;
+    const int n_ex = 16;
+    std::vector<Expert> ex;
+    for (int e = 0; e < n_ex; ++e) ex.push_back(make_expert(fc, E));
+
+    Pool p(7);
+    const int layer = 1;
+    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = fc;
+    p.x.layers[(size_t)layer].wmax = fc;
+    p.start();
+
+    const Pass ps = make_pass(256, 8, E, 128, n_ex);
+    REQUIRE(ps.rows * ps.top_k == kCtMaxSlots);
+    uint32_t seq = 0;
+    for (int fuse : { 0, 1 }) {
+        p.x.fuse_ab_mode = (fuse != 0) ? 1 : 0;
+        double rel = 1.0;
+        run_pass(p, ps, ex, layer, ++seq, &rel);
+        std::printf("  wide 256x8 (2048 slots, %zu jobs) fuse_ab=%d: rel l2 %.3e\n",
+                    ps.jobs.size(), fuse, rel);
+        CHECK(rel < 1e-2);
     }
     p.stop();
 }

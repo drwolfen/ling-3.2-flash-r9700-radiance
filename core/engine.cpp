@@ -1184,8 +1184,20 @@ void Engine::tiering_dispatch(Rank& r, int step) {
      * histogram was observed on a warm-up boundary) so host scheduling does not scan thousands of
      * units and re-balance unchanged slabs on every decode token. */
     if (!rows.empty() || (step & 1) == 0) {
-        if ((step & 1) == 0) {
-            std::vector<Swap> swaps;
+        static const bool skip_staged = [] {
+            const char* s = std::getenv("RADIANCE_MOVER_SKIP_STAGED");
+            return !(s && *s && std::atoi(s) == 0);
+        }();
+        const RadBatch* b = r.ctx.batch();
+        const int lvl = r.ctx.level();
+        const bool has_ring = (size_t)r.index < arena_ring_off_.size() && lvl >= 0 &&
+                              (size_t)lvl < arena_ring_off_[(size_t)r.index].size() &&
+                              arena_ring_off_[(size_t)r.index][(size_t)lvl] >= 0;
+        const bool stager_active = b && b->draft_pass == 0 && r.stager.enabled() && has_ring &&
+                                   b->n_tok >= r.stager.min_rows();
+        if ((step & 1) == 0 && !(skip_staged && stager_active)) {
+            static thread_local std::vector<Swap> swaps;
+            swaps.clear();
             if (r.heat.step(&swaps) < 0) return;
             /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
             r.mover.swap_demand((int64_t)swaps.size());

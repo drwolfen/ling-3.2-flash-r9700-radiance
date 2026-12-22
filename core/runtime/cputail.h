@@ -9,8 +9,8 @@
  * two parity classes, no protected experts):
  *
  *   Ctx::ct_post first brings the layer's weight tables up to the mover's residency (a host step
- *     of a recorded pass, kTapeCtTable), since a table is otherwise refreshed only at its GEMM's
- *     issue, after the post;
+ *     of a recorded pass, kTapeCtLayerTable), since a table is otherwise refreshed only at its
+ *     GEMM's issue, after the post;
  *   ct_post (one block, after the scatter): finds every routed expert whose four table entries all
  *     point into the host pool, rewrites `sorted` and `eoff` in place so those experts' runs are
  *     empty and their rows sit past the live count (eoff[n]), and writes a mailbox in pinned host
@@ -51,10 +51,10 @@
 
 namespace rad {
 
-constexpr int kCtMaxRows  = 16;      /* tokens a pass */
-constexpr int kCtMaxSlots = 256;     /* rows * top_k */
+constexpr int kCtMaxRows  = 256;     /* tokens a pass */
+constexpr int kCtMaxSlots = 2048;    /* rows * top_k */
 constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
-constexpr int kCtMaxJobs  = 128;
+constexpr int kCtMaxJobs  = 512;
 constexpr int kCtMaxEmbd  = 4096;
 constexpr int kCtMaxFf    = 1024;    /* widest class slice of an expert on a rank */
 constexpr int kCtMaxPools = 4;
@@ -157,12 +157,12 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
 
 #if !defined(__HIP_DEVICE_COMPILE__)
 /* Maximum pass rows eligible for medium-tail CPU-TAIL chunked MoE execution
- * (RADIANCE_CPU_TAIL_PREFILL_MAX, default 64, clamped to [0, 512]). */
+ * (RADIANCE_CPU_TAIL_PREFILL_MAX, default 256, clamped to [0, 2048]). */
 inline int ct_prefill_max() {
     static const int v = [] {
         const char* s = std::getenv("RADIANCE_CPU_TAIL_PREFILL_MAX");
-        const int n = (s && *s) ? std::atoi(s) : 64;
-        return n < 0 ? 0 : (n > 512 ? 512 : n);
+        const int n = (s && *s) ? std::atoi(s) : 256;
+        return n < 0 ? 0 : (n > 2048 ? 2048 : n);
     }();
     return v;
 }
