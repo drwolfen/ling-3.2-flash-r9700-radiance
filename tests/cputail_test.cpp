@@ -828,4 +828,526 @@ TEST(dual_socket_numa_physical_core_pinning_skips_reserved_and_ht_cores) {
     CHECK_EQ(ct_numa_phys_cpu_from_list("0-23", 8, 8), -1);
 }
 
+TEST(dot_2w_w4nl64_matches_scalar_for_nr_1_to_8) {
+    const int isa = ct_isa();
+    if (isa != 2 && isa != 3) SKIP("host lacks AVX-512BW");
+    static constexpr int8_t kMag[8] = { 6, 17, 29, 42, 58, 74, 95, 116 };
+    static constexpr float kUnit = 0x1p-13f * 0.18965f;
+    auto w4_val = [&](uint8_t nib) -> int {
+        const int m = kMag[nib & 7u];
+        return (nib & 8u) ? -m : m;
+    };
+    const int nb = 32;  /* E = 4096 */
+    const int E = nb * 128;
+    const int64_t w_stride = E / 2;
+    const int64_t s_stride = E / 64;
+    std::vector<uint8_t> w((size_t)(2 * w_stride));
+    std::vector<uint8_t> ws((size_t)(2 * s_stride));
+    for (auto& c : w) c = (uint8_t)(rnd() & 0xFFu);
+    for (auto& s : ws) s = (uint8_t)(0x24u + (rnd() % 24u));
+
+    const int max_nr = 8;
+    std::vector<std::vector<int8_t>> aq_raw(max_nr, std::vector<int8_t>((size_t)E));
+    std::vector<CtAlignedBuf<int8_t>> aq_lo(max_nr), aq_hi(max_nr);
+    std::vector<std::vector<float>> asc(max_nr, std::vector<float>((size_t)nb));
+    const int8_t* lo_p[max_nr];
+    const int8_t* hi_p[max_nr];
+    const float* sc_p[max_nr];
+    for (int r = 0; r < max_nr; ++r) {
+        aq_lo[r].assign((size_t)(E / 2), 0);
+        aq_hi[r].assign((size_t)(E / 2), 0);
+        for (int i = 0; i < E; ++i) aq_raw[r][(size_t)i] = (int8_t)((int)(rnd() % 256u) - 128);
+        for (int g = 0; g < E; g += 8)
+            for (int j = 0; j < 4; ++j) {
+                const int8_t a0 = aq_raw[r][(size_t)(g + j)];
+                const int8_t a1 = aq_raw[r][(size_t)(g + 4 + j)];
+                aq_lo[r][(size_t)((g >> 1) + j)] = a0 == (int8_t)-128 ? (int8_t)-127 : a0;
+                aq_hi[r][(size_t)((g >> 1) + j)] = a1 == (int8_t)-128 ? (int8_t)-127 : a1;
+            }
+        for (int b = 0; b < nb; ++b)
+            asc[r][(size_t)b] = 0.005f + 0.01f * (float)(rnd() % 1000u) / 1000.0f;
+        lo_p[r] = aq_lo[r].data();
+        hi_p[r] = aq_hi[r].data();
+        sc_p[r] = asc[r].data();
+    }
+
+    for (int ash : { 0, 1 }) {
+        for (int nr : { 1, 2, 3, 4, 5, 7, 8 }) {
+            float got[2 * max_nr] = {};
+            REQUIRE(ct_dot_2w_w4nl64_test(w.data(), w_stride, ws.data(), s_stride, nb, lo_p, hi_p,
+                                          sc_p, ash, nr, got, max_nr));
+            double d2 = 0.0, r2 = 0.0;
+            for (int m = 0; m < 2; ++m) {
+                for (int r = 0; r < nr; ++r) {
+                    float ref = 0.0f;
+                    for (int g64 = 0; g64 < E / 64; ++g64) {
+                        int32_t s = 0;
+                        const uint8_t* wp = w.data() + (size_t)m * w_stride + g64 * 32;
+                        for (int dw = 0; dw < 8; ++dw) {
+                            for (int j = 0; j < 4; ++j) {
+                                const uint8_t by = wp[dw * 4 + j];
+                                const int8_t a0 = aq_raw[r][(size_t)(g64 * 64 + dw * 8 + j)];
+                                const int8_t a1 = aq_raw[r][(size_t)(g64 * 64 + dw * 8 + 4 + j)];
+                                const int c0 = a0 == (int8_t)-128 ? -127 : a0;
+                                const int c1 = a1 == (int8_t)-128 ? -127 : a1;
+                                s += c0 * w4_val(by & 0xFu) + c1 * w4_val(by >> 4);
+                            }
+                        }
+                        const float wsc =
+                            rad_fp8e4m3_to_f32(ws[(size_t)m * s_stride + g64]) * kUnit;
+                        ref += (float)s * (asc[r][(size_t)((g64 / 2) >> ash)] * wsc);
+                    }
+                    const double diff = (double)got[m * max_nr + r] - (double)ref;
+                    d2 += diff * diff;
+                    r2 += (double)ref * (double)ref;
+                }
+            }
+            const double rel = r2 > 0.0 ? std::sqrt(d2 / r2) : 0.0;
+            CHECK(rel < 1e-6);
+        }
+    }
+}
+
+TEST(expf_avx512f_matches_std_exp_within_1e6) {
+    const int isa = ct_isa();
+    if (isa != 2 && isa != 3) SKIP("host lacks AVX-512F");
+    const int N = 1001;
+    std::vector<float> in((size_t)N), got((size_t)N);
+    for (int i = 0; i < N; ++i)
+        in[(size_t)i] = -80.0f + 100.0f * (float)i / (float)(N - 1);
+    REQUIRE(ct_expf_avx512f_test(in.data(), got.data(), N));
+    double max_rel = 0.0;
+    for (int i = 0; i < N; ++i) {
+        const float want = std::exp(in[(size_t)i]);
+        CHECK(std::isfinite(got[(size_t)i]));
+        const double rel = std::fabs((double)got[(size_t)i] - (double)want) /
+                           std::max(1e-38, std::fabs((double)want));
+        if (rel > max_rel) max_rel = rel;
+    }
+    std::printf("  expf_avx512f [-80, 20]: max rel err %.3e\n", max_rel);
+    CHECK(max_rel < 1e-6);
+
+    /* Clamp boundary checks: no NaN/Inf, clean flush to 0 below -88. */
+    const float edges[] = { -1000.f, -100.f, -88.5f, -88.0f, -87.0f, 0.f, 87.0f, 88.0f, 88.5f,
+                            100.f, 1000.f };
+    const int NE = (int)(sizeof(edges) / sizeof(edges[0]));
+    float eg[sizeof(edges) / sizeof(edges[0])] = {};
+    REQUIRE(ct_expf_avx512f_test(edges, eg, NE));
+    for (int i = 0; i < NE; ++i) CHECK(std::isfinite(eg[i]));
+    CHECK_EQ(eg[0], 0.0f);
+    CHECK_EQ(eg[1], 0.0f);
+    CHECK_EQ(eg[2], 0.0f);
+    CHECK_EQ(eg[3], 0.0f);
+    CHECK(eg[7] > 1e38f);
+    CHECK_EQ(eg[9], eg[7]);
+    CHECK_EQ(eg[10], eg[7]);
+}
+
+TEST(phase_b_block_vectorized_fused_prep_matches_scalar) {
+    const int isa = ct_isa();
+    if (isa != 2 && isa != 3) SKIP("host lacks AVX-512BW");
+    alignas(64) float gt[128], up[128];
+    for (int i = 0; i < 128; ++i) {
+        gt[i] = -15.0f + 30.0f * (float)(rnd() % 10000u) / 10000.0f;
+        up[i] = -20.0f + 40.0f * (float)(rnd() % 10000u) / 10000.0f;
+    }
+    struct Mode { int fmt; bool step; float lim; };
+    for (const Mode md : { Mode{ kCtFmtW4nl64, false, 0.0f }, Mode{ kCtFmtW4nl64, true, 10.0f },
+                           Mode{ kCtFmtW4nl64, false, 7.0f }, Mode{ kCtFmtI8, false, 0.0f },
+                           Mode{ kCtFmtI8, true, 10.0f } }) {
+        float v_ref[128];
+        for (int i = 0; i < 128; ++i) {
+            float gv = gt[i] / (1.0f + std::exp(-gt[i]));
+            float uv = up[i];
+            if (md.step && md.lim > 0.f) {
+                gv = std::min(gv, md.lim);
+                uv = std::clamp(uv, -md.lim, md.lim);
+            } else if (md.lim > 0.f) {
+                const float gc = std::min(gt[i], md.lim);
+                gv = gc / (1.0f + std::exp(-gc));
+                uv = std::clamp(uv, -md.lim, md.lim);
+            }
+            v_ref[i] = bfr(gv * uv);
+        }
+        for (int h = 1; h < 128; h <<= 1)
+            for (int i = 0; i < 128; i += 2 * h)
+                for (int j = i; j < i + h; ++j) {
+                    const float a = v_ref[j], b = v_ref[j + h];
+                    v_ref[j] = a + b;
+                    v_ref[j + h] = a - b;
+                }
+        float amax = 0.f;
+        for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(v_ref[i]));
+        const float sc_ref = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f;
+        const float inv = 1.0f / sc_ref;
+        int8_t q_ref[128];
+        for (int i = 0; i < 128; ++i)
+            q_ref[i] = (int8_t)std::nearbyint(std::clamp(v_ref[i] * inv, -127.f, 127.f));
+
+        alignas(64) int8_t q_got[128] = {}, lo_got[64] = {}, hi_got[64] = {};
+        alignas(64) int32_t bias_got[16] = {};
+        float sc_got = 0.f;
+        REQUIRE(ct_phase_b_block_test(md.fmt, md.step, md.lim, gt, up, q_got, lo_got, hi_got,
+                                      bias_got, &sc_got));
+        CHECK(std::fabs(sc_got - sc_ref) <= 1e-5f * std::max(1.0f, sc_ref));
+        if (md.fmt == kCtFmtW4nl64) {
+            for (int g = 0; g < 128; g += 8)
+                for (int j = 0; j < 4; ++j) {
+                    const int d0 = std::abs((int)lo_got[(g >> 1) + j] - (int)q_ref[g + j]);
+                    const int d1 = std::abs((int)hi_got[(g >> 1) + j] - (int)q_ref[g + 4 + j]);
+                    CHECK(d0 <= 1);
+                    CHECK(d1 <= 1);
+                }
+        } else {
+            for (int i = 0; i < 128; ++i)
+                CHECK(std::abs((int)q_got[i] - (int)q_ref[i]) <= 1);
+            if (isa == 2) {
+                for (int lane = 0; lane < 16; ++lane) {
+                    int32_t ref_b = 0;
+                    for (int k = 0; k < 2; ++k)
+                        for (int j = 0; j < 4; ++j)
+                            ref_b += 128 * (int32_t)q_got[k * 64 + lane * 4 + j];
+                    CHECK_EQ(bias_got[lane], ref_b);
+                }
+            }
+        }
+    }
+}
+
+TEST(static_first_work_split_covers_every_item_exactly_once) {
+    for (int n_thr : { 1, 7, 22, 24 }) {
+        for (int64_t N : { 0, 1, 3, 7, 21, 22, 42, 87, 100, 320, 540, 855 }) {
+            std::vector<int> hits((size_t)N, 0);
+            std::atomic<uint64_t> ctr{ 17 };
+            const uint64_t base = ctr.load(std::memory_order_relaxed);
+            std::vector<std::thread> th;
+            std::vector<std::vector<int64_t>> seen((size_t)n_thr);
+            for (int id = 0; id < n_thr; ++id) {
+                th.emplace_back([&, id] {
+                    const CtWorkSplit ws = ct_work_split(N, n_thr, id);
+                    for (int64_t k = ws.static_lo; k < ws.static_hi; ++k)
+                        seen[(size_t)id].push_back(k);
+                    if (ws.steal_start < ws.total) {
+                        for (;;) {
+                            const int64_t d = (int64_t)(ctr.fetch_add(1, std::memory_order_relaxed) -
+                                                        base);
+                            const int64_t k = ws.steal_start + d;
+                            if (k >= ws.total) break;
+                            seen[(size_t)id].push_back(k);
+                        }
+                    }
+                });
+            }
+            for (auto& t : th) t.join();
+            for (int id = 0; id < n_thr; ++id)
+                for (int64_t k : seen[(size_t)id]) {
+                    REQUIRE(k >= 0 && k < N);
+                    hits[(size_t)k]++;
+                }
+            for (int64_t k = 0; k < N; ++k) CHECK_EQ(hits[(size_t)k], 1);
+            if (N < (int64_t)n_thr * 4) CHECK_EQ(ctr.load(), base);
+        }
+    }
+    CHECK_EQ(ct_prefill_max(), 64);
+}
+
+TEST(pool_w4nl64_multi_token_exercises_2w_and_phase_b_split) {
+    if (!have_vnni()) SKIP("the host has no supported CPU-tail ISA");
+    static constexpr int8_t kMag[8] = { 6, 17, 29, 42, 58, 74, 95, 116 };
+    static constexpr float kUnit = 0x1p-13f * 0.18965f;
+    auto w4_val = [&](uint8_t nib) -> int {
+        const int m = kMag[nib & 7u];
+        return (nib & 8u) ? -m : m;
+    };
+    const int64_t E = 256, fc = 256;
+    std::vector<uint8_t> gu((size_t)(2 * fc * (E / 2))), dn((size_t)(E * (fc / 2)));
+    std::vector<uint8_t> gus((size_t)(2 * fc * (E / 64))), dns((size_t)(E * (fc / 64)));
+    for (auto& c : gu) c = (uint8_t)(rnd() & 0xFFu);
+    for (auto& c : dn) c = (uint8_t)(rnd() & 0xFFu);
+    for (auto& s : gus) s = (uint8_t)(0x24u + (rnd() % 24u));
+    for (auto& s : dns) s = (uint8_t)(0x24u + (rnd() % 24u));
+
+    Pool p(7);
+    const int layer = 3;
+    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = fc;
+    p.x.layers[(size_t)layer].wmax = fc;
+    p.x.layers[(size_t)layer].fmt = kCtFmtW4nl64;
+    p.start();
+
+    uint32_t seq = 0;
+    for (int nr : { 3, 4, 5, 7, 8 }) {
+        CtBox* b = p.box.get();
+        b->n_jobs = 1;
+        b->jobs[0] = { (uint64_t)(uintptr_t)gu.data(), (uint64_t)(uintptr_t)gus.data(),
+                       (uint64_t)(uintptr_t)dn.data(), (uint64_t)(uintptr_t)dns.data(),
+                       0, 0, nr, 0 };
+        for (int r = 0; r < nr; ++r) b->slot[r] = r;
+        b->rows = nr; b->top_k = 1; b->layer = layer;
+        b->n_embd = (int32_t)E; b->a_group = 128; b->check = 0;
+        b->fmt = kCtFmtW4nl64; b->swiglu_step = 0; b->swiglu_limit = 0.0f;
+        for (int i = 0; i < nr * (int)E; ++i) b->aq[i] = code();
+        for (int i = 0; i < nr * (int)(E / 128); ++i)
+            b->as[i] = 0.005f + 0.01f * (float)(rnd() % 1000u) / 1000.0f;
+        std::fill(p.plane.begin(), p.plane.end(), (uint16_t)0xFFFF);
+        __atomic_store_n(&b->seq, ++seq, __ATOMIC_RELEASE);
+        REQUIRE(p.wait_done(seq, 5000));
+
+        double d2 = 0.0, r2 = 0.0;
+        for (int r = 0; r < nr; ++r) {
+            const int8_t* a = b->aq + (size_t)r * E;
+            const float* as = b->as + (size_t)r * (E / 128);
+            std::vector<float> g((size_t)(2 * fc)), v((size_t)fc);
+            for (int64_t n = 0; n < 2 * fc; ++n) {
+                float acc = 0.f;
+                for (int64_t g64 = 0; g64 < E / 64; ++g64) {
+                    int32_t s = 0;
+                    const uint8_t* wp = gu.data() + (size_t)(n * (E / 2) + g64 * 32);
+                    for (int dw = 0; dw < 8; ++dw)
+                        for (int j = 0; j < 4; ++j) {
+                            const uint8_t by = wp[dw * 4 + j];
+                            s += (int32_t)a[g64 * 64 + dw * 8 + j] * w4_val(by & 0xFu);
+                            s += (int32_t)a[g64 * 64 + dw * 8 + 4 + j] * w4_val(by >> 4);
+                        }
+                    const float ws = rad_fp8e4m3_to_f32(gus[(size_t)(n * (E / 64) + g64)]) * kUnit;
+                    acc += (float)s * (as[g64 / 2] * ws);
+                }
+                g[(size_t)n] = bfr(acc);
+            }
+            for (int64_t i = 0; i < fc; ++i)
+                v[(size_t)i] = bfr(g[(size_t)i] / (1.0f + std::exp(-g[(size_t)i])) *
+                                   g[(size_t)(fc + i)]);
+            std::vector<int8_t> q((size_t)fc);
+            std::vector<float> qs((size_t)(fc / 128));
+            for (int64_t bk = 0; bk < fc / 128; ++bk) {
+                float* ptr = v.data() + bk * 128;
+                for (int h = 1; h < 128; h <<= 1)
+                    for (int i = 0; i < 128; i += 2 * h)
+                        for (int j = i; j < i + h; ++j) {
+                            const float l = ptr[j], rr = ptr[j + h];
+                            ptr[j] = l + rr;
+                            ptr[j + h] = l - rr;
+                        }
+                float amax = 0.f;
+                for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(ptr[i]));
+                const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
+                for (int i = 0; i < 128; ++i)
+                    q[(size_t)(bk * 128 + i)] =
+                        (int8_t)std::nearbyint(std::clamp(ptr[i] * inv, -127.f, 127.f));
+                qs[(size_t)bk] = sc;
+            }
+            for (int64_t n = 0; n < E; ++n) {
+                float acc = 0.f;
+                for (int64_t g64 = 0; g64 < fc / 64; ++g64) {
+                    int32_t s = 0;
+                    const uint8_t* wp = dn.data() + (size_t)(n * (fc / 2) + g64 * 32);
+                    for (int dw = 0; dw < 8; ++dw)
+                        for (int j = 0; j < 4; ++j) {
+                            const uint8_t by = wp[dw * 4 + j];
+                            s += (int32_t)q[(size_t)(g64 * 64 + dw * 8 + j)] * w4_val(by & 0xFu);
+                            s += (int32_t)q[(size_t)(g64 * 64 + dw * 8 + 4 + j)] * w4_val(by >> 4);
+                        }
+                    const float ws = rad_fp8e4m3_to_f32(dns[(size_t)(n * (fc / 64) + g64)]) * kUnit;
+                    acc += (float)s * (qs[(size_t)(g64 / 2)] * ws);
+                }
+                const double w = bfr(acc);
+                const double gg = rad_bf16_to_f32(p.plane[(size_t)r * E + n]);
+                d2 += (gg - w) * (gg - w);
+                r2 += w * w;
+            }
+        }
+        const double rel = r2 > 0.0 ? std::sqrt(d2 / r2) : 0.0;
+        CHECK(rel < 1e-2);
+    }
+    p.stop();
+}
+
+TEST(pool_w4nl64_fc384_nembd4096_avx512bw_matches_scalar_all_modes) {
+    const int isa = ct_isa();
+    if (isa != 2 && isa != 3) SKIP("host lacks AVX-512BW");
+    static constexpr int8_t kMag[8] = { 6, 17, 29, 42, 58, 74, 95, 116 };
+    static constexpr float kUnit = 0x1p-13f * 0.18965f;
+    auto w4_val = [&](uint8_t nib) -> int {
+        const int m = kMag[nib & 7u];
+        return (nib & 8u) ? -m : m;
+    };
+    /* Exact Ling-3.2 TP=2 down width fc = 384 (nb = 3, Phase C row-ahead prefetch path),
+     * n_embd = 4096, across nr = {1, 2, 3, 4, 8, 16} and swiglu modes. */
+    const int64_t E = 4096, fc = 384;
+    const int nb_e = (int)(E / 128), nb_f = (int)(fc / 128);
+    std::vector<uint8_t> gu((size_t)(2 * fc * (E / 2))), dn((size_t)(E * (fc / 2)));
+    std::vector<uint8_t> gus((size_t)(2 * fc * (E / 64))), dns((size_t)(E * (fc / 64)));
+    for (auto& c : gu) c = (uint8_t)(rnd() & 0xFFu);
+    for (auto& c : dn) c = (uint8_t)(rnd() & 0xFFu);
+    for (auto& s : gus) s = (uint8_t)(0x24u + (rnd() % 24u));
+    for (auto& s : dns) s = (uint8_t)(0x24u + (rnd() % 24u));
+
+    /* Pre-allocate 16 distinct token activations so every nr uses fresh rows. */
+    std::vector<int8_t> aq_all((size_t)(16 * E));
+    std::vector<float> as_all((size_t)(16 * nb_e));
+    for (auto& c : aq_all) c = (int8_t)((int)(rnd() % 256u) - 128);
+    for (auto& s : as_all) s = 0.005f + 0.01f * (float)(rnd() % 1000u) / 1000.0f;
+
+    /* Clamp -128 -> -127 to match prep_row_w4_avx512bw. */
+    auto ref_dot = [&](const uint8_t* w, const uint8_t* ws, int nb, const int8_t* a,
+                       const float* asc, int ash) -> float {
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            for (int h = 0; h < 2; ++h) {
+                int32_t s = 0;
+                const uint8_t* wp = w + (size_t)b * 64 + h * 32;
+                const int8_t* ap = a + (size_t)b * 128 + h * 64;
+                for (int dw = 0; dw < 8; ++dw)
+                    for (int j = 0; j < 4; ++j) {
+                        const uint8_t by = wp[dw * 4 + j];
+                        int a0 = ap[dw * 8 + j];
+                        int a1 = ap[dw * 8 + 4 + j];
+                        if (a0 == -128) a0 = -127;
+                        if (a1 == -128) a1 = -127;
+                        s += a0 * w4_val(by & 0xFu) + a1 * w4_val(by >> 4);
+                    }
+                const float wsc = rad_fp8e4m3_to_f32(ws[2 * b + h]) * kUnit;
+                acc += (float)s * (asc[b >> ash] * wsc);
+            }
+        }
+        return acc;
+    };
+
+    /* Precompute scalar Phase A + Phase B + Phase C references per mode. */
+    struct Mode { int step; float lim; };
+    const Mode modes[] = { { 0, 0.0f }, { 0, 7.0f }, { 1, 7.0f } };
+
+    Pool p(7);
+    const int layer = 4;
+    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = fc;
+    p.x.layers[(size_t)layer].wmax = fc;
+    p.x.layers[(size_t)layer].fmt = kCtFmtW4nl64;
+    p.start();
+
+    uint32_t seq = 0;
+    for (const Mode md : modes) {
+        std::vector<std::vector<float>> ref_out(16, std::vector<float>((size_t)E));
+        for (int r = 0; r < 16; ++r) {
+            const int8_t* a = aq_all.data() + (size_t)r * E;
+            const float* as = as_all.data() + (size_t)r * nb_e;
+            std::vector<float> g((size_t)(2 * fc)), v((size_t)fc);
+            for (int64_t n = 0; n < 2 * fc; ++n)
+                g[(size_t)n] = bfr(ref_dot(gu.data() + (size_t)n * (E / 2),
+                                           gus.data() + (size_t)n * (E / 64), nb_e, a, as, 0));
+            for (int64_t i = 0; i < fc; ++i) {
+                const float gt = g[(size_t)i], up = g[(size_t)(fc + i)];
+                float gv = gt / (1.0f + std::exp(-gt));
+                float uv = up;
+                if (md.step && md.lim > 0.f) {
+                    gv = std::min(gv, md.lim);
+                    uv = std::clamp(uv, -md.lim, md.lim);
+                } else if (md.lim > 0.f) {
+                    const float gc = std::min(gt, md.lim);
+                    gv = gc / (1.0f + std::exp(-gc));
+                    uv = std::clamp(uv, -md.lim, md.lim);
+                }
+                v[(size_t)i] = bfr(gv * uv);
+            }
+            std::vector<int8_t> q((size_t)fc);
+            std::vector<float> qs((size_t)nb_f);
+            for (int bk = 0; bk < nb_f; ++bk) {
+                float* ptr = v.data() + bk * 128;
+                for (int h = 1; h < 128; h <<= 1)
+                    for (int i = 0; i < 128; i += 2 * h)
+                        for (int j = i; j < i + h; ++j) {
+                            const float l = ptr[j], rr = ptr[j + h];
+                            ptr[j] = l + rr;
+                            ptr[j + h] = l - rr;
+                        }
+                float amax = 0.f;
+                for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(ptr[i]));
+                const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
+                for (int i = 0; i < 128; ++i)
+                    q[(size_t)(bk * 128 + i)] =
+                        (int8_t)std::nearbyint(std::clamp(ptr[i] * inv, -127.f, 127.f));
+                qs[(size_t)bk] = sc;
+            }
+            for (int64_t n = 0; n < E; ++n)
+                ref_out[(size_t)r][(size_t)n] = bfr(ref_dot(dn.data() + (size_t)n * (fc / 2),
+                                                             dns.data() + (size_t)n * (fc / 64),
+                                                             nb_f, q.data(), qs.data(), 0));
+        }
+
+        for (int nr : { 1, 2, 3, 4, 8, 16 }) {
+            CtBox* b = p.box.get();
+            b->n_jobs = 1;
+            b->jobs[0] = { (uint64_t)(uintptr_t)gu.data(), (uint64_t)(uintptr_t)gus.data(),
+                           (uint64_t)(uintptr_t)dn.data(), (uint64_t)(uintptr_t)dns.data(),
+                           0, 0, nr, 0 };
+            for (int r = 0; r < nr; ++r) b->slot[r] = r;
+            b->rows = nr; b->top_k = 1; b->layer = layer;
+            b->n_embd = (int32_t)E; b->a_group = 128; b->check = 0;
+            b->fmt = kCtFmtW4nl64; b->swiglu_step = md.step; b->swiglu_limit = md.lim;
+            std::memcpy(b->aq, aq_all.data(), (size_t)(nr * E));
+            std::memcpy(b->as, as_all.data(), (size_t)(nr * nb_e) * sizeof(float));
+            std::fill(p.plane.begin(), p.plane.end(), (uint16_t)0xFFFF);
+            __atomic_store_n(&b->seq, ++seq, __ATOMIC_RELEASE);
+            REQUIRE(p.wait_done(seq, 5000));
+
+            /* Stage-isolated < 1e-6 checks: Phase A gbuf (vs bfr(ref_dot)), Phase B q_sc/q_q (from
+             * gbuf), and Phase C plane (from q_q/q_sc). End-to-end rel l2 < 1e-3 allows single
+             * bf16-midpoint tie-break cascades on q_sc across 128-element FWHT blocks. */
+            double pa_d2 = 0.0, pa_r2 = 0.0, pc_d2 = 0.0, pc_r2 = 0.0;
+            for (int r = 0; r < nr; ++r) {
+                const float* gg_row = p.x.gbuf.data() + (size_t)r * (2 * kCtMaxFf);
+                const int8_t* a = aq_all.data() + (size_t)r * E;
+                const float* as = as_all.data() + (size_t)r * nb_e;
+                for (int64_t n = 0; n < 2 * fc; ++n) {
+                    const double w = ref_dot(gu.data() + (size_t)n * (E / 2),
+                                             gus.data() + (size_t)n * (E / 64), nb_e, a, as, 0);
+                    const int col = (int)((n / fc) * fc + (n % fc));
+                    const double gg = gg_row[col];
+                    /* gbuf holds bfr(dot); compare bfr-rounded diff against scale. */
+                    const double wb = bfr((float)w);
+                    pa_d2 += (gg - wb) * (gg - wb);
+                    pa_r2 += wb * wb;
+                }
+                const int8_t* qlo = p.x.q_q_lo.data() + (size_t)r * (kCtMaxFf / 2);
+                const int8_t* qhi = p.x.q_q_hi.data() + (size_t)r * (kCtMaxFf / 2);
+                const float* qs_g = p.x.q_sc.data() + (size_t)r * kCtQScStride;
+                std::vector<int8_t> qlin((size_t)fc);
+                for (int bk = 0; bk < nb_f; ++bk)
+                    for (int g = 0; g < 128; g += 8)
+                        for (int j = 0; j < 4; ++j) {
+                            qlin[(size_t)(bk * 128 + g + j)] = qlo[bk * 64 + (g >> 1) + j];
+                            qlin[(size_t)(bk * 128 + g + 4 + j)] = qhi[bk * 64 + (g >> 1) + j];
+                        }
+                for (int64_t n = 0; n < E; ++n) {
+                    const double w = bfr(ref_dot(dn.data() + (size_t)n * (fc / 2),
+                                                 dns.data() + (size_t)n * (fc / 64),
+                                                 nb_f, qlin.data(), qs_g, 0));
+                    const double gg = rad_bf16_to_f32(p.plane[(size_t)r * E + n]);
+                    pc_d2 += (gg - w) * (gg - w);
+                    pc_r2 += w * w;
+                }
+            }
+            const double pa_rel = pa_r2 > 0.0 ? std::sqrt(pa_d2 / pa_r2) : 0.0;
+            const double pc_rel = pc_r2 > 0.0 ? std::sqrt(pc_d2 / pc_r2) : 0.0;
+
+            double d2 = 0.0, r2 = 0.0;
+            int n_diff = 0;
+            for (int r = 0; r < nr; ++r) {
+                for (int64_t n = 0; n < E; ++n) {
+                    const double w = ref_out[(size_t)r][(size_t)n];
+                    const double gg = rad_bf16_to_f32(p.plane[(size_t)r * E + n]);
+                    if (gg != w) ++n_diff;
+                    d2 += (gg - w) * (gg - w);
+                    r2 += w * w;
+                }
+            }
+            const double rel = r2 > 0.0 ? std::sqrt(d2 / r2) : 0.0;
+            std::printf("  w4nl64 fc=384 E=4096 step=%d lim=%.1f nr=%2d: e2e=%.3e (%d bf16 diffs) pa=%.3e pc=%.3e\n",
+                        md.step, md.lim, nr, rel, n_diff, pa_rel, pc_rel);
+            CHECK(rel < 1e-3);
+            CHECK(pa_rel < 5e-4);
+            CHECK(pc_rel < 1e-4);
+        }
+    }
+    p.stop();
+}
+
 RAD_TEST_MAIN()

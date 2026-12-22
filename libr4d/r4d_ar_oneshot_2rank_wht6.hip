@@ -51,12 +51,12 @@ static_assert(EPL == 8, "a lane's share of a group is one 16B word of the messag
 // The LDS a block's slot table may take; the handshake's two words sit beside it.
 static constexpr size_t kWht6TableBytes = 60 * 1024;
 
-// The fused forms use 8-group chunks (512 elements, two group-iterations per wave) instead of the
-// standalone 32. A wave walks its groups serially, each waiting on its own reads (routed rows,
+// The fused and standalone forms use 8-group chunks (512 elements, two group-iterations per wave)
+// instead of 32. A wave walks its groups serially, each waiting on its own reads (routed rows,
 // streams), so a quarter-size chunk puts four times as many waves on the message: at a 2048-row
 // chunk the gather form takes 403 us against 500 at 32 groups and 416 at 16. Both ranks run the
 // same kernel, so they push and reduce under the same chunking.
-static constexpr int kWht6FusedCG = 8;
+static constexpr int kWht6FusedCG = kWht6StandaloneCG;
 
 // The rows block b's chunks of `ce` elements touch: [row_lo, row_lo + nrow).
 __device__ __forceinline__ void wht6_block_rows(int c0, int c1, int ce, int n_groups, int n,

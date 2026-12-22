@@ -45,7 +45,7 @@ PrefillStager::~PrefillStager() {
 }
 
 int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, char* region,
-                        char* low, int64_t bytes, int64_t min_rows) {
+                        char* low, int64_t bytes, int64_t min_rows, bool multi_ring) {
     layers_.clear();
     if (!mover || !region || bytes <= 0) return RAD_OK;
 
@@ -103,8 +103,8 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
         }
         gate_li_[i] = -1;
     }
-    /* The move's two waits, only where the ring has a second place to move to (rebase). */
-    if (low_ != region_ &&
+    /* The move's two waits, where the ring has another place to move to (rebase). */
+    if ((low_ != region_ || multi_ring) &&
         ((!moved_t_ && rad_event_create_local(&moved_t_) < 0) ||
          (!moved_c_ && rad_event_create_local(&moved_c_) < 0))) {
         layers_.clear();
@@ -144,6 +144,10 @@ void PrefillStager::withdraw_early() {
     }
     n_early_ = 0;
 }
+
+/* Between steps only the early layers are published in the ring (end_pass retired the rest), and
+ * the next armed pass with the ring in the same place would adopt them as they are. */
+void PrefillStager::forget_ring() { withdraw_early(); }
 
 /* The host half of giving a place back: its units are published at their pool slots again, for
  * the next residency sync. The device half is `free`, which the copy that laps the place waits
@@ -214,16 +218,17 @@ int PrefillStager::take(int64_t want, bool partial, int32_t* out) {
 }
 
 /* Stage one layer into the ring, behind `gate` when not null. The layer the run reaches next
- * (`now`) takes whatever room there is up to its need; any other goes only whole and within half
- * the ring, so the next layer always has at least half the ring. *got is kStaged, kNone when
- * nothing of the layer is pooled, or kLater when the ring has no room yet. */
+ * (`now`) takes whatever room there is up to its need; any other goes only whole and within
+ * three-fifths (60%) of the ring, leaving at least 40% for the next layer (take() strictly bounds
+ * live places so nothing is overwritten). *got is kStaged, kNone when nothing of the layer is
+ * pooled, or kLater when the ring has no room yet. */
 int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     *got = kLater;
     const Layer& L = layers_[(size_t)li];
     int64_t unit = 0;
     const int64_t need = mover_->stage_need(L.units, &unit);
     if (need <= 0) { *got = kNone; return RAD_OK; }
-    if (!now && need > ring_ / 2) return RAD_OK;
+    if (!now && need > (ring_ * 3) / 5) return RAD_OK;
     /* A place that wraps past the region's end is two stretches, and the first may end with less
      * room than a unit, so it asks for one unit extra. */
     const int64_t want = head_ % ring_ + need > ring_ ? need + unit : need;

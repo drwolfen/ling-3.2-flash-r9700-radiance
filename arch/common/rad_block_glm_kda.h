@@ -188,6 +188,39 @@ struct KdaState {
                         brows(w.out, T));
         }
     }
+    /* One slice of `rows` tokens through ple_conv, kda_update and gated norm using pass-tall
+     * buffers starting at row 0 (used by multi-pass tiled prefill). */
+    void step_range(RadCtx* ctx, const RadBatch* batch, int64_t rows, int64_t seq0,
+                    const int32_t* cu_ptr, const int32_t* init_ptr, bool verify = false,
+                    int64_t n_seqs = 1, const int32_t* accepted = nullptr) const {
+        const auto *st = kv_batch(batch, state), *cv = kv_batch(batch, history);
+        if (!st || !cv || !st->state_index || !cv->state_index) {
+            rad_step_fail(ctx, "KDA requires recurrent and convolution state indices");
+            return;
+        }
+        const int64_t width = c.heads * c.dim;
+        const int64_t pitch = st->state_index_pitch > 0 ? st->state_index_pitch : 1;
+        const RadOperand cu = praw(cu_ptr, RAD_I32, n_seqs + 1);
+        const RadOperand init = praw(init_ptr, RAD_I32, n_seqs);
+        const RadOperand acc = verify && accepted ? praw(accepted, RAD_I32, n_seqs) : RAD_NONE;
+        RAD_ISSUE_N(ctx, op_conv, rows, brows(w.qkv, rows), RAD_W(taps),
+                    kv_cache(history, layer), cu, RAD_NONE,
+                    praw(cv->state_index + seq0, RAD_I32, n_seqs), init, acc,
+                    brows(w.conv, rows));
+        RAD_ISSUE_N(ctx, verify ? op_verify : op_prefill, rows, bcol(w.conv, 0, width, rows),
+                    bcol(w.conv, width, width, rows), bcol(w.conv, 2 * width, width, rows),
+                    brows(w.a, rows), brows(w.beta, rows), RAD_W(alog), RAD_W(bias),
+                    kv_cache(state, layer),
+                    praw2(st->state_index + seq0 * pitch, RAD_I32, n_seqs, pitch), cu, acc,
+                    init, brows(w.out, rows));
+        if (op_norm_q) {
+            RAD_ISSUE_N(ctx, op_norm_q, rows, brows(w.out, rows), brows(w.gate, rows), RAD_W(norm),
+                        brows(w.q8, rows), brows(w.s8, rows));
+        } else {
+            RAD_ISSUE_N(ctx, op_norm, rows, brows(w.out, rows), brows(w.gate, rows), RAD_W(norm),
+                        brows(w.out, rows));
+        }
+    }
 };
 
 struct GlmKda {

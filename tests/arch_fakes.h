@@ -1238,11 +1238,14 @@ std::unique_ptr<Kit> kit(const RadBuilder& bld, const std::vector<int>& dq,
     b.n_seq = ns;
     b.token_ids = k->tok.data();
     b.positions = k->pos.data();
+    b.positions_h = k->pos.data();
     b.cu_seqlens = k->cu.data();
+    b.cu_seqlens_h = k->cu.data();
     b.n_out = (int64_t)k->out.size();
     b.out_ids = k->out.data();
     b.q_lens = k->qlen.data();
     b.ctx_lens = k->ctxl.data();
+    b.ctx_lens_h = k->ctxl.data();
     b.max_q_len = (int32_t)max_q;
     b.max_ctx_len = (int32_t)max_ctx;
     b.n_kv_groups = (int)k->kv.size();

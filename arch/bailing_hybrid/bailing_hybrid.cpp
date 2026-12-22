@@ -97,6 +97,25 @@ static const char* ck_name(Names& nm, const Shape& sh, int l, const char* pre, c
     return sh.gguf ? nm.ckpt(gg, l) : nm.ckpt(hf, pre);
 }
 
+/* Host-built per-step plan for multi-pass tiled prefill (T > 8192). Every GPU-read cu/ql/ctx
+ * tuple lives in one transient device buffer uploaded once per step from a pinned host ring. */
+struct TilePlan {
+    static constexpr int kMaxEntries = 32;
+    struct KdaEntry {
+        int64_t r0 = 0, n = 0, seq = 0;
+        int32_t off = 0;      /* dev+off: {0, n}, dev+off+2: {init} */
+        bool snap_ckpt = false;
+    };
+    struct MlaEntry {
+        int64_t r0 = 0, sub = 0, hist = 0;
+        int32_t off = 0;      /* dev+off: {0, sub}, dev+off+1: {sub}, dev+off+2: {hist} */
+    };
+    int32_t* dev = nullptr;
+    int n_kda = 0, n_mla = 0;
+    KdaEntry kda[kMaxEntries]{};
+    MlaEntry mla[kMaxEntries]{};
+};
+
 /* A KDA layer: the q/k/v, beta, forget and output-gate projections into KdaState, then o_proj and
  * its all-reduce. */
 struct LingKda {
@@ -210,29 +229,69 @@ struct LingKda {
         op_ar = GlmTp::reduce(b, g, w.out);
         return g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }
-    void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false) const {
+    void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false,
+              const TilePlan* tp = nullptr) const {
         const int64_t T = batch->n_tok;
-        if (op_qfg && T <= 16) {
-            RAD_ISSUE_N(c, op_qfg, T,
-                        brows(w.input.q8, T), brows(w.input.s8, T),
-                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                        RAD_W(qkv.w), RAD_W(qkv.ws),
-                        RAD_W(forget.w), RAD_W(forget.ws),
-                        RAD_W(gate.w), RAD_W(gate.ws),
-                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                        brows(w.core.qkv, T), brows(w.core.a, T), brows(w.core.gate, T),
-                        RAD_NONE, RAD_NONE);
-            beta.step(c, w.input, w.core.beta, T);
-        } else {
-            qkv.step(c, w.input, w.core.qkv, T);
-            beta.step(c, w.input, w.core.beta, T);
-            forget.step(c, w.input, w.core.a, T);
-            gate.step(c, w.input, w.core.gate, T);
+        constexpr int64_t kSubTok = 8192;
+        if (T <= kSubTok) {
+            if (op_qfg && T <= 16) {
+                RAD_ISSUE_N(c, op_qfg, T,
+                            brows(w.input.q8, T), brows(w.input.s8, T),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            RAD_W(qkv.w), RAD_W(qkv.ws),
+                            RAD_W(forget.w), RAD_W(forget.ws),
+                            RAD_W(gate.w), RAD_W(gate.ws),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            brows(w.core.qkv, T), brows(w.core.a, T), brows(w.core.gate, T),
+                            RAD_NONE, RAD_NONE);
+                beta.step(c, w.input, w.core.beta, T);
+            } else {
+                qkv.step(c, w.input, w.core.qkv, T);
+                beta.step(c, w.input, w.core.beta, T);
+                forget.step(c, w.input, w.core.a, T);
+                gate.step(c, w.input, w.core.gate, T);
+            }
+            core.step(c, batch);
+            if (!core.op_norm_q) out_quant.step(c, T);
+            output.step(c, w.core_out, w.out, T);
+            if (op_pf && batch->phase == RAD_PHASE_DECODE) prefetch_beside(c, op_pf, pf_w, T);
+            if (op_ar && !skip_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
+            return;
         }
-        core.step(c, batch);
-        if (!core.op_norm_q) out_quant.step(c, T);
-        output.step(c, w.core_out, w.out, T);
-        if (op_pf && batch->phase == RAD_PHASE_DECODE) prefetch_beside(c, op_pf, pf_w, T);
+        if (!tp || !tp->dev) {
+            rad_step_fail(c, "bailing_hybrid KDA tiled prefill missing TilePlan device tuples");
+            return;
+        }
+        int64_t D = 0, DT = 0;
+        batch_split(batch, &D, &DT);
+        auto run_slice = [&](int64_t r0, int64_t n, int64_t seq0, int64_t seqs,
+                             const int32_t* cu_ptr, const int32_t* init_ptr, bool verify) {
+            qkv.step(c, w.input, w.core.qkv, T, r0, n, 0);
+            beta.step(c, w.input, w.core.beta, T, r0, n, 0);
+            forget.step(c, w.input, w.core.a, T, r0, n, 0);
+            gate.step(c, w.input, w.core.gate, T, r0, n, 0);
+            core.step_range(c, batch, n, seq0, cu_ptr, init_ptr, verify, seqs,
+                            verify ? batch->num_accepted : nullptr);
+            if (!core.op_norm_q) out_quant.step(c, n, 0, n);
+            output.step(c, w.core_out, w.out, T, 0, n, r0);
+        };
+        if (D > 0 && DT > 0) {
+            if (DT > kSubTok) {
+                rad_step_fail(c, "bailing_hybrid KDA verify slice exceeds tiled buffer limit");
+                return;
+            }
+            run_slice(0, DT, 0, D, batch->cu_seqlens, batch->ctx_lens, true);
+        }
+        for (int i = 0; i < tp->n_kda; ++i) {
+            const TilePlan::KdaEntry& e = tp->kda[i];
+            const int32_t* cu_dev = tp->dev + e.off;
+            const int32_t* init_dev = tp->dev + e.off + 2;
+            run_slice(e.r0, e.n, e.seq, 1, cu_dev, init_dev, false);
+            if (e.snap_ckpt) {
+                rad_ckpt_snap(c, core.state, core.layer);
+                rad_ckpt_snap(c, core.history, core.layer);
+            }
+        }
         if (op_ar && !skip_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
     }
 };
@@ -486,15 +545,17 @@ struct LingMla {
             return RAD_E_INVAL;
         }
         /* Decompressed prefill ops (M >= 64): enabled only when a loaded kernel library declares
-         * and resolves all seven ops and the deployment fits within kMaxPrefillSeq / kScratchRows.
+         * and resolves all seven ops and the deployment fits within kMaxPrefillSeq. Scratch
+         * buffers stay capped at kScratchRows; larger single-sequence batches tile in step().
          * Backends without these ops (libr3d, libhalo, libref) or higher concurrency deployments
          * keep the stock absorbed mla_attn_paged path. */
         prefill_decomp = false;
+        const int64_t sub_tok = std::min<int64_t>(g.max_tok, kScratchRows);
         const int64_t check_tok = decomp_max_tok > 0 ? decomp_max_tok : g.max_tok;
         const bool can_decomp =
             heads >= 1 && heads <= 64 && s.latent == 512 && s.rope == 64 && s.nope == 128 &&
             s.v_dim == 128 && block == kBlock && g.max_seqs > 0 && g.max_seqs <= kMaxPrefillSeq &&
-            check_tok > 0 && check_tok <= kScratchRows &&
+            check_tok > 0 &&
             rad_op_declared(b, "mla_q_pack") && rad_op_declared(b, "mla_expand_rows") &&
             rad_op_declared(b, "mla_expand_paged") && rad_op_declared(b, "attn_partial") &&
             rad_op_declared(b, "attn_partial_merge") && rad_op_declared(b, "attn_combine") &&
@@ -508,7 +569,7 @@ struct LingMla {
             auto resolved = [&](rad_op h) { return h && rad_op_resolved(b, h); };
 
             op_q_pack = RAD_OP(b, "mla_q_pack",
-                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", heads),
+                               RAD_PARAMS(RAD_RANGE("M", 1, sub_tok), RAD_INT("heads", heads),
                                           RAD_STR("dtype", "bf16")),
                                RAD_NOWEIGHTS);
             if (resolved(op_q_pack))
@@ -603,18 +664,18 @@ struct LingMla {
                  * expert VRAM slab during decode. */
                 const bool shrink_decomp = decomp_max_tok > g.max_tok && g.max_tok < 64;
                 w.q_padded = decl_b(b, nm.f("blk.%d.mla_q_padded", l), RAD_BF16,
-                                    { shrink_decomp ? 1 : g.max_tok, heads, 256 });
+                                    { shrink_decomp ? 1 : sub_tok, heads, 256 });
                 w.scratch = decl_b(b, nm.f("blk.%d.mla_scratch", l), RAD_BF16,
                                    { shrink_decomp ? 1 : slots * pages_slot, heads, kBlock, 512 });
                 w.mla_pages = decl_b(b, nm.f("blk.%d.mla_pages", l), RAD_I32,
                                      { shrink_decomp ? 1 : slots, slots * pages_slot });
                 w.mla_run = decl_b(b, nm.f("blk.%d.mla_run", l), RAD_F32,
-                                   { shrink_decomp ? 1 : g.max_tok, heads, 258 });
+                                   { shrink_decomp ? 1 : sub_tok, heads, 258 });
                 w.mla_blk = decl_b(b, nm.f("blk.%d.mla_blk", l), RAD_F32,
-                                   { shrink_decomp ? 1 : g.max_tok, heads, 258 });
+                                   { shrink_decomp ? 1 : sub_tok, heads, 258 });
                 w.mla_extent = decl_b(b, nm.f("blk.%d.mla_extent", l), RAD_I32, { slots });
                 w.mla_out = decl_b(b, nm.f("blk.%d.mla_out", l), RAD_BF16,
-                                   { shrink_decomp ? 1 : g.max_tok, heads, 256 });
+                                   { shrink_decomp ? 1 : sub_tok, heads, 256 });
                 rw(b, op_q_pack, { w.q_nope, w.q_rope }, { w.q_padded });
                 rw(b, op_expand_rows, { w.row }, { w.scratch, w.mla_pages });
                 rw(b, op_attn_partial_causal, { w.q_padded, w.scratch, w.mla_pages }, { w.mla_run });
@@ -641,7 +702,8 @@ struct LingMla {
         op_ar = GlmTp::reduce(b, g, w.out);
         return g.world > 1 && !op_ar ? RAD_E_INVAL : RAD_OK;
     }
-    void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false, bool kv_only = false) const {
+    void step(RadCtx* c, const RadBatch* batch, bool skip_ar = false, bool kv_only = false,
+              const TilePlan* tp = nullptr) const {
         const auto* kb = kv_batch(batch, kv);
         if (!kb || !kb->slot_mapping || !kb->block_table || !kb->seqused) {
             rad_step_fail(c, "bailing_hybrid MLA requires the latent cache's slot mapping, block "
@@ -694,9 +756,11 @@ struct LingMla {
                     praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
         const bool draft_final_prefill =
             batch->draft_pass < 0 && batch->n_draft_out == 1 && S == 1 && T >= 64;
-        if (prefill_decomp && !batch->spec_parent && batch->q_lens &&
+        const bool want_decomp =
+            prefill_decomp && !batch->spec_parent && batch->q_lens &&
             (batch->max_ctx_len <= 0 || batch->ctx_lens) && T >= 64 &&
-            ((batch->phase != RAD_PHASE_DECODE && batch->n_spec == 0) || draft_final_prefill)) {
+            ((batch->phase != RAD_PHASE_DECODE && batch->n_spec == 0) || draft_final_prefill);
+        if (want_decomp && T <= kScratchRows) {
             /* Decompressed prefill path (M >= 64): pack query, expand the chunk's own rows into
              * per-sequence slots (writing the scratch identity page table), run causal partial
              * over the chunk, then walk history in bounded kScratchRows blocks (expand from
@@ -735,6 +799,55 @@ struct LingMla {
             RAD_ISSUE_N(c, op_combine, T, brows(w.mla_run, T), brows(w.mla_out, T));
             RAD_ISSUE_N(c, op_gate_slice, T, brows(w.mla_out, T), brows(w.gate, T),
                         brows(w.value.x, T));
+        } else if (want_decomp && S == 1) {
+            /* Multi-pass tiled decompressed prefill (T > kScratchRows, S == 1). op_store above
+             * already wrote all T rows into kv_cache [0, hist0 + T). Each tile attends causally
+             * over its own rows and non-causally over [0, hist0 + r0). cu/ql/ctx pointers live
+             * in the step's uploaded device buffer (tp->dev); block_arg[2] stays host-read. */
+            if (!tp || !tp->dev || tp->n_mla <= 0) {
+                rad_step_fail(c, "bailing_hybrid MLA tiled prefill missing TilePlan device tuples");
+                return;
+            }
+            const int64_t P = slots * (kScratchRows / kBlock);
+            for (int i = 0; i < tp->n_mla; ++i) {
+                const TilePlan::MlaEntry& e = tp->mla[i];
+                const int64_t r0 = e.r0, sub = e.sub, hist = e.hist;
+                const int32_t* cu_dev = tp->dev + e.off;
+                const int32_t* ql_dev = tp->dev + e.off + 1;
+                const int32_t* ctx_dev = tp->dev + e.off + 2;
+                RAD_ISSUE_N(c, op_q_pack, sub,
+                            brow_slice(w.q_nope, r0, sub, heads * s.nope),
+                            brow_slice(w.q_rope, r0, sub, heads * s.rope),
+                            brows(w.q_padded, sub));
+                RAD_ISSUE_N(c, op_expand_rows, sub,
+                            brow_slice(w.row, r0, sub, s.latent + s.rope), RAD_W(kv_b),
+                            praw(cu_dev, RAD_I32, 2), brows(w.scratch, P),
+                            brows(w.mla_pages, 1));
+                RAD_ISSUE_N(c, op_attn_partial_causal, sub, brows(w.q_padded, sub),
+                            brows(w.scratch, P), brows(w.mla_pages, 1),
+                            praw(ql_dev, RAD_I32, 1), praw(cu_dev, RAD_I32, 2),
+                            brows(w.mla_run, sub));
+                const int64_t nblocks = (hist + kScratchRows - 1) / kScratchRows;
+                for (int64_t blk = nblocks - 1; blk >= 0; --blk) {
+                    const int64_t rows = std::min<int64_t>(kScratchRows, hist - blk * kScratchRows);
+                    const int32_t block_arg[2] = { (int32_t)(blk * kScratchRows), (int32_t)rows };
+                    RAD_ISSUE_N(c, op_expand_paged, rows, kv_cache(kv, layer),
+                                praw2(kb->block_table, RAD_I32, 1, kb->block_table_pitch),
+                                praw(ctx_dev, RAD_I32, 1), RAD_W(kv_b),
+                                brows(w.scratch, P), praw(&block_arg[0], RAD_I32, 2),
+                                brows(w.mla_extent, 1));
+                    RAD_ISSUE_N(c, op_attn_partial_noncausal, sub, brows(w.q_padded, sub),
+                                brows(w.scratch, P), brows(w.mla_pages, 1),
+                                brows(w.mla_extent, 1), praw(cu_dev, RAD_I32, 2),
+                                brows(w.mla_blk, sub));
+                    RAD_ISSUE_N(c, op_partial_merge, sub, brows(w.mla_run, sub),
+                                brows(w.mla_blk, sub));
+                }
+                RAD_ISSUE_N(c, op_combine, sub, brows(w.mla_run, sub), brows(w.mla_out, sub));
+                RAD_ISSUE_N(c, op_gate_slice, sub, brows(w.mla_out, sub),
+                            brow_slice(w.gate, r0, sub, heads),
+                            brow_slice(w.value.x, r0, sub, heads * s.v_dim));
+            }
         } else {
             /* The absorbed decode path (M<64): unchanged. */
             RAD_ISSUE_N(c, op_absorb, T, brows(w.q_nope, T), RAD_W(kv_b), brows(w.q_lat, T));
@@ -786,6 +899,13 @@ struct Model {
     bool have_mtp = false;
     GlmMtp mtp{};
     Layer draft{};
+    /* Transient device tuple array + pinned host ring for tiled prefill (max_tok > 8192). */
+    static constexpr int kTileSlots = 8;
+    static constexpr int kTileStride = TilePlan::kMaxEntries * 3;
+    rad_buf b_tile_i32 = 0;
+    int32_t* tile_i32_h = nullptr;
+    bool tile_i32_tried = false;
+    uint32_t tile_ring = 0;
     /* Vision tower and scattered embedding rows when media is enabled. */
     bool media = false;
     VisionTower vit{};
@@ -901,11 +1021,12 @@ static void slice_of(int64_t blocks, int world, int rank, int first, int64_t* lo
  * `norm_fed`, the out projections' quantisers always, the gated products where gated_had_quant_i8g
  * is served (ActQ::declare_pair). A producer whose rotating form is not served keeps an E4M3 pair
  * that no linear reads, and each int8 linear then quantises the bf16 plane itself. */
-static int buffers(RadBuilder* b, Model& m) {
+static int buffers(RadBuilder* b, Model& m, int64_t real_tok) {
     auto& g = m.g;
     auto& s = m.s;
     auto& nm = m.nm;
     const int64_t T = g.max_tok, E = g.n_embd, H = s.heads / g.world, W = H * s.head_dim;
+    const int64_t sub_tok = std::min<int64_t>(T, LingMla::kScratchRows);
     const bool rot = m.trunk_rot;
     const int64_t g8 = m.trunk_g8;
     auto bf = [&](const char* n, std::initializer_list<int64_t> shape) {
@@ -913,8 +1034,8 @@ static int buffers(RadBuilder* b, Model& m) {
     };
     /* A rotated int8 trunk's pair on `a`, written by its producer (`fed`) or by each int8 linear
      * reading it. */
-    auto i8_pair = [&](ActQ& a, const char* n, int64_t width, bool fed) -> int {
-        RAD_ARCH_TRY(a.declare_qs(b, nm, g, n, width, 0, true, false, g8));
+    auto i8_pair = [&](ActQ& a, const char* n, int64_t width, bool fed, int64_t rows = 0) -> int {
+        RAD_ARCH_TRY(a.declare_qs(b, nm, g, n, width, rows, true, false, g8));
         a.q8_fed = a.q8_rot = fed;
         return RAD_OK;
     };
@@ -935,17 +1056,17 @@ static int buffers(RadBuilder* b, Model& m) {
     auto& kw = m.kw;
     kw.input = m.act;
     kw.out = m.fold_ar ? m.act.x : m.y;
-    kw.core.qkv = bf("kda_qkv", { T, 3 * W });
-    kw.core.conv = bf("kda_convolved", { T, 3 * W });
-    kw.core.a = bf("kda_forget", { T, W });
-    kw.core.beta = bf("kda_beta", { T, H });
-    kw.core.gate = bf("kda_gate", { T, W });
-    kw.core.out = bf("kda_out", { T, W });
+    kw.core.qkv = bf("kda_qkv", { sub_tok, 3 * W });
+    kw.core.conv = bf("kda_convolved", { sub_tok, 3 * W });
+    kw.core.a = bf("kda_forget", { sub_tok, W });
+    kw.core.beta = bf("kda_beta", { sub_tok, H });
+    kw.core.gate = bf("kda_gate", { sub_tok, W });
+    kw.core.out = bf("kda_out", { sub_tok, W });
     kw.core_out.x = kw.core.out;
     if (rot)
-        RAD_ARCH_TRY(i8_pair(kw.core_out, "kda_out", W, true));
+        RAD_ARCH_TRY(i8_pair(kw.core_out, "kda_out", W, true, sub_tok));
     else
-        RAD_ARCH_TRY(kw.core_out.declare_qs(b, nm, g, "kda_out", W));
+        RAD_ARCH_TRY(kw.core_out.declare_qs(b, nm, g, "kda_out", W, sub_tok));
 
     auto& aw = m.aw;
     aw.input = m.act;
@@ -979,6 +1100,8 @@ static int buffers(RadBuilder* b, Model& m) {
                                          "gated_had_quant_i8g"));
     else
         RAD_ARCH_TRY(dw.ffn.declare_qs(b, nm, g, "dense_ff", g.n_ff));
+    if (real_tok > LingMla::kScratchRows)
+        m.b_tile_i32 = decl_b(b, nm.f("tile_i32"), RAD_I32, { Model::kTileStride });
     return RAD_OK;
 }
 
@@ -987,7 +1110,7 @@ static int buffers(RadBuilder* b, Model& m) {
 static int moe_buffers(RadBuilder* b, Model& m, const MoeQ::Config& mc, int64_t shared_g8) {
     auto& g = m.g;
     auto& nm = m.nm;
-    const int64_t T = g.max_tok, E = g.n_embd, F = mc.n_ff_exp, k = mc.top_k;
+    const int64_t T = g.max_tok, TR = mc.rows, E = g.n_embd, F = mc.n_ff_exp, k = mc.top_k;
     auto bf = [&](const char* n, std::initializer_list<int64_t> shape) {
         return decl_b(b, nm.f("%s", n), RAD_BF16, shape);
     };
@@ -999,19 +1122,19 @@ static int moe_buffers(RadBuilder* b, Model& m, const MoeQ::Config& mc, int64_t 
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, k });
     mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { mc.n_expert + 1 });
     mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { mc.n_expert }, RAD_BUF_PERSIST);
-    mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * k });
-    mw.egu = bf("expert_gate_up", { T * k, 2 * F });
-    mw.eff.x = bf("expert_ff", { T * k, F });
+    mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { TR * k });
+    mw.egu = bf("expert_gate_up", { TR * k, 2 * F });
+    mw.eff.x = bf("expert_ff", { TR * k, F });
     if (m.trunk_rot) {
         /* The routed arm of a rotated trunk is int8 throughout: the gated product's rotated codes
          * at one scale a 128 of K, which the grouped GEMM's int8 rows read (MoeQ::a8). */
-        RAD_ARCH_TRY(mw.eff.declare_qs(b, nm, g, "expert_ff", F, T * k, true, false,
+        RAD_ARCH_TRY(mw.eff.declare_qs(b, nm, g, "expert_ff", F, TR * k, true, false,
                                        RAD_SCALE_GROUP));
         mw.eff.q8_fed = mw.eff.q8_rot = true;
     } else {
-        RAD_ARCH_TRY(mw.eff.declare_qs(b, nm, g, "expert_ff", F, T * k));
+        RAD_ARCH_TRY(mw.eff.declare_qs(b, nm, g, "expert_ff", F, TR * k));
     }
-    mw.edn = bf("expert_down", { T * k, E });
+    mw.edn = bf("expert_down", { TR * k, E });
     if (m.trunk_rot) {
         /* The routed gate_up reads the norm's own codes where it writes them, else a rotated int8
          * copy of the block input that MoeQ writes once a layer (Wire::hr). */
@@ -1050,6 +1173,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * real max_tok (RadBuildCtx::shape_probe). */
     static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
+    if (!ctx->shape_probe && m.tile_i32_h) rad_dev_free(m.tile_i32_h, RAD_MEM_HOST_PINNED);
     m = Model{};
     m.nm = Names(ctx->scope);
     auto& g = m.g;
@@ -1096,6 +1220,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.n_expert = mc.n_expert_all = s.experts;
     mc.top_k = s.top_k;
     mc.sigmoid_router = 1;
+    mc.router_fuse = 1;
     mc.route_scale = s.route_scale;
     mc.norm_topk = cfg(meta, "norm_topk_prob", 1) != 0;
     mc.n_group = s.groups;
@@ -1104,7 +1229,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.swiglu_step = 1;
     mc.swiglu_quant = 1;
     mc.allow_mxfp4 = 1;
-    mc.rows = g.max_tok;
+    mc.rows = std::min<int64_t>(g.max_tok, LingMla::kScratchRows);
     /* GPTQ calibration (RADIANCE_CALIB_DIR): the tap writes each expert's down Hessian over its
      * whole width, so a calibration run gives every rank whole experts (below). */
     mc.calib = calib_dir() != nullptr ? 1 : 0;
@@ -1264,7 +1389,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             rad_op_declared(b, m.norm_fed ? "ar_rmsnorm_had_quant_i8g" : "ar_rmsnorm_quant_fp8") != 0;
         m.fold_ar = !dump_on && !fold_off && ar_op_ok;
     }
-    RAD_ARCH_TRY(buffers(b, m));
+    const int64_t real_tok = ctx->shape_probe && g_model[rad_build_slot(ctx)].g.max_tok > 0
+                                 ? g_model[rad_build_slot(ctx)].g.max_tok
+                                 : g.max_tok;
+    RAD_ARCH_TRY(buffers(b, m, real_tok));
     RAD_ARCH_TRY(moe_buffers(b, m, mc, shared_g8));
     if (mc.n_ff_shared > 0 && m.mw.sgate) {
         m.op_shared_one = rw(b,
@@ -1370,9 +1498,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       f.mix_fold ? m.x : 0, 0, f.mix_ar_in));
         const char* ap = nm.ckpt("%s.attention", pre);
         if (lay.mla) {
-            const int64_t real_tok = ctx->shape_probe && g_model[rad_build_slot(ctx)].g.max_tok > 0
-                                         ? g_model[rad_build_slot(ctx)].g.max_tok
-                                         : g.max_tok;
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, s, l, m.aw, ap, m.latent, real_tok));
         } else {
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.state));
@@ -1403,6 +1528,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.mw, msrc[(size_t)l], m.fold_ar, f.mlp_add,
                                          f.mlp_ar_in, f.mlp_ar_out));
         }
+    }
+    for (int l = 0; l + 1 < (int)s.n_layer; ++l) {
+        if (!m.layers[(size_t)l].dense && !m.layers[(size_t)(l + 1)].dense)
+            m.layers[(size_t)l].moe.xp_next = &m.layers[(size_t)(l + 1)].moe;
     }
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         constexpr int64_t kPfBytes = (int64_t)8 << 20;
@@ -1470,9 +1599,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.gain = decl_w(b, nn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                         grp_layer(l));
         RAD_ARCH_TRY(d.norm.declare(b, g, d.gain, mt.x, m.act, g.n_embd));
-        const int64_t real_tok = ctx->shape_probe && g_model[rad_build_slot(ctx)].g.max_tok > 0
-                                     ? g_model[rad_build_slot(ctx)].g.max_tok
-                                     : g.max_tok;
         LingMla::Wire daw = m.aw;
         daw.out = m.y;
         RAD_ARCH_TRY(d.attn.declare(b, nm, g, s, l, daw, nm.ckpt("%s.attention", pre), m.latent,
@@ -1511,8 +1637,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             rad_note(b,
                      "Ling-3.0 (bailing_hybrid): absorbed MLA prefill (decompressed path requires "
-                     "max-num-seqs <= %lld, max-tok <= %lld, and libr4d decompressed MLA ops)",
-                     (long long)LingMla::kMaxPrefillSeq, (long long)LingMla::kScratchRows);
+                     "max-num-seqs <= %lld and libr4d decompressed MLA ops)",
+                     (long long)LingMla::kMaxPrefillSeq);
         }
     }
     return RAD_OK;
@@ -1543,6 +1669,115 @@ static void dump(RadCtx* c, const RadBatch* batch, rad_buf x, int64_t E, int lay
     }
 }
 
+/* Build and asynchronously upload all tiled-prefill cu/ql/ctx tuples once per step. */
+static bool prepare_tile_plan(RadCtx* c, Model& m, const RadBatch* batch, bool need_kda,
+                              TilePlan* tp) {
+    *tp = TilePlan{};
+    const int64_t T = batch->n_tok, S = batch->n_seq;
+    if (T <= LingMla::kScratchRows) return true;
+    if (!m.b_tile_i32) {
+        rad_step_fail(c, "bailing_hybrid tiled prefill buffer tile_i32 was not declared");
+        return false;
+    }
+    if (!m.tile_i32_tried) {
+        m.tile_i32_tried = true;
+        m.tile_i32_h = static_cast<int32_t*>(rad_dev_alloc(
+            (int64_t)Model::kTileSlots * Model::kTileStride * (int64_t)sizeof(int32_t),
+            RAD_MEM_HOST_PINNED));
+    }
+    if (!m.tile_i32_h) {
+        rad_step_fail(c, "bailing_hybrid tiled prefill failed to allocate pinned host ring");
+        return false;
+    }
+    int32_t* d = static_cast<int32_t*>(rad_buf_ptr(c, m.b_tile_i32));
+    if (!d) {
+        rad_step_fail(c, "bailing_hybrid tiled prefill tile_i32 device pointer is null");
+        return false;
+    }
+    int32_t* h = m.tile_i32_h + (m.tile_ring++ % Model::kTileSlots) * Model::kTileStride;
+    int32_t used = 0;
+    auto push = [&](int32_t a, int32_t b, int32_t cc, int32_t* off_out) -> bool {
+        if (used + 3 > Model::kTileStride) {
+            rad_step_fail(c, "bailing_hybrid tiled prefill exceeded kTileMaxEntries");
+            return false;
+        }
+        *off_out = used;
+        h[used] = a;
+        h[used + 1] = b;
+        h[used + 2] = cc;
+        used += 3;
+        return true;
+    };
+    if (need_kda) {
+        if (S > 1 && (!batch->cu_seqlens_h || !batch->ctx_lens_h)) {
+            rad_step_fail(c, "bailing_hybrid KDA tiled prefill requires cu_seqlens_h and ctx_lens_h");
+            return false;
+        }
+        int64_t D = 0, DT = 0;
+        batch_split(batch, &D, &DT);
+        const int64_t P = S - D;
+        const int64_t ck = batch->ckpt_cut;
+        const bool ck_split = P == 1 && D == 0 && ck > 0 && ck < T && batch->ckpt_cu;
+        for (int64_t s = D; s < S; ++s) {
+            const int64_t seq_lo = batch->cu_seqlens_h ? (int64_t)batch->cu_seqlens_h[s] : 0;
+            const int64_t seq_hi = batch->cu_seqlens_h ? (int64_t)batch->cu_seqlens_h[s + 1] : T;
+            const int64_t ctx0 = batch->ctx_lens_h ? (int64_t)batch->ctx_lens_h[s]
+                               : (batch->positions_h ? (int64_t)batch->positions_h[0]
+                                                     : (int64_t)batch->max_ctx_len);
+            for (int64_t p = seq_lo; p < seq_hi;) {
+                int64_t n = std::min<int64_t>(LingMla::kScratchRows, seq_hi - p);
+                if (ck_split && p < ck && ck < p + n) n = ck - p;
+                if (tp->n_kda >= TilePlan::kMaxEntries) {
+                    rad_step_fail(c, "bailing_hybrid KDA tiled prefill exceeded kTileMaxEntries");
+                    return false;
+                }
+                int32_t off = 0;
+                if (!push(0, (int32_t)n, (int32_t)(ctx0 + (p - seq_lo)), &off)) return false;
+                TilePlan::KdaEntry& e = tp->kda[tp->n_kda++];
+                e.r0 = p;
+                e.n = n;
+                e.seq = s;
+                e.off = off;
+                e.snap_ckpt = ck_split && p + n == ck;
+                p += n;
+            }
+        }
+    }
+    if (S == 1) {
+        const auto* kb = kv_batch(batch, m.latent);
+        const int64_t cap = kb && kb->block_table_pitch > 0
+                                ? kb->block_table_pitch * LingMla::kBlock
+                                : 0;
+        const int64_t raw_base = batch->ctx_lens_h ? (int64_t)batch->ctx_lens_h[0]
+                               : (batch->positions_h ? (int64_t)batch->positions_h[0]
+                               : (batch->max_ctx_len > 0 ? (int64_t)batch->max_ctx_len : 0));
+        for (int64_t r0 = 0; r0 < T; r0 += LingMla::kScratchRows) {
+            const int64_t sub = std::min<int64_t>(LingMla::kScratchRows, T - r0);
+            const int64_t raw_hist = raw_base + r0;
+            const int64_t hist = cap > 0 ? std::min<int64_t>(raw_hist, cap) : raw_hist;
+            if (tp->n_mla >= TilePlan::kMaxEntries) {
+                rad_step_fail(c, "bailing_hybrid MLA tiled prefill exceeded kTileMaxEntries");
+                return false;
+            }
+            int32_t off = 0;
+            if (!push(0, (int32_t)sub, (int32_t)hist, &off)) return false;
+            TilePlan::MlaEntry& e = tp->mla[tp->n_mla++];
+            e.r0 = r0;
+            e.sub = sub;
+            e.hist = hist;
+            e.off = off;
+        }
+    }
+    if (used > 0) {
+        if (rad_memcpy_async(d, h, (int64_t)used * (int64_t)sizeof(int32_t), rad_stream(c)) != RAD_OK) {
+            rad_step_fail(c, "bailing_hybrid tiled prefill async upload failed");
+            return false;
+        }
+    }
+    tp->dev = d;
+    return true;
+}
+
 /* A draft pass as GLM-5.3's (glm5next.cpp): the head's inputs, its MLA layer over every row (a
  * history pass fills the draft layer's latent cache for all of them), then on the proposal rows the
  * residual join, the routed feed-forward and the head. */
@@ -1552,14 +1787,17 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         return;
     }
     const int64_t T = batch->n_tok;
+    TilePlan tp{};
+    if (T > LingMla::kScratchRows && !prepare_tile_plan(c, m, batch, /*need_kda=*/false, &tp))
+        return;
     m.mtp.step_inputs(c, batch);
     auto& l = m.draft;
     l.norm.step(c, T);
     if (batch->draft_pass < 0 && batch->n_draft_out <= 0) {
-        l.attn.step(c, batch, false, /*kv_only=*/true);
+        l.attn.step(c, batch, false, /*kv_only=*/true, &tp);
         return;
     }
-    l.attn.step(c, batch);
+    l.attn.step(c, batch, false, false, &tp);
     m.mtp.step_join(c, batch, m.y);
     const int64_t hr = GlmMtp::head_rows(batch);
     if (m.op_shared_one && hr > 0) RAD_ISSUE_N(c, m.op_shared_one, hr, brows(m.mw.sgate, hr));
@@ -1582,6 +1820,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         draft_pass(c, m, batch);
         return;
     }
+    TilePlan tp{};
+    if (T > LingMla::kScratchRows && !prepare_tile_plan(c, m, batch, /*need_kda=*/true, &tp))
+        return;
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x, T));
     if (m.media) m.mrows.step(c, batch, m.x, T);
     if (m.embed_ar && (!m.fold_ar || !m.layers[0].norm.takes_ar(T)))
@@ -1593,9 +1834,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool skip_ar =
             m.fold_ar && (l.dense ? l.mlp.nq_h.takes_ar(T) : l.moe.nq_h.takes_ar(T));
         if (l.mla)
-            l.attn.step(c, batch, skip_ar);
+            l.attn.step(c, batch, skip_ar, false, &tp);
         else
-            l.kda.step(c, batch, skip_ar);
+            l.kda.step(c, batch, skip_ar, &tp);
         if (l.op_add) RAD_ISSUE_N(c, l.op_add, T, brows(m.x, T), brows(m.y, T), brows(m.x, T));
         dump(c, batch, m.x, E, (int)i, "attn");
         if (l.dense)

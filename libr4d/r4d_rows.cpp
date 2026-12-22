@@ -1648,6 +1648,10 @@ static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE
                                                        C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
                                                        C_IN("dtype", "f32") };
+static const RadConstraint cRouterSigmoidGemmTopkScatter[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
+};
 /* The selection's bounds and the skinny GEMM's decode band: four 16-row tiles. */
 static const RadConstraint cRouterGemmTopkScatter[] = {
     C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
@@ -1752,6 +1756,14 @@ static const RadConstraint cGemmNt64[] = {
  * mostly clamped rows; those shapes (the GDN a|b at 48, the shared-expert gate at 1) stay skinny. */
 static const RadConstraint cGemmNtTiled[] = {
     C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
+};
+/* Prefill BF16->F32 WMMA row for gemm_nt_f32 with bf16 weights (w_dtype=bf16). Callers that omit
+ * w_dtype (f32 default), pass w_dtype=f32, M <= 64, N < 64, or K % 64 != 0 stay on libgeneric's
+ * gemm_nt_f32_bf16. */
+static const RadConstraint cGemmNtF32Bf16Wmma[] = {
+    C_GE("M", 65), C_LE("M", 65535), C_GE("N", 64), C_LE("N", 65536),
+    C_GE("K", 64), C_DIV("K", 64), C_LE("K", 16384),
+    C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
 };
 /* The same GEMM over a bf16x12 weight (r4d_gemm_bf16x12_nt_m64.hip): the skinny bands, K in whole
  * 32-blocks. The M <= 16 row is the m64 row under its own name, so decode has a tuning entry of
@@ -4416,6 +4428,12 @@ ROW_DEV("gemm_bf16_nt_tiled", "gemm_nt", "gemm",
     "bf16 A / W / C, fp32 accumulate. BYTE-IDENTICAL to gemm_bf16_nt_m64: the same WMMA sequence a tile and the same split count, the slices summed in the same order from 0.f",
     R4D_PRIO_GEMM_BF16_TILED, cGemmNtTiled, ROW(tGemmBf16Tiled), nullptr, nullptr, nullptr, r4d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr, r4d_shape_gemm_nt),
 
+ROW_DEV_NOTUNE("gemm_nt_f32_bf16_wmma", "gemm_nt_f32", "gemm",
+    "BF16->F32 prefill GEMM C[M,N] = A[M,K] @ W[N,K]^T on RDNA4 WMMA tiled kernel",
+    "65 <= M <= 65535; 64 <= N <= 65536; 64 <= K <= 16384 and K%64; w_dtype=bf16; pitched A/Y (lda%8==0), contiguous W, 16B aligned A/W",
+    "bf16 A / W, f32 C, fp32 accumulate (SK=1)",
+    R4D_PRIO_GEMM_BF16_TILED, cGemmNtF32Bf16Wmma, r4d_rad_gemm_nt_f32_wmma, nullptr, nullptr, nullptr, r4d_shape_gemm_nt_f32),
+
 ROW_DEV_NOTUNE("gemm_bf16_nt_multi", "gemm_nt_multi", "gemm",
     "up to three gemm_nt over one or two activations at one M and K, one launch",
     "M >= 1; K%16; N0, N1, N2 runtime; bf16",
@@ -4664,6 +4682,24 @@ ROW_DEV_NOTUNE("scale_rows_bf16", "scale_rows", "elem",
     "any M and n; the scalar stream is [M] or [M, 1]",
     "bf16 in and out, fp32 arithmetic",
     R4D_PRIO_ONLY, cScaleRows, r4d_rad_scale_rows, nullptr, nullptr, nullptr, r4d_shape_scale_rows),
+
+ROW_DEV_NOTUNE("router_sigmoid_topk_f32", "router_sigmoid_topk", "moe",
+    "RDNA4 DPP sigmoid correction-bias routing, one wave32 per row",
+    "single group, experts <= 512, top_k <= 32",
+    "f32 logits, bias and weights; i32 ids",
+    R4D_PRIO_ONLY, cRouterSigmoid, r4d_rad_router_sigmoid_topk, nullptr, nullptr, nullptr, r4d_shape_router_sigmoid_topk),
+
+ROW_DEV_NOTUNE("router_sigmoid_topk_scatter_f32", "router_sigmoid_topk_scatter", "moe",
+    "RDNA4 DPP sigmoid correction-bias routing, stable counting sort and optional ungated shared gate in one launch",
+    "single group, experts <= 512, top_k <= 32, M*top_k <= 1024",
+    "f32 logits, bias and weights; i32 ids, sorted slots, offsets, counts and optional inverse; bf16 gate",
+    R4D_PRIO_ONLY, cRouterSigmoidScatter, r4d_rad_router_sigmoid_topk_scatter, nullptr, nullptr, nullptr, r4d_shape_router_sigmoid_topk_scatter, nullptr, r4d_fuse_router_sigmoid_topk_scatter),
+
+ROW_DEV("router_sigmoid_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatter", "moe",
+    "bf16 router GEMM (f32 logits), RDNA4 DPP sigmoid correction-bias routing and stable counting sort in one launch -- the last workgroup of the GEMM ranks and sorts",
+    "M <= 64 and M*top_k <= 1024; n_expert <= 512, top_k <= min(n_expert, 32); K a multiple of 16",
+    "bf16 activation and router weight, optional f32 bias; f32 logits and weights, i32 ids, sorted slots, offsets, counts and optional inverse out",
+    R4D_PRIO_ONLY, cRouterSigmoidGemmTopkScatter, NOTUNE, r4d_rad_router_sigmoid_gemm_topk_scatter_init, r4d_rad_router_sigmoid_gemm_topk_scatter_fini, r4d_rad_router_sigmoid_gemm_topk_scatter, nullptr, nullptr, nullptr, r4d_shape_router_sigmoid_gemm_topk_scatter),
 
 ROW_DEV("router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
     "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup of the GEMM ranks -- and optionally the shared expert's one-column gate beside it",
@@ -5708,6 +5744,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_rel_h128_gqa8_bf16kv", "attn_rel_h128_gqa8_i8kv",
         "gemm_nt_f32_bf16",
         "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32",
+        "router_sigmoid_gemm_topk_scatter_bf16",
         "loop_ctl_bf16", "loop_ctl_blend_bf16", "plane_copy_bf16",
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",

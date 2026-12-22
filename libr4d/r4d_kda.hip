@@ -14,9 +14,11 @@
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_fwht.h"
+#include "r4d_gdn_wmma.h"
 
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -132,6 +134,22 @@ __device__ __forceinline__ void kda_replay_body(void* state, const int* idx, con
     for (int d = 0; d < 4; ++d) kda_set<SDT, true>(state, sb + lane + d * 32, s[d]);
 }
 
+__device__ __forceinline__ float kda_fast_expf(float x) {
+    const float c = fminf(fmaxf(x, -88.0f), 88.0f);
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_exp2f(c * 1.4426950408889634074f);
+#else
+    return expf(c);
+#endif
+}
+__device__ __forceinline__ float kda_fast_rcpf(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_rcpf(x);
+#else
+    return 1.0f / x;
+#endif
+}
+
 template <int R, int SDT>
 __device__ __forceinline__ void kda_rows_body(const uint16_t* q, const uint16_t* k,
                                               const uint16_t* v, const uint16_t* g,
@@ -221,11 +239,12 @@ __device__ __forceinline__ void kda_rows_body(const uint16_t* q, const uint16_t*
             sq += qv[d] * qv[d];
             sk += kv[d] * kv[d];
             const float raw = bf16w_lo(cur.g[d]);
-            decay[d] = expf(j.lower / (1.0f + expf(-gain * (raw + shift[d]))));
+            decay[d] = kda_fast_expf(
+                j.lower * kda_fast_rcpf(1.0f + kda_fast_expf(-gain * (raw + shift[d]))));
         }
         const float qi = j.scale * rsqrtf(r4d_wave_sum(sq) + j.eps),
                     ki = rsqrtf(r4d_wave_sum(sk) + j.eps);
-        const float b = 1.0f / (1.0f + expf(-bf16w_lo(cur.beta)));
+        const float b = kda_fast_rcpf(1.0f + kda_fast_expf(-bf16w_lo(cur.beta)));
         float predicted[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) predicted[r] = 0;
@@ -245,27 +264,31 @@ __device__ __forceinline__ void kda_rows_body(const uint16_t* q, const uint16_t*
             predicted[r] = r4d_wave_sum(predicted[r]);
             value[r] = bf16w_lo(cur.value[r]);
         }
-        if (j.anchor && j.verify) {
-            const int f = 1 + (t - begin) * 385;
-            if (e0 == 0) {
+        if constexpr (R == 4) {
+            if (j.anchor && j.verify) {
+                const int f = 1 + (t - begin) * 385;
+                if (e0 == 0) {
 #pragma unroll
-                for (int d = 0; d < 4; ++d) {
-                    const int c = lane + 32 * d;
-                    kda_set<SDT, false>(j.state, factor_offset(fb, f + c, j.ss2), kv[d]);
-                    kda_set<SDT, false>(j.state, factor_offset(fb, f + 256 + c, j.ss2), decay[d]);
+                    for (int d = 0; d < 4; ++d) {
+                        const int c = lane + 32 * d;
+                        kda_set<SDT, false>(j.state, factor_offset(fb, f + c, j.ss2), kv[d]);
+                        kda_set<SDT, false>(j.state, factor_offset(fb, f + 256 + c, j.ss2),
+                                            decay[d]);
+                    }
+                    if (!lane) kda_set<SDT, false>(j.state, factor_offset(fb, f + 384, j.ss2), b);
                 }
-                if (!lane) kda_set<SDT, false>(j.state, factor_offset(fb, f + 384, j.ss2), b);
-            }
-            if (!lane) {
-                static_assert(R == 4, "the packed factor store is the four-row wave's");
-                const int vb0 = f + 128 + e0;
-                const long vbase = factor_offset(fb, vb0, j.ss2);
-                if ((vb0 % 128) + R <= 128 && vbase % 4 == 0)
-                    kda_set_run4<SDT>(j.state, vbase, value);
-                else
+                if (!lane) {
+                    static_assert(R == 4, "the packed factor store is the four-row wave's");
+                    const int vb0 = f + 128 + e0;
+                    const long vbase = factor_offset(fb, vb0, j.ss2);
+                    if ((vb0 % 128) + R <= 128 && vbase % 4 == 0)
+                        kda_set_run4<SDT>(j.state, vbase, value);
+                    else
 #pragma unroll
-                    for (int r = 0; r < R; ++r)
-                        kda_set<SDT, false>(j.state, factor_offset(fb, vb0 + r, j.ss2), value[r]);
+                        for (int r = 0; r < R; ++r)
+                            kda_set<SDT, false>(j.state, factor_offset(fb, vb0 + r, j.ss2),
+                                                value[r]);
+                }
             }
         }
         float result[R];
@@ -325,6 +348,14 @@ __global__ __launch_bounds__(128) void kda_rows_kernel(const uint16_t* q, const 
     kda_rows_body<R, SDT>(q, k, v, g, beta, alog, bias, state_ptr, out, idx, cu, accepted_ptr, init,
                           meta);
     if constexpr (Chain::on) r4d_chain_done();
+}
+
+static bool kda_r8_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("R4D_KDA_R8");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
 }
 
 template <class Pitch>
@@ -429,6 +460,14 @@ int kda_launch(const RadArgs* a, RadStream stream) {
                                     dim3(32, (unsigned)H, seqs), dim3(128), 0, j.state, j.idx,
                                     j.cu, j.accepted, j.init, static_cast<KdaMeta>(j));
             if (rc != RAD_OK) return rc;
+        }
+        if (!j.verify && j.tokens >= 32 && (unsigned)H * seqs >= 16u && kda_r8_enabled()) {
+            constexpr int kRows = 8;
+            return R4D_EMIT(stream, (kda_rows_kernel<kRows, SDT, Chain>),
+                            dim3(32 / kRows, (unsigned)H, seqs), dim3(128), 0, j.input[0],
+                            j.input[1], j.input[2], j.input[3], j.input[4], j.alog, j.bias,
+                            j.state, j.out, j.idx, j.cu, j.accepted, j.init,
+                            static_cast<KdaMeta>(j));
         }
         constexpr int kRows = 4;
         return R4D_EMIT(stream, (kda_rows_kernel<kRows, SDT, Chain>),

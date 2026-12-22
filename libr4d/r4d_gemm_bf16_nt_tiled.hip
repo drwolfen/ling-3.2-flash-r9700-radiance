@@ -265,3 +265,27 @@ extern "C" int r4d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
                                   f32_c);
   return e == 0 ? RAD_OK : R4D_NO(e < 0 ? RAD_E_SHAPE : RAD_E_DEVICE);
 }
+
+/* gemm_nt_f32 (w_dtype=bf16, M >= 65) on the already-compiled CT=float tiled WMMA kernel.
+ * Unchained prefill entry point; rejects unsupported strides, alignments, or shapes so callers
+ * outside this contract stay on libgeneric's gemm_nt_f32_bf16. */
+extern "C" int r4d_rad_gemm_nt_f32_wmma(const RadArgs* a, RadStream s) {
+  GemmOps g;
+  int rc = gemm_ops(a, &g, 0, 0, /*pitched=*/1);
+  if (rc != RAD_OK) return rc;
+  if (g.a->dtype != RAD_BF16 || g.b->dtype != RAD_BF16 || g.y->dtype != RAD_F32)
+    return R4D_NO(RAD_E_DTYPE);
+  if (g.M < 65 || g.M > 65535 || g.N < 64 || g.N > 65536 || g.K < BT_BK || g.K > 16384 ||
+      (g.K % BT_BK))
+    return R4D_NO(RAD_E_SHAPE);
+  if (g.b->rank != 2 || g.b->shape[0] != g.N || g.b->shape[1] != g.K)
+    return R4D_NO(RAD_E_SHAPE);
+  if (!r4d_contig(g.b) || g.lda % 8) return R4D_NO(RAD_E_STRIDE);
+  if (!r4d_bf16_gemm_chunk_rows(g.M, g.N, g.K, 64, 64)) return R4D_NO(RAD_E_SHAPE);
+  if (!r4d_aligned(g.y->data, 4)) return R4D_NO(RAD_E_ALIGN);
+  const int tile = r4d_gemm_bf16_nt_tiled_arm((int)g.M, (int)g.N);
+  const int e = gemm_bf16_tiled_p(r4d_addr(g.a), r4d_addr(g.b), r4d_addr(g.y), (int)g.M,
+                                  (int)g.K, (int)g.N, /*SK=*/1, tile, (long)(uintptr_t)s, g.lda,
+                                  g.ldc, /*f32_c=*/true);
+  return e == 0 ? RAD_OK : R4D_NO(e < 0 ? RAD_E_SHAPE : RAD_E_DEVICE);
+}

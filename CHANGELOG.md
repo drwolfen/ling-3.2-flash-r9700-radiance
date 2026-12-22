@@ -2,6 +2,33 @@
 
 All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` + `v2.7–v2.9` upstream ports & [Affinity](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) optimizations, tuned for dual AMD Radeon AI PRO R9700 `gfx1201` + dual Xeon AVX-512 hosts serving **OpenUncensored/Ling-3.2-flash-Uncensored**).
 
+## [v3.3.0] - 2026-12-22 ([compare `v3.2.0...v3.3.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.2.0...v3.3.0))
+
+### Pass 6 & Pass 7 Gap-Closure Release: `2.04×–2.33×` Cold Prefill, `44.46 tok/s` Peak Decode, `20.09 tok/s` @ `130.1K` ([`docs/benchmarks-v3.3.0.md`](docs/benchmarks-v3.3.0.md), [`docs/pass6-pass7-retrospective-v3.3.md`](docs/pass6-pass7-retrospective-v3.3.md))
+- **32K Tiled Prefill (`TilePlan` + `prefill-span: 4` + `prefill-span-first: on`) & Tape-Guard Fix ([`5f7ce947`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/5f7ce947)):**
+  - Enabled safe `32768`-token tiled prefill with `b_tile_i32` conditional declaration gated on `real_tok > LingMla::kScratchRows` (preserving `probe_arena_levels()`).
+  - Fixed `33K → 130K` HTTP `503` crash (`core/runtime/ctx.cpp:1072`: `if (b->n_tok > 8192) return 0;`), preventing MTP drafter catch-up passes (`draft_pass == -1`, `phase == RAD_PHASE_DECODE`, `n_tok == 32768`) from entering the tape recorder.
+  - Raised cold prefill **`2.04×–2.33×`**: `19.6K` **`1,638.7 tok/s`**, `33.9K` **`1,734.0 tok/s`**, `67.7K` **`1,721.1 tok/s`**, `130.1K` **`1,529.4 tok/s`** (`85.07 s`, `-88.6 s` vs `v3.2.0`); `46.3K` agentic cold TTFT **`27.55 s`** (`2.25×` faster).
+- **Multi-Level `PrefillStager` (`stage_min_env = 4097`, `60%` Ring Guard) ([`5f7ce947`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/5f7ce947)):**
+  - Raised ahead-staging guard `50% → 60%` and gated per-level staging rings at `>= 4097` tokens (`RADIANCE_PREFILL_STAGE_MIN_ROWS=4097`), eliminating the warm-turn eviction storm (`mover` h2d **`1,805 → 576.54 GiB`**, `-68.1%`; warm median TTFT **`10.38 → 7.577 s`**; `<= 4096` loan `4.78 → 8.30 GiB`; `<= 32` loan `10.33 GiB`).
+- **`CPU-TAIL` AVX-512BW `T0` Prefetch, `t23` & Phase C Row-Ahead Prefetch ([`1aeff57c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/1aeff57c)):**
+  - Switched default `RADIANCE_CPU_TAIL_PF` `1 (NTA) → 2 (T0)` and `RADIANCE_CPU_TAIL_THREADS` `22 → 23`; added outer row-ahead prefetch for Phase C (`nb <= 4`, fixing prior 0% prefetch for `fc=384, nb=3`) and Phase A, bumped `kDnChunk` `64 → 128`, added AVX-512F `expf`/`bfr`/`swiglu_128` and fused Phase B.
+  - Live `CPU-TAIL` reached **`68.9–70.2 GB/s` / `462–488 us/layer`** (`0` merge timeouts across `233,655` layers).
+- **KDA `R=8` + Hardware Fast-Math (`1.71×` on `H=32, T=8192` Anchored Prefill) ([`a83c744c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/a83c744c)):**
+  - Replaced `BT=16` chunkwise WMMA experiment (`0.99×` at `M=8192` and skipped `state_form=anchor`) with `kda_fast_expf` (`__builtin_amdgcn_exp2f`) / `kda_fast_rcpf` (`__builtin_amdgcn_rcpf`) + `R=8` rows/wave (`R4D_KDA_R8` default on). `0` VGPR spills (`92–97` VGPRs), `0 B` LDS, `0 B` scratch, `st_rel = 2.16e-9`.
+- **Affinity `v6.16.0` & Upstream `v2.12.0` Ports ([`7cf6e526`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/7cf6e526)):**
+  - Coalesced `uint64_t` P2P `wht6` all-reduce, `exact_reg`, fused `router_sigmoid_group_topk_scatter`, `gemm_nt_f32_bf16_wmma` (`5/5` PASS, `106.69 TF/s` @ `M=8192`), `r4d_moe_iqr.hip` `6 → 0` VGPR spills, `mla_attn_paged_i8kv MR<2,4>` (`8/8` selftest PASS), safety/prefix/copyless loan refill.
+
+### Verified
+- `253/253` CTests (`TEST_JOBS=8`), Rust workspace (`-D warnings`), `audit_cpu_isa.py` (`0` violations), `artifact_sums.sh` (all match), `r4d_selftest` (`0` failures), `CPU_TAIL_CHECK=1` (`rel l2 3.25e-4..4.20e-4`, `0` timeouts).
+- `bench_verbosity_iq.py --reasoning-effort low`: **`10/10` PASS (`35.63 tok/s`, peak `46.05`)**.
+- `verify_ling32_gpu.py`: **`9/9` PASS (`61.74%` MTP accept)**.
+- `bench_ling32.py`: **`12/12` NIAH PASS** (`c=1` `33.98–35.28`, `c=2` **`44.43 tok/s`**, `33.9K` `1,734.0`, `67.7K` `1,721.1`, `130.1K` `1,529.4 tok/s`, warm `0.29 s`, clean 100%-cached `130.1K` decode **`20.09 tok/s`** w/ `MR=0`).
+- `bench_hermes_agentic.py`: **`0` stalls** (`46.3K` cold `27.55 s`, warm median TTFT `7.577 s`, peak decode **`44.46 tok/s`**, wall `138.31 s`).
+- Hermes 3× sampler stress: **`path=3/3 reg35c=3/3` PASS**.
+
+---
+
 ## [v3.2.0] - 2026-12-15 ([compare `v3.0.0...v3.2.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.0.0...v3.2.0))
 
 ### Pass 4 & Pass 5 Holistic `gfx1201` Optimization, VRAM Residency Expansion & Hermes Live-Session Hardening ([`docs/benchmarks-v3.2.0.md`](docs/benchmarks-v3.2.0.md), [`docs/pass4-pass5-holistic-retrospective-v3.2.md`](docs/pass4-pass5-holistic-retrospective-v3.2.md))

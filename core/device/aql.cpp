@@ -88,6 +88,7 @@
 namespace rad {
 
 int aql_vmem_device_of(const void* addr, int* dev);
+bool aql_vmem_extent(uintptr_t addr, uintptr_t* lo, uintptr_t* hi);   /* the reservation holding addr */
 
 namespace {
 void stamp_hold(hsa_signal_t h, bool on);
@@ -1952,11 +1953,22 @@ Loc locate(const void* p, const Stream* s, const void** gpu) {
             hsa_device_type_t t;
             if (hsa_agent_get_info(info.agentOwner, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS)
                 return kPageable;
+            /* The size the runtime reports for an HSA_VMEM pointer can run past the reservation
+             * it is in, and an entry for that tail would keep calling whatever the host later maps
+             * there (a new malloc arena, say) device memory, until the next invalidation. Cache only
+             * the part inside the reservation, and nothing for a VMEM address in none. */
+            uintptr_t klo = (uintptr_t)info.agentBaseAddress, khi = klo + (uintptr_t)info.sizeInBytes;
+            bool keep = true;
+            if (info.type == HSA_EXT_POINTER_TYPE_HSA_VMEM) {
+                uintptr_t rlo = 0, rhi = 0;
+                if (aql_vmem_extent((uintptr_t)p, &rlo, &rhi)) { klo = std::max(klo, rlo); khi = std::min(khi, rhi); }
+                else keep = false;
+            }
             if (t == HSA_DEVICE_TYPE_CPU) {
-                loc_keep(info.agentBaseAddress, info.sizeInBytes, 0, 0, gen);
+                if (keep && khi > klo) loc_keep((const void*)klo, (size_t)(khi - klo), 0, 0, gen);
                 return kHost;
             }
-            loc_keep(info.agentBaseAddress, info.sizeInBytes, 0, info.agentOwner.handle, gen);
+            if (keep && khi > klo) loc_keep((const void*)klo, (size_t)(khi - klo), 0, info.agentOwner.handle, gen);
             return info.agentOwner.handle == s->agent.handle ? kDevLocal : kDevPeer;
         }
         case HSA_EXT_POINTER_TYPE_IPC:
@@ -4334,6 +4346,14 @@ std::vector<VRes>                                            g_vres;
 struct VMap { hsa_amd_vmem_alloc_handle_t h{}; bool host = false; int64_t bytes = 0; };
 std::unordered_map<uintptr_t, VMap>                          g_vmaps;
 
+/* The reservation holding `addr`: its [base, end). False for an address in none. */
+bool vres_extent(uintptr_t a, uintptr_t* lo, uintptr_t* hi) {
+    std::lock_guard<std::mutex> lk(g_vres_mu);
+    for (const VRes& r : g_vres)
+        if (a >= r.base && a < r.end) { *lo = r.base; *hi = r.end; return true; }
+    return false;
+}
+
 int vres_ord(const void* addr) {
     const uintptr_t a = (uintptr_t)addr;
     std::lock_guard<std::mutex> lk(g_vres_mu);
@@ -5494,6 +5514,8 @@ int aql_vmem_device_of(const void* addr, int* dev) {
     *dev = d;
     return RAD_OK;
 }
+
+bool aql_vmem_extent(uintptr_t a, uintptr_t* lo, uintptr_t* hi) { return vres_extent(a, lo, hi); }
 
 std::string aql_foreign_holders(int ord) {
     if (!aql::G().ok || ord < 0 || ord >= (int)aql::G().dev.size()) return std::string();

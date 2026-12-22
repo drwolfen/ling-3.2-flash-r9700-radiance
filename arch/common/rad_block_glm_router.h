@@ -33,6 +33,7 @@ struct GlmRouter {
     Config c{};
     Wire w{};
     rad_weight projection = 0, correction = 0, correction_vl_w = 0;
+    uint32_t w_dtype = RAD_F32;
     rad_op op_project = 0, op_select = 0, op_select_vl = 0;
     SplitF32Proj split{};
 
@@ -52,7 +53,8 @@ struct GlmRouter {
         RAD_ARCH_TRY(map_copy(b, cn, src.correction));
         const uint32_t pdt = weight_codes_dtype(b, pn, RAD_F32);
         const bool w_bf16 = (pdt == RAD_BF16);
-        projection = decl_w(b, pn, w_bf16 ? RAD_BF16 : RAD_F32, { c.experts, g.n_embd },
+        w_dtype = w_bf16 ? RAD_BF16 : RAD_F32;
+        projection = decl_w(b, pn, w_dtype, { c.experts, g.n_embd },
                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(layer));
         correction = decl_w(b, cn, RAD_F32, { c.experts }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_layer(layer));

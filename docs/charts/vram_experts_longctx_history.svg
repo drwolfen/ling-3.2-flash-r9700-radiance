@@ -1,130 +1,85 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 445" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
   <defs>
-    <linearGradient id="vbg" x1="0" y1="0" x2="0" y2="1">
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#0f172a"/>
       <stop offset="100%" stop-color="#111827"/>
     </linearGradient>
-    <linearGradient id="slabBar" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#0284c7"/>
-    </linearGradient>
-    <linearGradient id="loanBar" x1="0" y1="0" x2="0" y2="1">
+    <linearGradient id="gDec" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#34d399"/>
       <stop offset="100%" stop-color="#059669"/>
     </linearGradient>
-    <linearGradient id="longBar" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#fbbf24"/>
-      <stop offset="100%" stop-color="#d97706"/>
-    </linearGradient>
-    <linearGradient id="bootBar" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#a78bfa"/>
-      <stop offset="100%" stop-color="#7c3aed"/>
+    <linearGradient id="gSlot" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
     </linearGradient>
   </defs>
-  <rect width="980" height="445" rx="14" fill="url(#vbg)"/>
-  <text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">VRAM Trunk Expert Residency, 130.1K Decode &amp; Warm Agentic TTFT (v1.0.0 → v3.2.0)</text>
-  <text x="32" y="59" fill="#94a3b8" font-size="12">Left: Trunk decode expert slots/card (↑) · Center: 130.1K long-context decode (↑) · Right: 130.1K warm TTFT &amp; agentic stalls (↓)</text>
+  <rect width="960" height="440" rx="14" fill="url(#bg)"/>
+  <text x="36" y="42" fill="#f8fafc" font-size="20" font-weight="700">130.1K Long-Context Decode &amp; Warm TTFT History (v2.1.0 to v3.3.0)</text>
+  <text x="36" y="64" fill="#94a3b8" font-size="12.5">Left: 130.1K Decode (tok/s, Higher Better) · Right: 130.1K Warm TTFT (seconds, Lower Better)</text>
 
-  <!-- Panel 1: Trunk Decode Expert Slots per Card (scale 0..6000 -> 216px = 0.036 px/slot, y0=344) -->
-  <rect x="24" y="80" width="320" height="320" rx="10" fill="#0b1220" stroke="#1e293b"/>
-  <text x="40" y="104" fill="#e2e8f0" font-size="13.5" font-weight="700">Trunk Decode Expert Slots / Card (↑)</text>
+  <!-- Left panel: 130.1K Decode (0..25 tok/s, y=350..120, 9.2px per tok/s) -->
+  <text x="255" y="100" text-anchor="middle" fill="#e2e8f0" font-size="13.5" font-weight="700">130.1K Decode (tok/s ↑)</text>
   <g stroke="#1e293b" stroke-width="1">
-    <line x1="66" y1="344" x2="330" y2="344"/>
-    <line x1="66" y1="272" x2="330" y2="272"/>
-    <line x1="66" y1="200" x2="330" y2="200"/>
-    <line x1="66" y1="128" x2="330" y2="128"/>
+    <line x1="65" y1="350" x2="455" y2="350"/>
+    <line x1="65" y1="304" x2="455" y2="304"/>
+    <line x1="65" y1="258" x2="455" y2="258"/>
+    <line x1="65" y1="212" x2="455" y2="212"/>
+    <line x1="65" y1="166" x2="455" y2="166"/>
+    <line x1="65" y1="120" x2="455" y2="120"/>
   </g>
-  <g fill="#64748b" font-size="10.5" text-anchor="end">
-    <text x="60" y="348">0</text>
-    <text x="60" y="276">2k</text>
-    <text x="60" y="204">4k</text>
-    <text x="60" y="132">6k</text>
+  <g fill="#94a3b8" font-size="11" text-anchor="end">
+    <text x="56" y="354">0</text>
+    <text x="56" y="308">5</text>
+    <text x="56" y="262">10</text>
+    <text x="56" y="216">15</text>
+    <text x="56" y="170">20</text>
+    <text x="56" y="124">25</text>
   </g>
-  <!-- v1.x: 450 -->
-  <rect x="74" y="327.8" width="38" height="16.2" rx="3" fill="url(#slabBar)"/>
-  <text x="93" y="322" text-anchor="middle" fill="#cbd5e1" font-size="10" font-weight="700">~450</text>
-  <text x="93" y="362" text-anchor="middle" fill="#94a3b8" font-size="10">v1.x</text>
-  <!-- v2.0: 1495 trunk (2007 tot - 512 L72) -->
-  <rect x="124" y="290.2" width="38" height="53.8" rx="3" fill="url(#slabBar)"/>
-  <text x="143" y="284" text-anchor="middle" fill="#cbd5e1" font-size="10" font-weight="700">1,495</text>
-  <text x="143" y="362" text-anchor="middle" fill="#94a3b8" font-size="10">v2.0</text>
-  <!-- v2.1: 2256 trunk (2768 tot - 512 L72) -->
-  <rect x="174" y="262.8" width="38" height="81.2" rx="3" fill="url(#slabBar)"/>
-  <text x="193" y="256" text-anchor="middle" fill="#cbd5e1" font-size="10" font-weight="700">2,256</text>
-  <text x="193" y="362" text-anchor="middle" fill="#94a3b8" font-size="10">v2.1</text>
-  <!-- v3.0: 2251 slab + 2602 lent = 4853 trunk (5365 tot) -->
-  <rect x="224" y="263.0" width="38" height="81.0" rx="3" fill="url(#slabBar)"/>
-  <rect x="224" y="169.3" width="38" height="93.7" rx="3" fill="url(#loanBar)"/>
-  <text x="243" y="163" text-anchor="middle" fill="#bae6fd" font-size="10.5" font-weight="700">4,853</text>
-  <text x="243" y="362" text-anchor="middle" fill="#94a3b8" font-size="10">v3.0</text>
-  <!-- v3.2: 3079 trunk slab + 2592 lent = 5671 trunk (5720 tot, L72=49) -->
-  <rect x="276" y="233.2" width="42" height="110.8" rx="3" fill="url(#slabBar)"/>
-  <rect x="276" y="139.8" width="42" height="93.4" rx="3" fill="url(#loanBar)"/>
-  <text x="297" y="133" text-anchor="middle" fill="#a7f3d0" font-size="11.5" font-weight="800">5,671</text>
-  <text x="297" y="362" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="700">v3.2</text>
-  <text x="40" y="386" fill="#64748b" font-size="9.8">ud-iq6kda (6.78 GiB) + balanced L72 (49) + profile (+818 trunk)</text>
+  <!-- v2.1.0: 0.75 -->
+  <rect x="85" y="343.1" width="66" height="6.9" rx="3" fill="url(#gSlot)"/>
+  <text x="118" y="336" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="700">0.75</text>
+  <text x="118" y="370" text-anchor="middle" fill="#cbd5e1" font-size="11">v2.1.0</text>
+  <!-- v3.0.0: 8.29 -->
+  <rect x="178" y="273.7" width="66" height="76.3" rx="4" fill="url(#gSlot)"/>
+  <text x="211" y="266" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="700">8.29</text>
+  <text x="211" y="370" text-anchor="middle" fill="#cbd5e1" font-size="11">v3.0.0</text>
+  <!-- v3.2.0: 11.75 -->
+  <rect x="271" y="241.9" width="66" height="108.1" rx="4" fill="url(#gSlot)"/>
+  <text x="304" y="234" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">11.75</text>
+  <text x="304" y="370" text-anchor="middle" fill="#cbd5e1" font-size="11">v3.2.0</text>
+  <!-- v3.3.0: 20.09 -->
+  <rect x="364" y="165.2" width="66" height="184.8" rx="4" fill="url(#gDec)"/>
+  <text x="397" y="157" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">20.09</text>
+  <text x="397" y="370" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="700">v3.3.0</text>
+  <text x="397" y="386" text-anchor="middle" fill="#64748b" font-size="9.5">26.8x vs v2.1</text>
 
-  <!-- Panel 2: 130.1K Long-Context Decode tok/s (0..12 tok/s -> 216px = 18px/tok/s, y0=344) -->
-  <rect x="354" y="80" width="298" height="320" rx="10" fill="#0b1220" stroke="#1e293b"/>
-  <text x="370" y="104" fill="#e2e8f0" font-size="13.5" font-weight="700">130.1K Context Decode (tok/s ↑)</text>
+  <!-- Right panel: 130.1K Warm TTFT (0..30s, y=350..120, 7.67px per s) -->
+  <text x="715" y="100" text-anchor="middle" fill="#e2e8f0" font-size="13.5" font-weight="700">130.1K Warm TTFT (s ↓)</text>
   <g stroke="#1e293b" stroke-width="1">
-    <line x1="390" y1="344" x2="638" y2="344"/>
-    <line x1="390" y1="272" x2="638" y2="272"/>
-    <line x1="390" y1="200" x2="638" y2="200"/>
-    <line x1="390" y1="128" x2="638" y2="128"/>
+    <line x1="525" y1="350" x2="915" y2="350"/>
+    <line x1="525" y1="273.3" x2="915" y2="273.3"/>
+    <line x1="525" y1="196.7" x2="915" y2="196.7"/>
+    <line x1="525" y1="120" x2="915" y2="120"/>
   </g>
-  <g fill="#64748b" font-size="10.5" text-anchor="end">
-    <text x="384" y="348">0</text>
-    <text x="384" y="276">4</text>
-    <text x="384" y="204">8</text>
-    <text x="384" y="132">12</text>
+  <g fill="#94a3b8" font-size="11" text-anchor="end">
+    <text x="516" y="354">0s</text>
+    <text x="516" y="277">10s</text>
+    <text x="516" y="200">20s</text>
+    <text x="516" y="124">30s</text>
   </g>
-  <!-- v2.1 pre: 0.75 -->
-  <rect x="404" y="330.5" width="44" height="13.5" rx="4" fill="#475569"/>
-  <text x="426" y="324" text-anchor="middle" fill="#94a3b8" font-size="10.5" font-weight="700">0.75</text>
-  <text x="426" y="362" text-anchor="middle" fill="#94a3b8" font-size="10">v2.1 pre</text>
-  <!-- v2.1 vec: 1.31 -->
-  <rect x="462" y="320.4" width="44" height="23.6" rx="4" fill="url(#slabBar)"/>
-  <text x="484" y="314" text-anchor="middle" fill="#bae6fd" font-size="10.5" font-weight="700">1.31</text>
-  <text x="484" y="362" text-anchor="middle" fill="#94a3b8" font-size="10">v2.1 vec</text>
-  <!-- v3.0: 8.29 -->
-  <rect x="520" y="194.8" width="46" height="149.2" rx="4" fill="url(#slabBar)"/>
-  <text x="543" y="188" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">8.29</text>
-  <text x="543" y="362" text-anchor="middle" fill="#94a3b8" font-size="10">v3.0</text>
-  <!-- v3.2: 11.75 -->
-  <rect x="580" y="132.5" width="48" height="211.5" rx="4" fill="url(#longBar)"/>
-  <text x="604" y="125" text-anchor="middle" fill="#fde68a" font-size="12" font-weight="800">11.75</text>
-  <text x="604" y="362" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="700">v3.2 (15.7x)</text>
-  <text x="370" y="386" fill="#64748b" font-size="9.8">16-head WMMA i8 MLA + 0-spill cputail + fused KDA (+42%)</text>
+  <!-- v3.0.0: 27.44 s -->
+  <rect x="570" y="139.6" width="80" height="210.4" rx="4" fill="#ef4444" opacity="0.85"/>
+  <text x="610" y="132" text-anchor="middle" fill="#fecaca" font-size="11.5" font-weight="700">27.44 s</text>
+  <text x="610" y="370" text-anchor="middle" fill="#cbd5e1" font-size="11">v3.0.0</text>
+  <!-- v3.2.0: 0.46 s -->
+  <rect x="685" y="346.5" width="80" height="3.5" rx="2" fill="url(#gSlot)"/>
+  <text x="725" y="338" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">0.46 s</text>
+  <text x="725" y="370" text-anchor="middle" fill="#cbd5e1" font-size="11">v3.2.0</text>
+  <!-- v3.3.0: 0.29 s -->
+  <rect x="800" y="347.8" width="80" height="2.2" rx="1" fill="url(#gDec)"/>
+  <text x="840" y="338" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">0.29 s</text>
+  <text x="840" y="370" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="700">v3.3.0</text>
+  <text x="840" y="386" text-anchor="middle" fill="#64748b" font-size="9.5">294.6x vs cold</text>
 
-  <!-- Panel 3: 130.1K Warm TTFT (seconds ↓, 0..30s -> 216px = 7.2px/s) -->
-  <rect x="662" y="80" width="294" height="320" rx="10" fill="#0b1220" stroke="#1e293b"/>
-  <text x="678" y="104" fill="#e2e8f0" font-size="13.5" font-weight="700">130.1K Warm TTFT &amp; Stalls (↓)</text>
-  <g stroke="#1e293b" stroke-width="1">
-    <line x1="698" y1="344" x2="942" y2="344"/>
-    <line x1="698" y1="272" x2="942" y2="272"/>
-    <line x1="698" y1="200" x2="942" y2="200"/>
-    <line x1="698" y1="128" x2="942" y2="128"/>
-  </g>
-  <g fill="#64748b" font-size="10.5" text-anchor="end">
-    <text x="692" y="348">0s</text>
-    <text x="692" y="276">10s</text>
-    <text x="692" y="204">20s</text>
-    <text x="692" y="132">30s</text>
-  </g>
-  <!-- v3.0 130.1K warm TTFT: 27.44s -->
-  <rect x="720" y="146.4" width="56" height="197.6" rx="4" fill="url(#bootBar)"/>
-  <text x="748" y="139" text-anchor="middle" fill="#ddd6fe" font-size="11" font-weight="700">27.44s</text>
-  <text x="748" y="362" text-anchor="middle" fill="#94a3b8" font-size="10">v3.0 130K</text>
-  <!-- Pass-1 Agentic warm TTFT: 11.05s -->
-  <rect x="794" y="264.4" width="56" height="79.6" rx="4" fill="url(#slabBar)"/>
-  <text x="822" y="257" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">11.05s</text>
-  <text x="822" y="362" text-anchor="middle" fill="#94a3b8" font-size="10">v3.1 exact</text>
-  <!-- v3.2 130.1K warm TTFT: 0.46s -->
-  <rect x="868" y="336.0" width="56" height="8.0" rx="3" fill="url(#loanBar)"/>
-  <text x="896" y="328" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="800">0.46s</text>
-  <text x="896" y="362" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="700">v3.2 nearest</text>
-  <text x="678" y="386" fill="#64748b" font-size="9.8">59.7x faster 130K warm TTFT · GPU stalls: 43+ → 0</text>
-
-  <text x="32" y="426" fill="#64748b" font-size="11">Dual AMD Radeon AI PRO R9700 (31.86 GiB/card) + Dual Xeon 8160 (754.5 GiB DDR4) · ud-iq6kda-w4nl64.rad (281.99 GiB, 60.8s load)</text>
+  <text x="36" y="422" fill="#64748b" font-size="10.5">v3.3.0 retains 5,732 total decode slots/card (incl. KV lent) at 32K batch config + 8.30 GiB lent at 4,096 tok (stage_min=4097).</text>
 </svg>

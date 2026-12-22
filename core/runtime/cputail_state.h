@@ -2,6 +2,7 @@
 #pragma once
 #include "cputail.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -207,5 +208,40 @@ unsigned long long ct_watchdog_ticks(int watchdog_ms, int wall_khz,
 std::shared_ptr<std::atomic<int>> ct_group_dead_acquire(const void* key);
 void ct_group_dead_release(const void* key, std::shared_ptr<std::atomic<int>>& sp);
 bool ct_poll_dead(CtState& x);
+
+/* Static-first (~85%) work split with dynamic atomic steal for the tail (~15%).
+ * When `N < 4 * n_thr`, assigns 100% statically with zero atomic bus traffic. */
+struct CtWorkSplit {
+    int64_t static_lo = 0;
+    int64_t static_hi = 0;
+    int64_t steal_start = 0;
+    int64_t total = 0;
+};
+
+inline CtWorkSplit ct_work_split(int64_t N, int n_thr, int id) {
+    CtWorkSplit w{};
+    w.total = N;
+    if (N <= 0 || n_thr <= 0 || id < 0 || id >= n_thr) return w;
+    const int64_t steal_n = (N >= (int64_t)n_thr * 4) ? ((N * 15) / 100) : 0;
+    const int64_t stat_n = N - steal_n;
+    const int64_t base_per = stat_n / n_thr;
+    const int64_t rem = stat_n % n_thr;
+    const int64_t lo = (int64_t)id * base_per + std::min<int64_t>(id, rem);
+    const int64_t hi = lo + base_per + (id < rem ? 1 : 0);
+    w.static_lo = lo;
+    w.static_hi = hi;
+    w.steal_start = stat_n;
+    return w;
+}
+
+/* Host test hooks for AVX-512BW 2-weight-row kernel, fast expf, and fused Phase B block. */
+bool ct_dot_2w_w4nl64_test(const uint8_t* w0, int64_t w_stride, const uint8_t* ws0,
+                           int64_t s_stride, int nb, const int8_t* const* aq_lo,
+                           const int8_t* const* aq_hi, const float* const* asc, int ash, int nr,
+                           float* out, int out_stride);
+bool ct_expf_avx512f_test(const float* in, float* out, int n);
+bool ct_phase_b_block_test(int fmt, bool swiglu_step, float swiglu_lim, const float* gt_in,
+                           const float* up_in, int8_t* q_out, int8_t* q_lo_out, int8_t* q_hi_out,
+                           int32_t* q_bias_out, float* sc_out);
 
 }  /* namespace rad */

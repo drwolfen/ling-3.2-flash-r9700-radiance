@@ -566,6 +566,7 @@ int r4d_rad_gemm_bf16_m16   (const RadArgs*, RadStream);
 int r4d_rad_gemm_bf16_m64   (const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_wmma(const RadArgs*, RadStream);
 int r4d_rad_gemm_bf16_tiled (const RadArgs*, RadStream);
+int r4d_rad_gemm_nt_f32_wmma(const RadArgs*, RadStream);
 /* The same GEMM over a bf16x12 weight (r4d_gemm_bf16x12_nt_m64.hip); m16 forwards to m64, and
  * tiled unpacks the weight into its scratch for gemm_bf16_nt_tiled. */
 int r4d_rad_gemm_bf16x12_m16(const RadArgs*, RadStream);
@@ -597,6 +598,12 @@ int r4d_rad_gemm_mxfp4a8_gemv(const RadArgs*, RadStream);
  * weights to a device array of per-expert pointers, since after placement a layer's experts are
  * not contiguous. See abi/rad_runtime.h. */
 int     r4d_rad_router_topk        (const RadArgs*, RadStream);
+int     r4d_rad_router_sigmoid_topk(const RadArgs*, RadStream);
+int     r4d_rad_router_sigmoid_topk_scatter(const RadArgs*, RadStream);
+int  r4d_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int rank, int world, void** out);
+void r4d_rad_router_sigmoid_gemm_topk_scatter_fini(void*);
+int     r4d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs*, RadStream);
+int     r4d_shape_router_sigmoid_gemm_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
 int     r4d_rad_moe_scatter        (const RadArgs*, RadStream);
 int     r4d_rad_router_topk_scatter(const RadArgs*, RadStream);
 /* The router GEMM, selection and sort in one launch, optionally with the shared gate. init takes

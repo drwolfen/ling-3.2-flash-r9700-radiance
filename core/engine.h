@@ -1152,6 +1152,9 @@ private:
      * interval runs at under --prefill-span, where the prefill stager's ring is the level's own
      * (stager.h); 0 without one. */
     int64_t  arena_span_rows_ = 0;
+    /* Per rank (indexed like ranks_) and per Ctx level (0 = full plan, 1..N = arena_levels[i-1]):
+     * offset of the prefill stager's ring from the arena base, or -1 if that level lends it. */
+    std::vector<std::vector<int64_t>> arena_ring_off_;
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;
