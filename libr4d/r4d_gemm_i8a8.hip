@@ -426,12 +426,12 @@ __device__ __forceinline__ void gemm_i8a8_narrow_body(
         // Every thread's stores must be visible device-wide before the arrival is published: a
         // per-thread fence, then the barrier.
         __threadfence();
-        __syncthreads();
+        lds_barrier();
         __shared__ unsigned int s_arrived;
         if (tid == 0)
             s_arrived = __hip_atomic_fetch_add(&Ctr[blockIdx.x], 1u, __ATOMIC_ACQ_REL,
                                                __HIP_MEMORY_SCOPE_AGENT);
-        __syncthreads();
+        lds_barrier();
         if (s_arrived + 1u == gridDim.z) {
             if (tid == 0)
                 __hip_atomic_store(&Ctr[blockIdx.x], 0u, __ATOMIC_RELAXED,

@@ -603,4 +603,12 @@ inline int draft_depth_of(const DraftDepthCfg& c, const double* s, int n) {
     return r.depth < 1 ? 1 : r.depth;
 }
 
+/* The block cut when it cannot depend on the states: with mn >= mx every row verifies mx drafts
+ * (rounds 1 .. mx are all within the minimum, and a lawless round keeps at least mn), so the host
+ * need not wait for the drafter's states before issuing the verify. 0: the states decide. */
+inline int draft_depth_block_cut_fixed(int mn, int mx) {
+    if (mx < 1) return 0;
+    return mn >= mx ? mx : 0;
+}
+
 }  /* namespace rad */

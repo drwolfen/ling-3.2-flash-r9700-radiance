@@ -79,6 +79,12 @@ int Engine::step_state_init() {
                     drafter_.name ? drafter_.name : "(none)", drafter_.kind, drafter_.depth);
             return RAD_E_UNSUPPORTED;
         }
+        if (drafter_.depth > RAD_MTP_COUPLE_MAX_ROUNDS) {
+            RAD_ERR("--draft-coupling: drafter '%s' declares depth %d, above the coupled plane's "
+                    "%d rounds", drafter_.name ? drafter_.name : "(none)", drafter_.depth,
+                    (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+            return RAD_E_INVAL;
+        }
         const Program& prog = ranks_[0]->program;
         /* By name in each rank's own program: handles index the program that declared them
          * (advance_all), and the draws are staged on every rank. */
@@ -197,8 +203,10 @@ int Engine::step_state_init() {
             (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
             RAD_MEM_HOST_PINNED));
         if (!depth_rb_) return RAD_E_NOMEM;
+        /* Host reads depth_rb_ / couple_readback_ on the strength of depth_ev_, so it must release
+         * at system scope (not RAD_EVENT_LOCAL; see device.h). */
         for (RadEvent& e : depth_ev_)
-            RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+            RAD_TRY(rad_event_create(&e));
         depth_row_.assign((size_t)n_slot, DraftDepthRow{});
         depth_of_.assign((size_t)n_slot, 0);
         RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, the chain goes on while the product of "
@@ -221,8 +229,12 @@ int Engine::step_state_init() {
                      depth_cfg_.load_jump_ms[8][3]);
     }
 
-    RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
-    RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    /* The host reads device-written pinned buffers (slots_host_, so.rb, couple_readback_,
+     * stream_ctl_p_, pooled_host_, score_host) on the strength of step_end_ and tok_end_.
+     * Release at system scope (not RAD_EVENT_LOCAL; see device.h) so completion waits for
+     * in-flight PCIe writes to host memory even under concurrent link traffic. */
+    RAD_TRY(rad_event_create(&step_end_));
+    RAD_TRY(rad_event_create(&tok_end_));
     return RAD_OK;
 }
 
@@ -856,10 +868,15 @@ int Engine::finish_serial_drafter(const StepOut& so) {
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
             if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
+                const int32_t d0 = (e.n_spec > 0 && e.draft) ? e.draft[0] : -1;
+                const int32_t y0 = (so.first_row[i] >= 0 && (size_t)so.first_row[i] < so.rows.size())
+                                       ? so.rows[(size_t)so.first_row[i]]
+                                       : -1;
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the draft passes ran from "
-                        "the card's", drafter_.name, S.acc, S.tok[0],
-                        (unsigned long long)e.seq, so.accepted[i], so.token[i]);
+                        "the card's (card=%d dev=%d n_spec=%d host_d0=%d y0=%d slot_ctx=%d)",
+                        drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq, so.accepted[i],
+                        so.token[i], e.card, e.dev ? 1 : 0, e.n_spec, d0, y0, S.ctx);
                 return RAD_E_STATE;
             }
         }
@@ -1237,10 +1254,15 @@ int Engine::finish_block_drafter(const StepOut& so) {
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
             if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
+                const int32_t d0 = (e.n_spec > 0 && e.draft) ? e.draft[0] : -1;
+                const int32_t y0 = (so.first_row[i] >= 0 && (size_t)so.first_row[i] < so.rows.size())
+                                       ? so.rows[(size_t)so.first_row[i]]
+                                       : -1;
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the query pass ran from the "
-                        "card's", drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq,
-                        so.accepted[i], so.token[i]);
+                        "card's (card=%d dev=%d n_spec=%d host_d0=%d y0=%d slot_ctx=%d)",
+                        drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq,
+                        so.accepted[i], so.token[i], e.card, e.dev ? 1 : 0, e.n_spec, d0, y0, S.ctx);
                 sched_.block_end();
                 return RAD_E_STATE;
             }
