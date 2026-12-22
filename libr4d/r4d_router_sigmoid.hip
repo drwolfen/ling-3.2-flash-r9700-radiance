@@ -1068,6 +1068,600 @@ __global__ void __launch_bounds__(NW * 32) router_sigmoid_scatter_kernel(
     if (CH::on) r4d_chain_done();
 }
 
+/* ---- group-limited sigmoid correction-bias routing + fused counting sort ----
+ * Matches libgeneric/gen_router.hip::router_sigmoid_group_scatter_kernel exactly:
+ *   - group score = sum of top-2 (sigmoid(logit) + bias) values per group
+ *   - mask experts to the top `topk_group` groups (lowest group index breaks ties)
+ *   - select top `top_k` experts among kept groups (lowest expert index breaks ties)
+ *   - normalize over selected sigmoid probabilities (if norm != 0), scale by route_scale
+ *   - optional ungated shared arm gate fill (1.0f bf16 = 0x3f80u) and optional inverse map
+ *
+ * Specializes three paths:
+ *   1. Ling-3.2 wave32 DPP path (`ne == 512, ng == 8, kg == 4, k == 8`): each group is exactly
+ *      two stride-32 registers `{rk[2*g], rk[2*g+1]}` (no integer division, zero bank conflicts).
+ *   2. 16-thread-per-row prefill variant (`T > 16`, `ne == 512, ng == 8, kg == 4, k == 8`):
+ *      2 rows per wave32, <= 26 KiB LDS (2 WG/WGP), pure DPP 16-lane reductions with zero readlane
+ *      waterfalls (two-pass: group scores -> 4 kept groups -> 16-reg RouterRankTree top-8).
+ *   3. Generic path (`ne <= 512, ng <= 32, kg <= ng, k <= 32`). */
+
+__device__ __forceinline__ uint32_t r4d_half_max_u32(uint32_t v) {
+    uint32_t o = r4d_xor_lane_u32<8>(v); v = v > o ? v : o;
+    o = r4d_xor_lane_u32<4>(v);          v = v > o ? v : o;
+    o = r4d_xor_lane_u32<2>(v);          v = v > o ? v : o;
+    o = r4d_xor_lane_u32<1>(v);          v = v > o ? v : o;
+    return v;
+}
+
+__device__ __forceinline__ uint32_t r4d_half_or_u32(uint32_t v) {
+    v |= r4d_xor_lane_u32<8>(v);
+    v |= r4d_xor_lane_u32<4>(v);
+    v |= r4d_xor_lane_u32<2>(v);
+    v |= r4d_xor_lane_u32<1>(v);
+    return v;
+}
+
+__device__ __forceinline__ float r4d_half_sum(float v) {
+    v = r4d_dpp_xor_add<0x168>(v);
+    v = r4d_dpp_xor_add<0x164>(v);
+    v = r4d_dpp_xor_add<0x162>(v);
+    v = r4d_dpp_xor_add<0x161>(v);
+    return v;
+}
+
+__device__ __forceinline__ uint32_t r4d_half_ballot(bool pred, int hw) {
+    const uint32_t m = __builtin_amdgcn_ballot_w32(pred);
+    return hw ? (m >> 16) : (m & 0xffffu);
+}
+
+__device__ __forceinline__ void r4d_top2_pair_insert(float v, float& t0, float& t1) {
+    if (v > t0) {
+        t1 = t0;
+        t0 = v;
+    } else if (v > t1) {
+        t1 = v;
+    }
+}
+
+__device__ __forceinline__ void r4d_top2_merge_wave32(float& t0, float& t1) {
+#pragma unroll
+    for (int step = 16; step > 0; step >>= 1) {
+        const float o0 = step == 16 ? r4d_xor_lane<16>(t0)
+                       : step == 8  ? r4d_xor_lane<8>(t0)
+                       : step == 4  ? r4d_xor_lane<4>(t0)
+                       : step == 2  ? r4d_xor_lane<2>(t0)
+                                    : r4d_xor_lane<1>(t0);
+        const float o1 = step == 16 ? r4d_xor_lane<16>(t1)
+                       : step == 8  ? r4d_xor_lane<8>(t1)
+                       : step == 4  ? r4d_xor_lane<4>(t1)
+                       : step == 2  ? r4d_xor_lane<2>(t1)
+                                    : r4d_xor_lane<1>(t1);
+        const float hi = fmaxf(t0, o0);
+        const float lo = fmaxf(fminf(t0, o0), fmaxf(t1, o1));
+        t0 = hi;
+        t1 = lo;
+    }
+}
+
+__device__ __forceinline__ void r4d_top2_merge_half16(float& t0, float& t1) {
+    {
+        const float o0 = r4d_xor_lane<8>(t0), o1 = r4d_xor_lane<8>(t1);
+        const float hi = fmaxf(t0, o0), lo = fmaxf(fminf(t0, o0), fmaxf(t1, o1));
+        t0 = hi; t1 = lo;
+    }
+    {
+        const float o0 = r4d_xor_lane<4>(t0), o1 = r4d_xor_lane<4>(t1);
+        const float hi = fmaxf(t0, o0), lo = fmaxf(fminf(t0, o0), fmaxf(t1, o1));
+        t0 = hi; t1 = lo;
+    }
+    {
+        const float o0 = r4d_xor_lane<2>(t0), o1 = r4d_xor_lane<2>(t1);
+        const float hi = fmaxf(t0, o0), lo = fmaxf(fminf(t0, o0), fmaxf(t1, o1));
+        t0 = hi; t1 = lo;
+    }
+    {
+        const float o0 = r4d_xor_lane<1>(t0), o1 = r4d_xor_lane<1>(t1);
+        const float hi = fmaxf(t0, o0), lo = fmaxf(fminf(t0, o0), fmaxf(t1, o1));
+        t0 = hi; t1 = lo;
+    }
+}
+
+/* Fast wave32 DPP group-limited row for `ne == 512, ng == 8, kg == 4, k == 8` (gs == 64).
+ * Stride-32 layout maps group `g` cleanly to `{p[2*g], p[2*g+1]}` with zero division. */
+__device__ __forceinline__ int r4d_router_group512_8_4_8_row(
+    const float* logits, const float* __restrict__ s_bias, int* __restrict__ ids,
+    float* __restrict__ weights, long lp, long ip, long wp, int r, int norm, float factor,
+    int lane) {
+    const float* row_lg = logits + (long)r * lp;
+    float p[16];
+    float rank[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) p[i] = row_lg[lane + 32 * i];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const float pv = r4d_fast_sigmoid(p[i]);
+        p[i] = pv;
+        rank[i] = pv + s_bias[lane + 32 * i];
+    }
+    float gscore = -INFINITY;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        float t0 = -INFINITY, t1 = -INFINITY;
+        r4d_top2_pair_insert(rank[2 * g], t0, t1);
+        r4d_top2_pair_insert(rank[2 * g + 1], t0, t1);
+        r4d_top2_merge_wave32(t0, t1);
+        if (lane == g) gscore = t0 + t1;
+    }
+    uint32_t rem_grk = (lane < 8 && gscore > -INFINITY && gscore == gscore)
+                           ? router_rank_u32(gscore)
+                           : 0u;
+    uint32_t kept = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t best = r4d_wave_max_u32(rem_grk);
+        if (best != 0u) {
+            const uint32_t mask = __builtin_amdgcn_ballot_w32(rem_grk == best);
+            const int win = __builtin_ctz(mask);
+            kept |= (1u << (uint32_t)win);
+            if (lane == win) rem_grk = 0u;
+        }
+    }
+    uint32_t rk[16];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const bool keep = ((kept >> g) & 1u) != 0u;
+        rk[2 * g]     = keep ? router_rank_u32(rank[2 * g]) : 0u;
+        rk[2 * g + 1] = keep ? router_rank_u32(rank[2 * g + 1]) : 0u;
+    }
+    return r4d_router_select_tree_store<16, true>(rk, p, ids, weights, ip, wp, r, 8, norm, factor,
+                                                  lane);
+}
+
+/* 16-thread-per-row prefill row for `ne == 512, ng == 8, kg == 4, k == 8` (gs == 64).
+ * Two-pass keeps VGPR footprint tiny (zero spills): pass 1 computes group top-2 scores with no
+ * `p[32]` live; pass 2 loads only the 4 kept groups (16 experts/thread) and selects top-8 via
+ * pure DPP 16-lane reductions (zero readlane waterfalls). */
+__device__ __forceinline__ int r4d_router_group512_8_4_8_16t_row(
+    const float* logits, const float* __restrict__ s_bias, int* __restrict__ ids,
+    float* __restrict__ weights, long lp, long ip, long wp, int r, int norm, float factor,
+    int hl, int hw) {
+    const float* row_lg = logits + (long)r * lp;
+    const bool aligned4 = (((uintptr_t)logits & 15u) == 0u) && ((lp & 3) == 0);
+    float gscore = -INFINITY;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const int e0 = g * 64 + hl * 4;
+        float4 lv;
+        if (aligned4) {
+            lv = *(const float4*)(row_lg + e0);
+        } else {
+            lv.x = row_lg[e0 + 0]; lv.y = row_lg[e0 + 1];
+            lv.z = row_lg[e0 + 2]; lv.w = row_lg[e0 + 3];
+        }
+        const float4 bv = *(const float4*)(s_bias + e0);
+        float t0 = -INFINITY, t1 = -INFINITY;
+        r4d_top2_pair_insert(r4d_fast_sigmoid(lv.x) + bv.x, t0, t1);
+        r4d_top2_pair_insert(r4d_fast_sigmoid(lv.y) + bv.y, t0, t1);
+        r4d_top2_pair_insert(r4d_fast_sigmoid(lv.z) + bv.z, t0, t1);
+        r4d_top2_pair_insert(r4d_fast_sigmoid(lv.w) + bv.w, t0, t1);
+        r4d_top2_merge_half16(t0, t1);
+        if (hl == g) gscore = t0 + t1;
+    }
+    uint32_t rem_grk = (hl < 8 && gscore > -INFINITY && gscore == gscore)
+                           ? router_rank_u32(gscore)
+                           : 0u;
+    uint32_t kept = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t best = r4d_half_max_u32(rem_grk);
+        if (best != 0u) {
+            const uint32_t mask = r4d_half_ballot(rem_grk == best, hw);
+            const int win = __builtin_ctz(mask);
+            kept |= (1u << (uint32_t)win);
+            if (hl == win) rem_grk = 0u;
+        }
+    }
+    int kg_id[4];
+    {
+        uint32_t tmp = kept;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            kg_id[c] = tmp ? __builtin_ctz(tmp) : 0;
+            tmp &= tmp - 1u;
+        }
+    }
+    float p[16];
+    uint32_t rk[16];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int g = kg_id[c];
+        const bool glive = ((kept >> g) & 1u) != 0u;
+        const int e0 = g * 64 + hl * 4;
+        float4 lv;
+        if (aligned4) {
+            lv = *(const float4*)(row_lg + e0);
+        } else {
+            lv.x = row_lg[e0 + 0]; lv.y = row_lg[e0 + 1];
+            lv.z = row_lg[e0 + 2]; lv.w = row_lg[e0 + 3];
+        }
+        const float4 bv = *(const float4*)(s_bias + e0);
+        const float p0 = r4d_fast_sigmoid(lv.x);
+        const float p1 = r4d_fast_sigmoid(lv.y);
+        const float p2 = r4d_fast_sigmoid(lv.z);
+        const float p3 = r4d_fast_sigmoid(lv.w);
+        p[c * 4 + 0] = p0; p[c * 4 + 1] = p1; p[c * 4 + 2] = p2; p[c * 4 + 3] = p3;
+        rk[c * 4 + 0] = glive ? router_rank_u32(p0 + bv.x) : 0u;
+        rk[c * 4 + 1] = glive ? router_rank_u32(p1 + bv.y) : 0u;
+        rk[c * 4 + 2] = glive ? router_rank_u32(p2 + bv.z) : 0u;
+        rk[c * 4 + 3] = glive ? router_rank_u32(p3 + bv.w) : 0u;
+    }
+
+    RouterRankTree<16, false> tree;
+    tree.init(rk);
+    int mine_e = 0;
+    float chosen = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t best = r4d_half_max_u32(tree.lmax);
+        uint32_t win_e = 0u;
+        uint32_t win_pu = 0u;
+        if (best != 0u) {
+            const uint32_t m0 = r4d_half_ballot(tree.g[0] == best, hw);
+            int win_hl;
+            if (m0) win_hl = __builtin_ctz(m0);
+            else {
+                const uint32_t m1 = r4d_half_ballot(tree.g[1] == best, hw);
+                if (m1) win_hl = __builtin_ctz(m1);
+                else {
+                    const uint32_t m2 = r4d_half_ballot(tree.g[2] == best, hw);
+                    win_hl = m2 ? __builtin_ctz(m2)
+                                : __builtin_ctz(r4d_half_ballot(tree.lmax == best, hw));
+                }
+            }
+            uint32_t my_e = 0u, my_pu = 0u;
+            if (hl == win_hl) {
+                float my_p = 0.0f;
+                const int idx = tree.pop_first(rk, p, best, my_p);
+                const int c = idx >> 2, sub = idx & 3;
+                my_e = (uint32_t)(kg_id[c] * 64 + hl * 4 + sub);
+                my_pu = __float_as_uint(my_p);
+            }
+            win_e = r4d_half_or_u32(my_e);
+            win_pu = r4d_half_or_u32(my_pu);
+        } else {
+            win_pu = r4d_half_or_u32(hl == 0 ? __float_as_uint(p[0]) : 0u);
+        }
+        if (hl == j) {
+            mine_e = (int)win_e;
+            chosen = __uint_as_float(win_pu);
+        }
+    }
+    const float total = r4d_half_sum(chosen);
+    const float mult = norm ? factor / (total + 1e-20f) : factor;
+    if (hl < 8) {
+        ids[(long)r * ip + hl] = mine_e;
+        weights[(long)r * wp + hl] = chosen * mult;
+    }
+    return mine_e;
+}
+
+/* Generic wave32 DPP group-limited row (`ne <= 512, ng <= 32, kg <= ng, k <= 32`). */
+template <int OWN>
+__device__ __forceinline__ int r4d_router_sigmoid_group_row_lds(
+    const float* logits, const float* __restrict__ s_bias, int* __restrict__ ids,
+    float* __restrict__ weights, long lp, long ip, long wp, int r, int ne, int k, int ng, int kg,
+    int norm, float factor, int lane) {
+    const int gs = ne / ng;
+    const float* row_lg = logits + (long)r * lp;
+    float p[OWN], rank[OWN];
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const int e = lane + 32 * i;
+        p[i] = row_lg[e < ne ? e : 0];
+    }
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const int e = lane + 32 * i;
+        const float pv = r4d_fast_sigmoid(p[i]);
+        p[i] = pv;
+        rank[i] = (e < ne) ? (pv + s_bias[e]) : -INFINITY;
+    }
+    float gscore = -INFINITY;
+    for (int g = 0; g < ng; ++g) {
+        float t0 = -INFINITY, t1 = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) {
+            const int e = lane + 32 * i;
+            if (e < ne && e / gs == g) r4d_top2_pair_insert(rank[i], t0, t1);
+        }
+        r4d_top2_merge_wave32(t0, t1);
+        if (lane == g) gscore = t0 + t1;
+    }
+    uint32_t rem_grk = (lane < ng && gscore > -INFINITY && gscore == gscore)
+                           ? router_rank_u32(gscore)
+                           : 0u;
+    uint32_t kept = 0u;
+    for (int j = 0; j < kg; ++j) {
+        const uint32_t best = r4d_wave_max_u32(rem_grk);
+        if (best != 0u) {
+            const uint32_t mask = __builtin_amdgcn_ballot_w32(rem_grk == best);
+            const int win = __builtin_ctz(mask);
+            kept |= (1u << (uint32_t)win);
+            if (lane == win) rem_grk = 0u;
+        }
+    }
+    uint32_t rk[OWN];
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const int e = lane + 32 * i;
+        const bool keep = (e < ne) && (((kept >> (e / gs)) & 1u) != 0u);
+        rk[i] = keep ? router_rank_u32(rank[i]) : 0u;
+    }
+    return r4d_router_select_tree_store<OWN, true>(rk, p, ids, weights, ip, wp, r, k, norm, factor,
+                                                   lane);
+}
+
+/* Shared counting-sort epilogue for all group-limited scatter kernels (reuses RouterScatterLds,
+ * <= 18.5 KiB <= 26 KiB so NW=16 fits 2 WG/WGP on 64 KiB LDS/CU). */
+template <uint32_t NW, bool INV, bool MULTI>
+__device__ __forceinline__ void r4d_router_group_scatter_place(
+    RouterScatterLds<NW, MULTI>& sl, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
+    int32_t* __restrict__ cnt, int32_t* __restrict__ inv, int m, int n_local, int k,
+    bool single, int32_t my_pe, int32_t my_tk, uint32_t tid, uint32_t lane, uint32_t wave) {
+    lds_barrier();
+
+    int32_t carry = 0;
+    int32_t any_multi = 0;
+    for (uint32_t b0 = 0, t = 0; b0 < (uint32_t)n_local; b0 += NW * 32u, ++t) {
+        const uint32_t e = b0 + tid;
+        const int32_t v = (e < (uint32_t)n_local) ? sl.cnt[e] : 0;
+        if (v > 1) any_multi = 1;
+        const int32_t x = wave_incl_scan_i32(v, lane);
+        if (lane == 31u) sl.wt[t][wave] = x;
+        lds_barrier();
+        const int32_t wv = (lane < NW) ? sl.wt[t][lane] : 0;
+        const int32_t ws = wave_incl_scan_i32(wv, lane);
+        const int32_t tot = __builtin_amdgcn_readlane(ws, (int)NW - 1);
+        const int32_t below =
+            wave ? __builtin_amdgcn_readlane(ws, __builtin_amdgcn_readfirstlane((int)wave - 1)) : 0;
+        if (e < (uint32_t)n_local) {
+            const int32_t o = carry + below + x - v;
+            sl.off[e] = o;
+            off[e] = o;
+            cnt[e] = v;
+        }
+        carry += tot;
+    }
+    if (tid == 0u) off[n_local] = carry;
+    if (__builtin_amdgcn_ballot_w32(any_multi != 0) && lane == 0u) atomicOr(&sl.multi, 1u);
+    lds_barrier();
+
+    const uint32_t T = (uint32_t)(m * k);
+    for (uint32_t i = (uint32_t)carry + tid; i < T; i += NW * 32u) sorted[i] = -1;
+
+    const uint32_t multi = sl.multi;
+    if (single) {
+        const bool active = (int)wave < m && (int)lane < k;
+        const int32_t slot = (int32_t)((int)wave * k + (int)lane);
+        if (multi == 0u) {
+            if (active) {
+                if (my_pe >= 0) {
+                    const int32_t o = sl.off[my_pe];
+                    sorted[o] = slot;
+                    if constexpr (INV) inv[slot] = o;
+                } else if constexpr (INV) {
+                    inv[slot] = -1;
+                }
+            }
+        } else {
+            if (active && my_pe >= 0 && sl.cnt[my_pe] > 1)
+                sl.work.gen.u.run[sl.off[my_pe] + my_tk] = slot;
+            lds_barrier();
+            if (active) {
+                if (my_pe < 0) {
+                    if constexpr (INV) inv[slot] = -1;
+                } else {
+                    const int32_t o = sl.off[my_pe], n = sl.cnt[my_pe];
+                    int32_t rank = 0;
+                    if (n > 1) {
+                        for (int32_t q = 0; q < n; ++q) rank += sl.work.gen.u.run[o + q] < slot;
+                    }
+                    sorted[o + rank] = slot;
+                    if constexpr (INV) inv[slot] = o + rank;
+                }
+            }
+        }
+    } else if constexpr (MULTI) {
+        if (multi == 0u) {
+            for (uint32_t i = tid; i < T; i += NW * 32u) {
+                const int32_t pe = sl.work.gen.e[i];
+                if (pe >= 0) {
+                    const int32_t o = sl.off[pe];
+                    sorted[o] = (int32_t)i;
+                    if constexpr (INV) inv[i] = o;
+                } else if constexpr (INV) {
+                    inv[i] = -1;
+                }
+            }
+        } else {
+            for (uint32_t i = tid; i < T; i += NW * 32u) {
+                const int32_t pe = sl.work.gen.e[i];
+                if (pe >= 0 && sl.cnt[pe] > 1)
+                    sl.work.gen.u.run[sl.off[pe] + sl.work.gen.tk[i]] = (int32_t)i;
+            }
+            lds_barrier();
+            for (uint32_t i = tid; i < T; i += NW * 32u) {
+                const int32_t pe = sl.work.gen.e[i];
+                if (pe < 0) {
+                    if constexpr (INV) inv[i] = -1;
+                    continue;
+                }
+                const int32_t o = sl.off[pe], n = sl.cnt[pe];
+                int32_t rank = 0;
+                if (n > 1) {
+                    for (int32_t q = 0; q < n; ++q) rank += sl.work.gen.u.run[o + q] < (int32_t)i;
+                }
+                sorted[o + rank] = (int32_t)i;
+                if constexpr (INV) inv[i] = o + rank;
+            }
+        }
+    }
+}
+
+/* Specialized Ling-3.2 kernel (`ne == 512, ng == 8, kg == 4, k == 8`), wave32/row (`m <= NW`). */
+template <uint32_t NW, bool INV, class CH = R4dUnchained>
+__global__ void __launch_bounds__(NW * 32) router_sigmoid_group512_scatter_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
+    float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
+    int32_t* __restrict__ cnt, uint16_t* __restrict__ gate, int32_t* __restrict__ inv,
+    long lp, long bp, long ip, long wp, long gp, int m, int n_local, int norm, float factor,
+    int base, Protect prot) {
+    __shared__ RouterScatterLds<NW, (NW >= 16u)> sl;
+    static_assert(sizeof(sl) <= 26624, "group scatter LDS exceeds 26 KiB (2 WG/WGP target)");
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+    for (uint32_t e = tid; e < (uint32_t)n_local; e += NW * 32u) sl.cnt[e] = 0;
+    if (tid == 0u) sl.multi = 0u;
+    r4d_router_stage_bias<NW, false>(sl.bias, bias, bp, 512, tid);
+    lds_barrier();
+    if (CH::on) r4d_chain_wait_vec();
+    int32_t my_pe = -1, my_tk = 0;
+    if ((int)wave < m) {
+        const int sel = r4d_router_group512_8_4_8_row(logits, sl.bias, ids, weights, lp, ip, wp,
+                                                      (int)wave, norm, factor, (int)lane);
+        const int e = sel - base;
+        if (lane < 8u) {
+            my_pe = (e >= 0 && e < n_local) ? sort_place(e, (uint32_t)n_local, prot) : -1;
+            if (my_pe >= 0) my_tk = atomicAdd(&sl.cnt[my_pe], 1);
+        }
+        if (gate && lane == 0u) gate[(long)wave * gp] = 0x3f80u;
+    }
+    r4d_router_group_scatter_place<NW, INV, (NW >= 16u)>(sl, sorted, off, cnt, inv, m, n_local, 8,
+                                                         true, my_pe, my_tk, tid, lane, wave);
+    if (CH::on) r4d_chain_done();
+}
+
+/* Specialized Ling-3.2 16-thread-per-row prefill kernel (`m > 16`, `ne == 512, ng == 8, kg == 4, k == 8`). */
+template <bool INV, class CH = R4dUnchained>
+__global__ void __launch_bounds__(16 * 32) router_sigmoid_group512_16t_scatter_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
+    float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
+    int32_t* __restrict__ cnt, uint16_t* __restrict__ gate, int32_t* __restrict__ inv,
+    long lp, long bp, long ip, long wp, long gp, int m, int n_local, int norm, float factor,
+    int base, Protect prot) {
+    constexpr uint32_t NW = 16u;
+    __shared__ RouterScatterLds<NW, true> sl;
+    static_assert(sizeof(sl) <= 26624, "group scatter 16T LDS exceeds 26 KiB (2 WG/WGP target)");
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+    const int hw = (int)(lane >> 4), hl = (int)(lane & 15u);
+    for (uint32_t e = tid; e < (uint32_t)n_local; e += NW * 32u) sl.cnt[e] = 0;
+    if (tid == 0u) sl.multi = 0u;
+    r4d_router_stage_bias<NW, false>(sl.bias, bias, bp, 512, tid);
+    lds_barrier();
+    if (CH::on) r4d_chain_wait_vec();
+    for (int r = (int)wave * 2 + hw; r < m; r += (int)(NW * 2)) {
+        const int sel = r4d_router_group512_8_4_8_16t_row(logits, sl.bias, ids, weights, lp, ip,
+                                                          wp, r, norm, factor, hl, hw);
+        const int e = sel - base;
+        if (hl < 8) {
+            const int32_t pe = (e >= 0 && e < n_local) ? sort_place(e, (uint32_t)n_local, prot)
+                                                       : -1;
+            const int slot = r * 8 + hl;
+            sl.work.gen.e[slot] = pe;
+            if (pe >= 0) sl.work.gen.tk[slot] = atomicAdd(&sl.cnt[pe], 1);
+        }
+        if (gate && hl == 0) gate[(long)r * gp] = 0x3f80u;
+    }
+    r4d_router_group_scatter_place<NW, INV, true>(sl, sorted, off, cnt, inv, m, n_local, 8, false,
+                                                  -1, 0, tid, lane, wave);
+    if (CH::on) r4d_chain_done();
+}
+
+/* Generic wave32 DPP group-limited scatter kernel (`ne <= 512, ng <= 32, kg <= ng, k <= 32`). */
+template <int OWN, uint32_t NW, bool INV, class CH = R4dUnchained>
+__global__ void __launch_bounds__(NW * 32) router_sigmoid_group_scatter_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
+    float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
+    int32_t* __restrict__ cnt, uint16_t* __restrict__ gate, int32_t* __restrict__ inv,
+    long lp, long bp, long ip, long wp, long gp, int m, int ne, int n_local, int k, int ng,
+    int kg, int norm, float factor, int base, Protect prot) {
+    constexpr bool MULTI = (NW == 32u);
+    __shared__ RouterScatterLds<NW, MULTI> sl;
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+    for (uint32_t e = tid; e < (uint32_t)n_local; e += NW * 32u) sl.cnt[e] = 0;
+    if (tid == 0u) sl.multi = 0u;
+    r4d_router_stage_bias<NW, false>(sl.bias, bias, bp, ne, tid);
+    lds_barrier();
+    if (CH::on) r4d_chain_wait_vec();
+    const bool single = (!MULTI) || (m <= (int)NW);
+    int32_t my_pe = -1, my_tk = 0;
+    if (single) {
+        if ((int)wave < m) {
+            const int sel = r4d_router_sigmoid_group_row_lds<OWN>(
+                logits, sl.bias, ids, weights, lp, ip, wp, (int)wave, ne, k, ng, kg, norm, factor,
+                (int)lane);
+            const int e = sel - base;
+            if ((int)lane < k) {
+                my_pe = (e >= 0 && e < n_local) ? sort_place(e, (uint32_t)n_local, prot) : -1;
+                if (my_pe >= 0) my_tk = atomicAdd(&sl.cnt[my_pe], 1);
+            }
+            if (gate && lane == 0u) gate[(long)wave * gp] = 0x3f80u;
+        }
+    } else if constexpr (MULTI) {
+        for (int r = (int)wave; r < m; r += (int)NW) {
+            const int sel = r4d_router_sigmoid_group_row_lds<OWN>(
+                logits, sl.bias, ids, weights, lp, ip, wp, r, ne, k, ng, kg, norm, factor,
+                (int)lane);
+            const int e = sel - base;
+            if ((int)lane < k) {
+                const int32_t pe =
+                    (e >= 0 && e < n_local) ? sort_place(e, (uint32_t)n_local, prot) : -1;
+                const int slot = r * k + (int)lane;
+                sl.work.gen.e[slot] = pe;
+                if (pe >= 0) sl.work.gen.tk[slot] = atomicAdd(&sl.cnt[pe], 1);
+            }
+            if (gate && lane == 0u) gate[(long)r * gp] = 0x3f80u;
+        }
+    }
+    r4d_router_group_scatter_place<NW, INV, MULTI>(sl, sorted, off, cnt, inv, m, n_local, k,
+                                                   single, my_pe, my_tk, tid, lane, wave);
+    if (CH::on) r4d_chain_done();
+}
+
+/* Wave32 DPP group-limited non-scatter kernels (4 waves/WG, 2 KiB LDS bias staging) matching
+ * the scatter kernels bit-for-bit across all M (including M > 128 prefill chunks). */
+template <class CH = R4dUnchained>
+__global__ void __launch_bounds__(128) router_sigmoid_group512_wave_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
+    float* __restrict__ weights, long lp, long bp, long ip, long wp, int m, int norm,
+    float factor) {
+    alignas(16) __shared__ float s_bias[kMaxExpert];
+    r4d_router_stage_bias<4u, false>(s_bias, bias, bp, 512, threadIdx.x);
+    lds_barrier();
+    if (CH::on) r4d_chain_wait_vec();
+    const int lane = (int)(threadIdx.x & 31u);
+    const int r = (int)(blockIdx.x * 4u + (threadIdx.x >> 5));
+    if (r < m)
+        (void)r4d_router_group512_8_4_8_row(logits, s_bias, ids, weights, lp, ip, wp, r, norm,
+                                            factor, lane);
+    if (CH::on) r4d_chain_done();
+}
+
+template <int OWN, class CH = R4dUnchained>
+__global__ void __launch_bounds__(128) router_sigmoid_group_wave_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
+    float* __restrict__ weights, long lp, long bp, long ip, long wp, int m, int ne, int k, int ng,
+    int kg, int norm, float factor) {
+    alignas(16) __shared__ float s_bias[kMaxExpert];
+    r4d_router_stage_bias<4u, false>(s_bias, bias, bp, ne, threadIdx.x);
+    lds_barrier();
+    if (CH::on) r4d_chain_wait_vec();
+    const int lane = (int)(threadIdx.x & 31u);
+    const int r = (int)(blockIdx.x * 4u + (threadIdx.x >> 5));
+    if (r < m)
+        (void)r4d_router_sigmoid_group_row_lds<OWN>(logits, s_bias, ids, weights, lp, ip, wp, r,
+                                                     ne, k, ng, kg, norm, factor, lane);
+    if (CH::on) r4d_chain_done();
+}
+
 /* ---- Fused BF16 router GEMM (F32 logits) + sigmoid top-k + stable counting sort ----
  *
  * Two GEMM forms share the instance arrival counter and single-workgroup RouterRankTree top-k +
@@ -2013,6 +2607,153 @@ extern "C" int r4d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s
     R4D_RSS(16, 32u);
 #undef R4D_RSS
 #undef R4D_RSS_I
+}
+
+extern "C" int r4d_rad_router_sigmoid_group_topk(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 4) return R4D_NO(RAD_E_INVAL);
+    const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
+    const long ne = r4d_geti_or(a, "n_expert", 0), k = r4d_geti_or(a, "top_k", 0),
+               ng = r4d_geti_or(a, "n_group", 0), kg = r4d_geti_or(a, "topk_group", 0);
+    const float factor = (float)r4d_getf(a, "route_scale", 0);
+    if (lg.dtype != RAD_F32 || bias.dtype != RAD_F32 || ids.dtype != RAD_I32 || w.dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    if (ne < 1 || ne > 512 || k < 1 || k > 32 || ng < 1 || ng > 32 || ne % ng || ne / ng < 2 ||
+        kg < 1 || kg > ng || k > kg * (ne / ng) || !std::isfinite(factor) || factor <= 0 ||
+        !lg.data || !bias.data || !ids.data || !w.data || lg.rank != 2 || lg.shape[0] < 1 ||
+        lg.shape[0] > 65535 || lg.shape[1] != ne || bias.rank != 1 || bias.shape[0] != ne ||
+        ids.rank != 2 || w.rank != 2 || ids.shape[0] != lg.shape[0] || w.shape[0] != lg.shape[0] ||
+        ids.shape[1] != k || w.shape[1] != k || lg.stride[1] != 1 || ids.stride[1] != 1 ||
+        w.stride[1] != 1 || lg.stride[0] < ne || ids.stride[0] < k || w.stride[0] < k ||
+        bias.stride[0] < 1)
+        return R4D_NO(RAD_E_SHAPE);
+    const long m = lg.shape[0];
+    const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const uint32_t blocks = r4d_cliff_rows((uint32_t)((m + 3) / 4), 1u, 4u);
+    const dim3 grid(blocks);
+    if (ne == 512 && ng == 8 && kg == 4 && k == 8)
+        return R4D_EMIT(stream,
+                        (chain ? router_sigmoid_group512_wave_kernel<r4dchain>
+                               : router_sigmoid_group512_wave_kernel<R4dUnchained>),
+                        grid, dim3(128), 0, (const float*)lg.data, (const float*)bias.data,
+                        (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0],
+                        ids.stride[0], w.stride[0], (int)m, norm, factor);
+    if (ne <= 9 * 32)
+        return R4D_EMIT(stream,
+                        (chain ? router_sigmoid_group_wave_kernel<9, r4dchain>
+                               : router_sigmoid_group_wave_kernel<9, R4dUnchained>),
+                        grid, dim3(128), 0, (const float*)lg.data, (const float*)bias.data,
+                        (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0],
+                        ids.stride[0], w.stride[0], (int)m, (int)ne, (int)k, (int)ng, (int)kg,
+                        norm, factor);
+    return R4D_EMIT(stream,
+                    (chain ? router_sigmoid_group_wave_kernel<16, r4dchain>
+                           : router_sigmoid_group_wave_kernel<16, R4dUnchained>),
+                    grid, dim3(128), 0, (const float*)lg.data, (const float*)bias.data,
+                    (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], ids.stride[0],
+                    w.stride[0], (int)m, (int)ne, (int)k, (int)ng, (int)kg, norm, factor);
+}
+
+extern "C" int r4d_rad_router_sigmoid_group_topk_scatter(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 7) return R4D_NO(RAD_E_INVAL);
+    const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
+    const RadTensor *sorted = &a->t[4], *off = &a->t[5], *cnt = &a->t[6];
+    const RadTensor* gate = a->n_t > 7 ? r4d_opt(a, 7) : nullptr;
+    const RadTensor* inv  = a->n_t > 8 ? r4d_opt(a, 8) : nullptr;
+    const long ne = r4d_geti_or(a, "n_expert", 0), k = r4d_geti_or(a, "top_k", 0),
+               ng = r4d_geti_or(a, "n_group", 0), kg = r4d_geti_or(a, "topk_group", 0);
+    const long nl = r4d_geti_or(a, "n_local", ne), base = r4d_geti_or(a, "expert_base", 0);
+    const float factor = (float)r4d_getf(a, "route_scale", 0);
+    if (lg.dtype != RAD_F32 || bias.dtype != RAD_F32 || ids.dtype != RAD_I32 ||
+        w.dtype != RAD_F32 || sorted->dtype != RAD_I32 || off->dtype != RAD_I32 ||
+        cnt->dtype != RAD_I32 || (gate && gate->dtype != RAD_BF16) ||
+        (inv && inv->dtype != RAD_I32))
+        return R4D_NO(RAD_E_DTYPE);
+    if (ne < 2 || ne > 512 || k < 1 || k > 32 || ng < 1 || ng > 32 || ne % ng || ne / ng < 2 ||
+        kg < 1 || kg > ng || k > kg * (ne / ng) || !std::isfinite(factor) || factor <= 0 ||
+        !lg.data || !bias.data || !ids.data || !w.data || !sorted->data || !off->data ||
+        !cnt->data || lg.rank != 2 || lg.shape[0] < 1 || lg.shape[1] != ne || bias.rank != 1 ||
+        bias.shape[0] != ne || ids.rank != 2 || w.rank != 2 || ids.shape[0] != lg.shape[0] ||
+        w.shape[0] != lg.shape[0] || ids.shape[1] != k || w.shape[1] != k || lg.stride[1] != 1 ||
+        ids.stride[1] != 1 || w.stride[1] != 1 || lg.stride[0] < ne || ids.stride[0] < k ||
+        w.stride[0] < k || bias.stride[0] < 1)
+        return R4D_NO(RAD_E_SHAPE);
+    const long m = lg.shape[0], T = m * k;
+    if (T > (long)kScatterSmall || nl < 1 || nl > ne || base < 0 || base + nl > ne ||
+        !r4d_contig(sorted) || !r4d_contig(off) || !r4d_contig(cnt) || r4d_numel(sorted) < T ||
+        r4d_numel(off) < nl + 1 || r4d_numel(cnt) < nl ||
+        (inv && (!r4d_contig(inv) || r4d_numel(inv) < T)))
+        return R4D_NO(RAD_E_SHAPE);
+    long long grows = 0;
+    const long long gp = gate ? r4d_rows_pitch(gate, 1, &grows) : 0;
+    if (gate && (gp < 1 || grows < m)) return R4D_NO(RAD_E_SHAPE);
+    Protect prot;
+    const int prc = protect_of(a, nl, &prot);
+    if (prc != RAD_OK) return prc;
+    const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+
+    if (ne == 512 && ng == 8 && kg == 4 && k == 8) {
+#define R4D_RSG512_I(NW, INV)                                                                      \
+    return R4D_EMIT(                                                                               \
+        stream,                                                                                    \
+        (chain ? router_sigmoid_group512_scatter_kernel<NW, INV, r4dchain>                         \
+               : router_sigmoid_group512_scatter_kernel<NW, INV, R4dUnchained>),                   \
+        dim3(1), dim3((NW) * 32), 0, (const float*)lg.data, (const float*)bias.data,               \
+        (int*)ids.data, (float*)w.data, (int32_t*)sorted->data, (int32_t*)off->data,               \
+        (int32_t*)cnt->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,                    \
+        inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],               \
+        ids.stride[0], w.stride[0], (long)gp, (int)m, (int)nl, norm, factor, (int)base, prot)
+#define R4D_RSG512_16T(INV)                                                                        \
+    return R4D_EMIT(                                                                               \
+        stream,                                                                                    \
+        (chain ? router_sigmoid_group512_16t_scatter_kernel<INV, r4dchain>                         \
+               : router_sigmoid_group512_16t_scatter_kernel<INV, R4dUnchained>),                   \
+        dim3(1), dim3(16u * 32u), 0, (const float*)lg.data, (const float*)bias.data,               \
+        (int*)ids.data, (float*)w.data, (int32_t*)sorted->data, (int32_t*)off->data,               \
+        (int32_t*)cnt->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,                    \
+        inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],               \
+        ids.stride[0], w.stride[0], (long)gp, (int)m, (int)nl, norm, factor, (int)base, prot)
+        if (m > 16) {
+            if (inv) R4D_RSG512_16T(true);
+            R4D_RSG512_16T(false);
+        }
+        if (m <= 8) {
+            if (inv) R4D_RSG512_I(8u, true);
+            R4D_RSG512_I(8u, false);
+        }
+        if (inv) R4D_RSG512_I(16u, true);
+        R4D_RSG512_I(16u, false);
+#undef R4D_RSG512_16T
+#undef R4D_RSG512_I
+    }
+
+    const int nw = m <= 8 ? 8 : m <= 16 ? 16 : 32;
+#define R4D_RSGS_I(OWN, NW, INV)                                                                   \
+    return R4D_EMIT(stream,                                                                        \
+                    (chain ? router_sigmoid_group_scatter_kernel<OWN, NW, INV, r4dchain>           \
+                           : router_sigmoid_group_scatter_kernel<OWN, NW, INV, R4dUnchained>),     \
+                    dim3(1), dim3((NW) * 32), 0, (const float*)lg.data, (const float*)bias.data,   \
+                    (int*)ids.data, (float*)w.data, (int32_t*)sorted->data, (int32_t*)off->data,   \
+                    (int32_t*)cnt->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,        \
+                    inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],   \
+                    ids.stride[0], w.stride[0], (long)gp, (int)m, (int)ne, (int)nl, (int)k,        \
+                    (int)ng, (int)kg, norm, factor, (int)base, prot)
+#define R4D_RSGS(OWN, NW)                                                                          \
+    do {                                                                                           \
+        if (inv) R4D_RSGS_I(OWN, NW, true);                                                        \
+        R4D_RSGS_I(OWN, NW, false);                                                                \
+    } while (0)
+    if (ne <= 9 * 32) {
+        if (nw == 8) R4D_RSGS(9, 8u);
+        if (nw == 16) R4D_RSGS(9, 16u);
+        R4D_RSGS(9, 32u);
+    }
+    if (nw == 8) R4D_RSGS(16, 8u);
+    if (nw == 16) R4D_RSGS(16, 16u);
+    R4D_RSGS(16, 32u);
+#undef R4D_RSGS
+#undef R4D_RSGS_I
 }
 
 extern "C" int r4d_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int, int,

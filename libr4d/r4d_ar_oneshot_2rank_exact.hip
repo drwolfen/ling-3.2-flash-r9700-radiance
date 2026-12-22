@@ -190,6 +190,9 @@ __device__ __forceinline__ void ar_word_handshake_prefetch(
     while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
                                                __HIP_MEMORY_SCOPE_SYSTEM), seq)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+#if defined(__HIP_DEVICE_COMPILE__)
+      __builtin_amdgcn_s_sleep(1);
+#endif
     }
   }
   r4d_lds_barrier();

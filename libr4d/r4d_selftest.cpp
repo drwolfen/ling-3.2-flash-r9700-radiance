@@ -38955,6 +38955,75 @@ static void device_phase(const Plugin& pl) {
                 for (int norm : { 0, 1 })
                     mhc_check(pl, "router_sigmoid_group_topk_f32", rows, ne, norm);
     }
+    if (sel("router_sigmoid_group_topk_scatter_f32")) {
+        const RadKernelInfo* fr = find(pl, "router_sigmoid_group_topk_scatter_f32");
+        const RadKernelInfo* sr = find(pl, "router_sigmoid_group_topk_f32");
+        const RadKernelInfo* sc = find(pl, "moe_scatter_i32");
+        const RadKernelInfo* fl = find(pl, "fill_bf16");
+        if (!fr || !sr || !sc || !fl) {
+            ok("router_sigmoid_group_topk_scatter_f32", false, "a row is absent");
+        } else {
+            for (int64_t rows : { 1, 4, 16, 32, 128 })
+                for (int norm : { 0, 1 })
+                    for (int gate : { 0, 1 }) {
+                        const int64_t ne = 512, k = 8, ng = 8, kg = 4, slots = rows * k;
+                        std::vector<float> lg((size_t)(rows * ne)), bv((size_t)ne);
+                        for (size_t i = 0; i < lg.size(); ++i)
+                            lg[i] = (float)((int)(st_mix32((uint32_t)i * 7u + 13u + (uint32_t)rows) % 2001) - 1000) / 200.0f;
+                        for (size_t i = 0; i < bv.size(); ++i)
+                            bv[i] = (float)((int)(st_mix32((uint32_t)i * 3u + 101u) % 2001) - 1000) / 2000.0f;
+                        const size_t sz[6] = { (size_t)slots * 4 + 64, (size_t)slots * 4 + 64,
+                                               (size_t)slots * 4 + 64, (size_t)(ne + 1) * 4 + 64,
+                                               (size_t)ne * 4 + 64, (size_t)rows * 2 + 64 };
+                        void* d_l = dput(lg), *d_b = dput(bv);
+                        void* o[2][6];
+                        for (int f = 0; f < 2; ++f)
+                            for (int j = 0; j < 6; ++j) {
+                                o[f][j] = dalloc(sz[j]);
+                                st_memset(o[f][j], 0xa5, sz[j]);
+                            }
+                        auto mk = [&](int f) {
+                            return std::vector<RadTensor>{
+                                T(d_l, RAD_F32, { rows, ne }), T(d_b, RAD_F32, { ne }),
+                                T(o[f][0], RAD_I32, { rows, k }), T(o[f][1], RAD_F32, { rows, k }),
+                                T(o[f][2], RAD_I32, { slots }), T(o[f][3], RAD_I32, { ne + 1 }),
+                                T(o[f][4], RAD_I32, { ne }), T(o[f][5], RAD_BF16, { rows, 1 }) };
+                        };
+                        std::vector<RadTensor> ch = mk(0), fu = mk(1);
+                        if (!gate) fu.pop_back();
+                        std::vector<RadTensor> t_sel(ch.begin(), ch.begin() + 4);
+                        std::vector<RadTensor> t_sort = { ch[2], ch[4], ch[5], ch[6] };
+                        std::vector<RadTensor> t_fill = { ch[7] };
+                        std::vector<RadParam> p_sel = { PI("M", rows), PI("n_expert", ne), PI("top_k", k),
+                                                        PI("n_group", ng), PI("topk_group", kg),
+                                                        PI("norm", norm), PF("route_scale", 2.5), PS("dtype", "f32") };
+                        std::vector<RadParam> p_sort = { PI("M", rows), PI("n_expert", ne), PI("top_k", k),
+                                                         PI("expert_base", 0) };
+                        std::vector<RadParam> p_fill = { PI("M", rows), PI("n", 1), PS("dtype", "bf16"), PF("value", 1.0) };
+                        std::vector<RadParam> p_fu = { PI("M", rows), PI("n_expert", ne), PI("n_local", ne),
+                                                       PI("top_k", k), PI("n_group", ng), PI("topk_group", kg),
+                                                       PI("norm", norm), PF("route_scale", 2.5), PS("dtype", "f32"),
+                                                       PI("expert_base", 0) };
+                        RadArgs a_sel = make_args(t_sel, p_sel), a_sort = make_args(t_sort, p_sort),
+                                a_fill = make_args(t_fill, p_fill), a_fu = make_args(fu, p_fu);
+                        int orc = sr->launch(&a_sel, nullptr);
+                        if (orc == RAD_OK) orc = sc->launch(&a_sort, nullptr);
+                        if (orc == RAD_OK && gate) orc = fl->launch(&a_fill, nullptr);
+                        int nrc = fr->launch(&a_fu, nullptr);
+                        const bool ran = orc == RAD_OK && nrc == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+                        bool same = ran;
+                        const int n_cmp = gate ? 6 : 5;
+                        int first = -1;
+                        for (int j = 0; j < n_cmp && ran; ++j)
+                            if (fetch_bytes(o[0][j], sz[j]) != fetch_bytes(o[1][j], sz[j])) {
+                                same = false; if (first < 0) first = j;
+                            }
+                        ok(fmt("router_sigmoid_group_topk_scatter_f32 M=%lld norm=%d gate=%d",
+                               (long long)rows, norm, gate).c_str(), same,
+                           !ran ? fmt("rc %d / %d", orc, nrc) : same ? "" : fmt("out[%d] differs", first));
+                    }
+        }
+    }
     if (sel("router_sigmoid_topk_f32")) {
         for (int64_t rows : { 1, 7, 33 })
             for (int64_t ne : { 32, 288, 512 })
@@ -39012,6 +39081,60 @@ static void device_phase(const Plugin& pl) {
             for (int64_t cols : { 8, 32, 512, 1024 }) f32_forms(pl, rows, cols, 4096, 0, false, true);
         f32_forms(pl, 7, 31, 129, 0, false);
         f32_forms(pl, 70, 13, 130, 0, false);
+    }
+    if (sel("gemm_nt_f32_bf16_m16")) {
+        const RadKernelInfo* r = require_row(pl, "gemm_nt_f32_bf16_m16", "gemm_nt_f32_bf16_m16");
+        if (r) {
+            const int64_t N = 512, K = 4096;
+            for (int64_t M : { 2, 4, 8, 16 }) {
+                const int64_t xp = K + 8, yp = N + 3;
+                const size_t xbytes = (size_t)M * (size_t)xp * 2;
+                const size_t wbytes = (size_t)N * (size_t)K * 2;
+                const size_t ybytes = (size_t)M * (size_t)yp * 4;
+                void* d_x = dalloc(xbytes), *d_w = dalloc(wbytes), *d_y = dalloc(ybytes);
+                if (!d_x || !d_w || !d_y) { ok("gemm_nt_f32_bf16_m16", false, "allocation failed"); break; }
+                std::vector<uint16_t> x((size_t)M * (size_t)xp), w((size_t)N * (size_t)K);
+                for (size_t i = 0; i < x.size(); ++i)
+                    x[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i + 0x12345u) % 2001) - 1000) / 1000.0f);
+                for (size_t i = 0; i < w.size(); ++i)
+                    w[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i + 0x51ed27u) % 2001) - 1000) / 8000.0f);
+                dput_into(d_x, x);
+                dput_into(d_w, w);
+                std::vector<RadTensor> ts = { T(d_x, RAD_BF16, { M, K }), T(d_w, RAD_BF16, { N, K }),
+                                              T(d_y, RAD_F32, { M, N }) };
+                ts[0].stride[0] = xp; ts[2].stride[0] = yp;
+                std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K),
+                                             PS("dtype", "bf16"), PS("w_dtype", "bf16") };
+                RadArgs a = make_args(ts, ps);
+                std::vector<uint8_t> fill(ybytes, 0xa5), got(ybytes);
+                st_memcpy(d_y, fill.data(), ybytes, hipMemcpyHostToDevice);
+                int rc = r->launch(&a, nullptr);
+                if (rc == RAD_OK && st_stream_sync(nullptr) != hipSuccess) rc = RAD_E_DEVICE;
+                if (rc == RAD_OK) st_memcpy(got.data(), d_y, ybytes, hipMemcpyDeviceToHost);
+                bool pad_ok = rc == RAD_OK, fin_ok = rc == RAD_OK;
+                double diff2 = 0.0, ref2 = 0.0;
+                for (int64_t row = 0; row < M && rc == RAD_OK; ++row) {
+                    const uint8_t* rp = got.data() + (size_t)row * (size_t)yp * 4;
+                    for (int64_t c = 0; c < N; ++c) {
+                        float act = 0.0f, ref = 0.0f;
+                        std::memcpy(&act, rp + (size_t)c * 4, 4);
+                        fin_ok = fin_ok && std::isfinite(act);
+                        const uint16_t* xr = x.data() + (size_t)row * (size_t)xp;
+                        const uint16_t* wr = w.data() + (size_t)c * (size_t)K;
+                        for (int64_t j = 0; j < K; ++j) ref += h_bf16(xr[j]) * h_bf16(wr[j]);
+                        const double d = (double)act - (double)ref;
+                        diff2 += d * d; ref2 += (double)ref * (double)ref;
+                    }
+                    for (size_t b = (size_t)N * 4; b < (size_t)yp * 4; ++b)
+                        pad_ok = pad_ok && (rp[b] == 0xa5);
+                }
+                const double rel_l2 = ref2 > 0.0 ? std::sqrt(diff2 / ref2) : std::sqrt(diff2);
+                const bool pass = rc == RAD_OK && pad_ok && fin_ok && rel_l2 < 1e-3;
+                ok(fmt("gemm_nt_f32_bf16_m16 M=%lld N=%lld K=%lld rel_l2=%.3e",
+                       (long long)M, (long long)N, (long long)K, rel_l2).c_str(), pass,
+                   !pass ? fmt("rc=%d pad=%d fin=%d rel_l2=%.3e", rc, pad_ok, fin_ok, rel_l2) : "");
+            }
+        }
     }
     if (sel("gemm_nt_f32_bf16_wmma")) {
         for (int64_t rows : { 65, 256, 1024, 4096, 8192 })

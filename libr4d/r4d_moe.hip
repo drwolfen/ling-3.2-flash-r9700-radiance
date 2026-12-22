@@ -1236,7 +1236,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
          * its zero into registers the previous pass's load filled, and the waitcnt pass then waits
          * for every load in flight (15% of the aligned down projection's time); unconditional loads
          * retire in order and need no wait. ES keeps the guarded loads (1.5% faster there). */
-        constexpr bool kUL = UW && AL;
+        constexpr bool kUL = UW && (AL || ES);
         [[maybe_unused]] bool aok[kUL ? kAP : 1];
         [[maybe_unused]] bool bok[kUL ? kBP : 1];
         /* thread tid < FM: its row's activation scale, one per 128-wide block of the pass */
@@ -1403,23 +1403,6 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                 if (r >= FM) continue;
                 stage8_store<FK>(s_a, r, sk, kUL ? stage8_keep(apre[p], aok[p]) : apre[p]);
             }
-#pragma unroll
-            for (uint32_t p = 0; p < kBP; ++p) {
-                const uint32_t r = sn + p * kRPP;
-                if (r >= FN) continue;
-                /* a dead row's zero, where the packed form held it before (see bok) */
-                const bool live = !kUL || bok[p];
-                const uint4 b4 = live ? bpre4[p] : make_uint4(0, 0, 0, 0);
-                if constexpr (W4 == 5)
-                    stage8_store<FK>(s_b, r, sk, w6_expand(b4, live ? hpre[p] : 0u,
-                                                          live ? spre[p] : 0u, tab.v));
-                else if constexpr (W4 == 4)
-                    stage8_store<FK>(s_b, r, sk, w5_expand(b4, live ? spre[p] : 0u, tab.v));
-                else if constexpr (W4)
-                    stage8_store<FK>(s_b, r, sk, moe_w4_bytes<W4, I8>(b4, tab.v));
-                else
-                    stage8_store<FK>(s_b, r, sk, kUL ? stage8_keep(bpre8[p], live) : bpre8[p]);
-            }
             /* The scales as issued; under UW the dead ones are zeroed here (see issue). */
             auto pas_v = [&](uint32_t h) {
                 if constexpr (UW) return pok ? pau[h] : 0.0f;
@@ -1429,25 +1412,89 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                 if constexpr (UW) return pok ? pwu[h] : (PwsT)0;
                 else return pws[h];
             };
-            if (tid < FM) {
+            if constexpr (W4 && UW && ES && FK == kFK) {
+                /* Store A and scales first so issue(c0 + FK) can reuse apre/pau/pwu immediately,
+                 * then overlap next tile's global loads with nibble unpack + s_b store. */
+                if (tid < FM) {
 #pragma unroll
-                for (uint32_t h = 0; h < kBpS; ++h) s_as[h * FM + tid] = pas_v(h);
-            } else if (tid < FM + FN) {
-                if constexpr (kSub > 1) {
-                    /* The tile's scale groups in column order, first in the low byte; at FK 256
-                     * the first block's groups, then the second's. */
+                    for (uint32_t h = 0; h < kBpS; ++h) s_as[h * FM + tid] = pas_v(h);
+                } else if (tid < FM + FN) {
+                    if constexpr (kSub > 1) {
 #pragma unroll
-                    for (uint32_t h = 0; h < kBpS; ++h)
+                        for (uint32_t h = 0; h < kBpS; ++h)
 #pragma unroll
-                        for (uint32_t q = 0; q < kSub; ++q)
-                            s_ws[(h * kSub + q) * FN + tid - FM] =
-                                r4d_fp8::e4m3((uint32_t)((pws_v(h) >> (8 * q)) & 0xFFu)) *
-                                kSubScale;
-                } else {
-                    s_ws[tid - FM] = (kRowS || tid == FM) ? bscale(pws_v(0)) : 0.0f;
+                            for (uint32_t q = 0; q < kSub; ++q)
+                                s_ws[(h * kSub + q) * FN + tid - FM] =
+                                    r4d_fp8::e4m3((uint32_t)((pws_v(h) >> (8 * q)) & 0xFFu)) *
+                                    kSubScale;
+                    } else {
+                        s_ws[tid - FM] = (kRowS || tid == FM) ? bscale(pws_v(0)) : 0.0f;
+                    }
                 }
+                uint4 cur_b4[kBP];
+                uint32_t cur_sp[(W4 == 4 || W4 == 5) ? kBP : 1];
+                uint32_t cur_hp[W4 == 5 ? kBP : 1];
+                bool cur_bok[kBP];
+#pragma unroll
+                for (uint32_t p = 0; p < kBP; ++p) {
+                    cur_bok[p] = !kUL || bok[p];
+                    cur_b4[p] = bpre4[p];
+                    if constexpr (W4 == 4 || W4 == 5) cur_sp[p] = spre[p];
+                    if constexpr (W4 == 5) cur_hp[p] = hpre[p];
+                }
+                if (c0 + FK < K) issue(c0 + FK, std::false_type{});
+#pragma unroll
+                for (uint32_t p = 0; p < kBP; ++p) {
+                    const uint32_t r = sn + p * kRPP;
+                    if (r >= FN) continue;
+                    const bool live = cur_bok[p];
+                    const uint4 b4 = live ? cur_b4[p] : make_uint4(0, 0, 0, 0);
+                    if constexpr (W4 == 5)
+                        stage8_store<FK>(s_b, r, sk, w6_expand(b4, live ? cur_hp[p] : 0u,
+                                                              live ? cur_sp[p] : 0u, tab.v));
+                    else if constexpr (W4 == 4)
+                        stage8_store<FK>(s_b, r, sk, w5_expand(b4, live ? cur_sp[p] : 0u, tab.v));
+                    else
+                        stage8_store<FK>(s_b, r, sk, moe_w4_bytes<W4, I8>(b4, tab.v));
+                }
+            } else {
+#pragma unroll
+                for (uint32_t p = 0; p < kBP; ++p) {
+                    const uint32_t r = sn + p * kRPP;
+                    if (r >= FN) continue;
+                    /* a dead row's zero, where the packed form held it before (see bok) */
+                    const bool live = !kUL || bok[p];
+                    const uint4 b4 = live ? bpre4[p] : make_uint4(0, 0, 0, 0);
+                    if constexpr (W4 == 5)
+                        stage8_store<FK>(s_b, r, sk, w6_expand(b4, live ? hpre[p] : 0u,
+                                                              live ? spre[p] : 0u, tab.v));
+                    else if constexpr (W4 == 4)
+                        stage8_store<FK>(s_b, r, sk, w5_expand(b4, live ? spre[p] : 0u, tab.v));
+                    else if constexpr (W4)
+                        stage8_store<FK>(s_b, r, sk, moe_w4_bytes<W4, I8>(b4, tab.v));
+                    else
+                        stage8_store<FK>(s_b, r, sk, kUL ? stage8_keep(bpre8[p], live) : bpre8[p]);
+                }
+                if (tid < FM) {
+#pragma unroll
+                    for (uint32_t h = 0; h < kBpS; ++h) s_as[h * FM + tid] = pas_v(h);
+                } else if (tid < FM + FN) {
+                    if constexpr (kSub > 1) {
+                        /* The tile's scale groups in column order, first in the low byte; at FK 256
+                         * the first block's groups, then the second's. */
+#pragma unroll
+                        for (uint32_t h = 0; h < kBpS; ++h)
+#pragma unroll
+                            for (uint32_t q = 0; q < kSub; ++q)
+                                s_ws[(h * kSub + q) * FN + tid - FM] =
+                                    r4d_fp8::e4m3((uint32_t)((pws_v(h) >> (8 * q)) & 0xFFu)) *
+                                    kSubScale;
+                    } else {
+                        s_ws[tid - FM] = (kRowS || tid == FM) ? bscale(pws_v(0)) : 0.0f;
+                    }
+                }
+                if (c0 + FK < K) issue(c0 + FK, std::false_type{});
             }
-            if (c0 + FK < K) issue(c0 + FK, std::false_type{});
             kbar();
 
             if (!wlive) continue;
@@ -1504,10 +1551,12 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
 #pragma unroll
                 for (uint32_t h = 0; h < kBpS; ++h)
 #pragma unroll
-                    for (uint32_t i = 0; i < WM; ++i)
+                    for (uint32_t i = 0; i < WM; ++i) {
+                        if (SK && r0 + (wgm * WM + i) * 16 >= re) continue;
 #pragma unroll
                         for (uint32_t t = 0; t < 8; ++t)
                             as[h][i][t] = s_as[h * FM + (wgm * WM + i) * 16 + acc_row(lane, t)];
+                    }
                 if constexpr (kSub > 1) {
                     float wq[kSubT][WN];
 #pragma unroll
@@ -1516,7 +1565,8 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                         for (uint32_t j = 0; j < WN; ++j)
                             wq[q][j] = s_ws[q * FN + (wgn * WN + j) * 16 + frag_c(lane)];
 #pragma unroll
-                    for (uint32_t i = 0; i < WM; ++i)
+                    for (uint32_t i = 0; i < WM; ++i) {
+                        if (SK && r0 + (wgm * WM + i) * 16 >= re) continue;
 #pragma unroll
                         for (uint32_t j = 0; j < WN; ++j)
 #pragma unroll
@@ -1537,13 +1587,15 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                                     out[i][j][t] += v1 * as[1][i][t];
                                 }
                             }
+                    }
                 } else if constexpr (kRowS) {
                     float wsj[WN];
 #pragma unroll
                     for (uint32_t j = 0; j < WN; ++j)
                         wsj[j] = s_ws[(wgn * WN + j) * 16 + frag_c(lane)];
 #pragma unroll
-                    for (uint32_t i = 0; i < WM; ++i)
+                    for (uint32_t i = 0; i < WM; ++i) {
+                        if (SK && r0 + (wgm * WM + i) * 16 >= re) continue;
 #pragma unroll
                         for (uint32_t j = 0; j < WN; ++j)
 #pragma unroll
@@ -1551,14 +1603,18 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                                 out[i][j][t] += acc_val<I8>(raw[i][j][t]) * as[0][i][t] * wsj[j];
                                 raw[i][j][t] = 0.0f;
                             }
+                    }
                 } else {
                     const float ws = s_ws[0];
 #pragma unroll
-                    for (uint32_t i = 0; i < WM; ++i)
+                    for (uint32_t i = 0; i < WM; ++i) {
+                        if (SK && r0 + (wgm * WM + i) * 16 >= re) continue;
 #pragma unroll
                         for (uint32_t t = 0; t < 8; ++t) as[0][i][t] *= ws;
+                    }
 #pragma unroll
-                    for (uint32_t i = 0; i < WM; ++i)
+                    for (uint32_t i = 0; i < WM; ++i) {
+                        if (SK && r0 + (wgm * WM + i) * 16 >= re) continue;
 #pragma unroll
                         for (uint32_t j = 0; j < WN; ++j)
 #pragma unroll
@@ -1566,6 +1622,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                                 out[i][j][t] += raw[i][j][t] * as[0][i][t];
                                 raw[i][j][t] = 0.0f;
                             }
+                    }
                 }
             }
         }
@@ -1573,7 +1630,8 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
         /* The store: for a fixed accumulator slot sixteen lanes hold sixteen consecutive columns,
          * so it is coalesced across the wave. */
 #pragma unroll
-        for (uint32_t i = 0; i < WM; ++i)
+        for (uint32_t i = 0; i < WM; ++i) {
+            if (SK && r0 + (wgm * WM + i) * 16 >= re) continue;
 #pragma unroll
             for (uint32_t j = 0; j < WN; ++j)
 #pragma unroll
@@ -1584,6 +1642,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                     if (r >= FM || row < rs || row >= re || n0 + c >= N) continue;
                     Y[(size_t)row * y_ld + n0 + c] = f32_to_bf16(out[i][j][t]);
                 }
+        }
 
         rs = re;
         ++run;
@@ -1645,25 +1704,28 @@ void moe_gemm_q_kernel(R4D_MOEGQ_PARAMS) {
     const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3, const int32_t* __restrict__ off,    \
     uint16_t* __restrict__ Y, uint32_t T, uint32_t N, uint32_t n_expert, uint32_t G,            \
     uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab
-template <int W4, bool I8 = false, bool NT = false>
+template <int W4, bool I8 = false, bool NT = false, uint32_t FK = kFK>
 __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
     constexpr bool UW = true;
-    constexpr uint32_t FM = 16, FN = 64, FK = kFK, NTHR = 4 * kWave;
+    constexpr uint32_t FM = 16, FN = 64, NTHR = 4 * kWave;
+    constexpr uint32_t kBpS = FK / kBlock;
     constexpr uint32_t kSub = W4 == 3 ? 4u : (W4 == 2 || W4 == 4 || W4 == 5) ? 2u : 1u;
+    constexpr uint32_t kSubT = kSub * kBpS;
     /* moe_gemm_q_kernel's I8, with its per-row scale and its subgroup unit. */
     constexpr bool kRowS = W4 != 0 || I8;
     constexpr float kSubScale = I8 ? kW4G64Scale * kW4nlI8Unit : kW4G64Scale;
     static_assert(!I8 || W4 <= 3, "the five- and six-bit levels have no int8 form");
+    static_assert(FK == kFK || FK == 2 * kFK, "FK is one or two 128-wide K blocks");
     constexpr uint32_t NPT = kMaxExpert / NTHR;
     static_assert(kMaxExpert % NTHR == 0, "the offsets divide over the block's threads");
-    static_assert(FK % (kSub * r4d_fp8::kK) == 0, "a scale group is whole WMMA K steps");
+    static_assert(FK % (kSubT * r4d_fp8::kK) == 0, "a scale group is whole WMMA K steps");
     static_assert(FM + FN <= NTHR, "a thread stages each row's and each column's scale");
     const uint32_t cshift = (mode >> 1) & 3u, parts = mode >> 8, ash = (mode >> 3) & 1u;
 
     __shared__ uint8_t  s_a[FM * lds_pitch<FK>()];
     __shared__ uint8_t  s_b[FN * lds_pitch<FK>()];
-    __shared__ float    s_as[FM];
-    __shared__ float    s_ws[kSub * FN];
+    __shared__ float    s_as[kBpS * FM];
+    __shared__ float    s_ws[kSubT * FN];
     __shared__ uint32_t s_rc[NTHR / kWave];
     __shared__ uint32_t s_sel[3];
 
@@ -1789,12 +1851,14 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
     uint32_t spre[(W4 == 4 || W4 == 5) ? kBP : 1];
     uint32_t hpre[W4 == 5 ? kBP : 1];
     Stage8 bpre8[kBP];
+    bool aok[kAP];
+    bool bok[kBP];
     using PwsT = uint32_t;              /* a 16-bit scale zero-extended: see u16_load_w */
-    float pau[1];
-    PwsT  pwu[1];
+    float pau[kBpS];
+    PwsT  pwu[kBpS];
     bool  pok = false;
     auto issue = [&](const Pass& s) {
-        const uint32_t cc = s.kp * FK, kbk = s.kp;    /* FK is one 128-wide scale block */
+        const uint32_t cc = s.kp * FK, kbk = s.kp * kBpS;
         const uint32_t n0 = cg0 + s.g * FN, part = n0 / fy, j0 = n0 - part * fy;
         const uint32_t wn0 = part * fc + j0;          /* the weight row of the tile's column 0 */
         const uint32_t kb_n = wn0 / kBlock;
@@ -1802,17 +1866,22 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
         if (tid < FM) {
             const uint32_t row = rs + tid;
             pok = row < re;
-            pau[0] = As[(size_t)(pok ? row : 0u) * as_ld + (kbk >> ash)];
+            const size_t ar = (size_t)(pok ? row : 0u) * as_ld;
+#pragma unroll
+            for (uint32_t h = 0; h < kBpS; ++h) pau[h] = As[ar + ((kbk + h) >> ash)];
         } else if (tid < FM + FN) {
             const uint32_t nn = tid - FM;
             pok = j0 + nn < fc;
             const size_t wr = (size_t)(pok ? wn0 + nn : wn0) * ws_ld + kbk;
-            if constexpr (W4 == 3)
-                pwu[0] = u32_load_w<UW>((const uint32_t*)Wsp + wr);
-            else if constexpr (kRowS)
-                pwu[0] = u16_load_w<UW>(Wsp + wr);
-            else
-                pwu[0] = u16_load_w<UW>(Wsp + (size_t)kb_n * ws_ld + kbk);
+#pragma unroll
+            for (uint32_t h = 0; h < kBpS; ++h) {
+                if constexpr (W4 == 3)
+                    pwu[h] = u32_load_w<UW>((const uint32_t*)Wsp + wr + h);
+                else if constexpr (kRowS)
+                    pwu[h] = u16_load_w<UW>(Wsp + wr + h);
+                else
+                    pwu[h] = u16_load_w<UW>(Wsp + (size_t)kb_n * ws_ld + kbk + h);
+            }
         }
 #pragma unroll
         for (uint32_t p = 0; p < kAP; ++p) {
@@ -1820,31 +1889,34 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
             if (r >= FM) continue;
             const uint32_t row = rs + r;
             const bool ok = row < re;
-            apre[p] = stage8_load(Aq + (size_t)(ok ? row : 0u) * a_ld + cc + sk, ok);
+            aok[p] = ok;
+            apre[p] = stage8_load_w<UW>(Aq + (size_t)(ok ? row : 0u) * a_ld + cc + sk, true);
         }
 #pragma unroll
         for (uint32_t p = 0; p < kBP; ++p) {
             const uint32_t r = sn + p * kRPP;
             if (r >= FN) continue;
             const bool ok = (j0 + r) < fc;
+            bok[p] = ok;
+            const uint32_t wrow = ok ? wn0 + r : wn0;
+            const uint8_t* wr = Wp + (size_t)wrow * w_ld;
             if constexpr (W4) {
-                const uint8_t* wr = Wp + (size_t)(wn0 + r) * w_ld;
-                bpre4[p] = moe_w4_load<W4, UW, NT>(Wp, wn0 + r, w_ld, cc + sk, ok);
+                bpre4[p] = moe_w4_load<W4, UW, NT>(Wp, wrow, w_ld, cc + sk, true);
                 if constexpr (W4 == 4 || W4 == 5)
-                    spre[p] = ok ? u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
-                                      (W4 == 5 ? (K >> 3) : 0) + ((cc + sk) >> 3))) : 0u;
+                    spre[p] = u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
+                                      (W4 == 5 ? (K >> 3) : 0) + ((cc + sk) >> 3)));
                 if constexpr (W4 == 5)
-                    hpre[p] = ok ? u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
-                                                                    ((cc + sk) >> 3))) : 0u;
+                    hpre[p] = u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
+                                                                    ((cc + sk) >> 3)));
             } else
-                bpre8[p] = stage8_load_w<UW, NT>(Wp + (size_t)(wn0 + r) * w_ld + cc + sk, ok);
+                bpre8[p] = stage8_load_w<UW, NT>(wr + cc + sk, true);
         }
     };
 
     f8v raw = acc_zero(), out = acc_zero();
-    /* The other scale groups' accumulators at W4 2 to 4; each starts fresh at its group's first
+    /* The other scale groups' accumulators at W4 2 to 5; each starts fresh at its group's first
      * WMMA, so none is zeroed. */
-    f8v rx[kSub > 1 ? kSub - 1 : 1];
+    f8v rx[kSubT > 1 ? kSubT - 1 : 1];
     Pass cur{(uint32_t)__builtin_ctz(npm), 0u};
     issue(cur);
     for (uint32_t p = 0; p < P; ++p) {
@@ -1855,31 +1927,39 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
         for (uint32_t q = 0; q < kAP; ++q) {
             const uint32_t r = sn + q * kRPP;
             if (r >= FM) continue;
-            stage8_store<FK>(s_a, r, sk, apre[q]);
+            stage8_store<FK>(s_a, r, sk, stage8_keep(apre[q], aok[q]));
         }
 #pragma unroll
         for (uint32_t q = 0; q < kBP; ++q) {
             const uint32_t r = sn + q * kRPP;
             if (r >= FN) continue;
+            const bool live = bok[q];
+            const uint4 b4 = live ? bpre4[q] : make_uint4(0, 0, 0, 0);
             if constexpr (W4 == 5)
-                stage8_store<FK>(s_b, r, sk, w6_expand(bpre4[q], hpre[q], spre[q], tab.v));
+                stage8_store<FK>(s_b, r, sk, w6_expand(b4, live ? hpre[q] : 0u,
+                                                       live ? spre[q] : 0u, tab.v));
             else if constexpr (W4 == 4)
-                stage8_store<FK>(s_b, r, sk, w5_expand(bpre4[q], spre[q], tab.v));
+                stage8_store<FK>(s_b, r, sk, w5_expand(b4, live ? spre[q] : 0u, tab.v));
             else if constexpr (W4)
-                stage8_store<FK>(s_b, r, sk, moe_w4_bytes<W4, I8>(bpre4[q], tab.v));
+                stage8_store<FK>(s_b, r, sk, moe_w4_bytes<W4, I8>(b4, tab.v));
             else
-                stage8_store<FK>(s_b, r, sk, bpre8[q]);
+                stage8_store<FK>(s_b, r, sk, stage8_keep(bpre8[q], live));
         }
         if (tid < FM) {
-            s_as[tid] = pok ? pau[0] : 0.0f;
+#pragma unroll
+            for (uint32_t h = 0; h < kBpS; ++h) s_as[h * FM + tid] = pok ? pau[h] : 0.0f;
         } else if (tid < FM + FN) {
-            const PwsT pws = pok ? pwu[0] : (PwsT)0;
             if constexpr (kSub > 1) {
 #pragma unroll
-                for (uint32_t q = 0; q < kSub; ++q)
-                    s_ws[q * FN + tid - FM] =
-                        r4d_fp8::e4m3((uint32_t)((pws >> (8 * q)) & 0xFFu)) * kSubScale;
+                for (uint32_t h = 0; h < kBpS; ++h) {
+                    const PwsT pws = pok ? pwu[h] : (PwsT)0;
+#pragma unroll
+                    for (uint32_t q = 0; q < kSub; ++q)
+                        s_ws[(h * kSub + q) * FN + tid - FM] =
+                            r4d_fp8::e4m3((uint32_t)((pws >> (8 * q)) & 0xFFu)) * kSubScale;
+                }
             } else {
+                const PwsT pws = pok ? pwu[0] : (PwsT)0;
                 s_ws[tid - FM] = (kRowS || tid == FM) ? bscale(pws) : 0.0f;
             }
         }
@@ -1893,12 +1973,12 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
             const i2v bf = frag<FK>(s_b, wave * 16, ks, lane);
             acc = mma8<I8>(af, bf, fresh ? acc_zero() : acc);
         };
-        if constexpr (kSub > 1) {
-            constexpr uint32_t kG = FK / kSub;
+        if constexpr (kSubT > 1) {
+            constexpr uint32_t kG = FK / kSubT;
 #pragma unroll
             for (uint32_t ks = 0; ks < kG; ks += r4d_fp8::kK) kstep(ks, raw, ks == 0);
 #pragma unroll
-            for (uint32_t q = 1; q < kSub; ++q)
+            for (uint32_t q = 1; q < kSubT; ++q)
 #pragma unroll
                 for (uint32_t ks = q * kG; ks < (q + 1) * kG; ks += r4d_fp8::kK)
                     kstep(ks, rx[q - 1], ks == q * kG);
@@ -1907,34 +1987,43 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
             for (uint32_t ks = 0; ks < FK; ks += r4d_fp8::kK) kstep(ks, raw);
         }
         {
-            float as[8];
+            float as[kBpS][8];
 #pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) as[t] = s_as[acc_row(lane, t)];
+            for (uint32_t h = 0; h < kBpS; ++h)
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) as[h][t] = s_as[h * FM + acc_row(lane, t)];
             if constexpr (kSub > 1) {
-                float wq[kSub];
+                float wq[kSubT];
 #pragma unroll
-                for (uint32_t q = 0; q < kSub; ++q) wq[q] = s_ws[q * FN + wave * 16 + frag_c(lane)];
+                for (uint32_t q = 0; q < kSubT; ++q) wq[q] = s_ws[q * FN + wave * 16 + frag_c(lane)];
 #pragma unroll
                 for (uint32_t t = 0; t < 8; ++t) {
                     float v = acc_val<I8>(raw[t]) * wq[0];
 #pragma unroll
                     for (uint32_t q = 1; q < kSub; ++q) v += acc_val<I8>(rx[q - 1][t]) * wq[q];
-                    out[t] += v * as[t];
+                    out[t] += v * as[0][t];
+                    if constexpr (kBpS > 1) {
+                        float v1 = acc_val<I8>(rx[kSub - 1][t]) * wq[kSub];
+#pragma unroll
+                        for (uint32_t q = 1; q < kSub; ++q)
+                            v1 += acc_val<I8>(rx[kSub + q - 1][t]) * wq[kSub + q];
+                        out[t] += v1 * as[1][t];
+                    }
                 }
             } else if constexpr (kRowS) {
                 const float wsj = s_ws[wave * 16 + frag_c(lane)];
 #pragma unroll
                 for (uint32_t t = 0; t < 8; ++t) {
-                    out[t] += acc_val<I8>(raw[t]) * as[t] * wsj;
+                    out[t] += acc_val<I8>(raw[t]) * as[0][t] * wsj;
                     raw[t] = 0.0f;
                 }
             } else {
                 const float ws = s_ws[0];
 #pragma unroll
-                for (uint32_t t = 0; t < 8; ++t) as[t] *= ws;
+                for (uint32_t t = 0; t < 8; ++t) as[0][t] *= ws;
 #pragma unroll
                 for (uint32_t t = 0; t < 8; ++t) {
-                    out[t] += raw[t] * as[t];
+                    out[t] += raw[t] * as[0][t];
                     raw[t] = 0.0f;
                 }
             }
@@ -1958,12 +2047,12 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS) {
 
 /* The kernel around the body, as moe_gemm_q_kernel around its own: CH `r4dchain` is the chained
  * form. */
-template <int W4, bool I8, class CH, bool NT = false>
+template <int W4, bool I8, class CH, bool NT = false, uint32_t FK = kFK>
 __global__ __launch_bounds__(4 * kWave)
 void moe_down_dec_kernel(R4D_MOEDD_PARAMS) {
     if (CH::on) r4d_chain_wait();
-    moe_down_dec_body<W4, I8, NT>(Aq, As, c_even, c_odd, c_2, c_3, off, Y, T, N, n_expert, G, a_ld,
-                                  as_ld, y_ld, mode, tab);
+    moe_down_dec_body<W4, I8, NT, FK>(Aq, As, c_even, c_odd, c_2, c_3, off, Y, T, N, n_expert, G,
+                                      a_ld, as_ld, y_ld, mode, tab);
     if (CH::on) r4d_chain_done();
 }
 #undef R4D_MOEDD_PARAMS
@@ -2821,7 +2910,8 @@ static inline bool r4d_moe_decode_band(long long T, long long n_expert) {
  * (w4nl64a8h) a one-stream step at depth 3 is 1.1% shorter at TP4 and no slower at TP2. */
 template <int W4>
 constexpr long long kMoeGuFk256Rows = (W4 == 4 || W4 == 5) ? (1ll << 40)
-                                   : (W4 == 2 || W4 == 3) ? 80 : 0;
+                                   : (W4 == 2) ? 128
+                                   : (W4 == 3) ? 80 : 0;
 /* The decode form's staged K, pinnable for tests: 0 kMoeGuFk256Rows's rule, 1 one 128-wide block
  * per pass, 2 two wherever allowed. r4d_selftest compares both byte for byte. */
 static int g_moe_fk_pin = 0;
@@ -3189,15 +3279,31 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         if (dn_dec && g2 > 0) {
             const unsigned slots  = (unsigned)(std::min(T, n_expert) + (T + 15) / 16);
             const unsigned groups = (unsigned)((N + 64 * g2 - 1) / (64 * g2));
-#define R4D_MOE_DD(CH_, NTV_)                                                                    \
-            emit_rc = R4D_EMIT(stream, (moe_down_dec_kernel<W4, I8, CH_, NTV_>),                 \
+            bool dd_fk2 = false;
+            if constexpr (W4 >= 2) {
+                dd_fk2 = (g_moe_fk_pin != 1) && (g_moe_fk_pin == 2 || T <= kMoeGuFk256Rows<W4>);
+                for (int q = 0; q < ncls; ++q)
+                    dd_fk2 = dd_fk2 && Kc[q] % (2 * (long long)kBlock) == 0;
+            }
+#define R4D_MOE_DD(CH_, NTV_, FK_)                                                               \
+            emit_rc = R4D_EMIT(stream, (moe_down_dec_kernel<W4, I8, CH_, NTV_, FK_>),            \
                                dim3(slots + 1u, groups), dim3(4 * kWave), 0,                     \
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3, \
                                (const int32_t*)off->data, (uint16_t*)Y->data,                    \
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)g2,       \
                                (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv)
-            if (chain) { if (nt_w) R4D_MOE_DD(r4dchain, true);     else R4D_MOE_DD(r4dchain, false); }
-            else       { if (nt_w) R4D_MOE_DD(R4dUnchained, true); else R4D_MOE_DD(R4dUnchained, false); }
+            if constexpr (W4 >= 2) {
+                if (dd_fk2) {
+                    if (chain) { if (nt_w) R4D_MOE_DD(r4dchain, true, 2 * kFK);     else R4D_MOE_DD(r4dchain, false, 2 * kFK); }
+                    else       { if (nt_w) R4D_MOE_DD(R4dUnchained, true, 2 * kFK); else R4D_MOE_DD(R4dUnchained, false, 2 * kFK); }
+                } else {
+                    if (chain) { if (nt_w) R4D_MOE_DD(r4dchain, true, kFK);     else R4D_MOE_DD(r4dchain, false, kFK); }
+                    else       { if (nt_w) R4D_MOE_DD(R4dUnchained, true, kFK); else R4D_MOE_DD(R4dUnchained, false, kFK); }
+                }
+            } else {
+                if (chain) { if (nt_w) R4D_MOE_DD(r4dchain, true, kFK);     else R4D_MOE_DD(r4dchain, false, kFK); }
+                else       { if (nt_w) R4D_MOE_DD(R4dUnchained, true, kFK); else R4D_MOE_DD(R4dUnchained, false, kFK); }
+            }
 #undef R4D_MOE_DD
             if (emit_rc != RAD_OK) return emit_rc;
             R4D_MOE_CHK();
@@ -3230,8 +3336,11 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                 kern = nt_w ? pick(std::integral_constant<uint32_t, 2 * kFK>{}, std::true_type{})
                             : pick(std::integral_constant<uint32_t, 2 * kFK>{}, std::false_type{});
         }
+        const long long tail_rows = T - (long long)(tiles - 1u) * 16;
+        const unsigned es_blocks = (tiles - 1u) * 16u +
+            (unsigned)std::min<int64_t>(16, std::max<int64_t>(1, std::min<int64_t>(tail_rows, n_expert)));
         emit_rc = R4D_EMIT(stream, kern,
-                           dim3(tiles * 16u, ny), dim3(4 * kWave), 0,
+                           dim3(es_blocks, ny), dim3(4 * kWave), 0,
                            (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                            (const int32_t*)sorted->data, (const int32_t*)off->data,
                            (uint16_t*)Y->data, nullptr,
