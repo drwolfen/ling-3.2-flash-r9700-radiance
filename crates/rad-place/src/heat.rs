@@ -298,6 +298,7 @@ where
 pub struct HeatEngine {
     params_: HeatParams,
     enabled_: bool,
+    has_ssd_: bool,
     n_layer_: i32,
     stats_: HeatCounters,
 
@@ -370,6 +371,13 @@ impl HeatEngine {
                 }
             }
         }
+        if let Ok(s) = std::env::var("RADIANCE_HEAT_LAYER_FLOOR_FRAC") {
+            if let Ok(v) = s.trim().parse::<f32>() {
+                if v.is_finite() && (0.0..=1.0).contains(&v) {
+                    params.layer_floor_frac = v;
+                }
+            }
+        }
         self.params_ = params;
         self.stats_ = HeatCounters::default();
 
@@ -430,8 +438,12 @@ impl HeatEngine {
         let mut by_expert: Vec<Vec<i32>> = vec![Vec::new(); nl];
         let mut other: Vec<Vec<i32>> = vec![Vec::new(); nl + 1];
         let mut movable_count: i64 = 0;
+        self.has_ssd_ = false;
 
         for (u, mu) in units.iter().enumerate() {
+            if mu.tier == Tier::SSD {
+                self.has_ssd_ = true;
+            }
             self.tier_[u] = mu.tier;
             self.tier_pub_.set(u, mu.tier as u8);
             self.layer_of_[u] = mu.layer;
@@ -560,6 +572,12 @@ impl HeatEngine {
 
     /// Credits a dense routing histogram for `layer`, decaying the layer's plane first.
     pub fn observe(&mut self, layer: i32, counts: &[i32], weight: f32) {
+        self.observe_ex(layer, counts, weight, false);
+    }
+
+    /// Credits a dense routing histogram; when `prefill && has_ssd_`, updates routing telemetry
+    /// only so bulk NVMe prefills do not wash out the decode hot set.
+    pub fn observe_ex(&mut self, layer: i32, counts: &[i32], weight: f32, prefill: bool) {
         if !self.enabled_ || layer < 0 || layer >= self.n_layer_ {
             return;
         }
@@ -574,6 +592,30 @@ impl HeatEngine {
         let lo = self.slot_lo_[l] as usize;
         let len = (self.slot_lo_[l + 1] - self.slot_lo_[l]) as usize;
         let n = counts.len().min(self.n_ex_[l] as usize);
+        if prefill && self.has_ssd_ {
+            let mut routed: i32 = 0;
+            let mut resident: i32 = 0;
+            let mut miss: i64 = 0;
+            for j in 0..n {
+                if counts[j] <= 0 {
+                    continue;
+                }
+                let q = lo + j;
+                routed += i32::from(self.routed_as_[q] != 0);
+                resident += i32::from(self.routed_as_[q] == 2);
+                miss += self.miss_bytes_[q];
+            }
+            self.stats_
+                .routed
+                .fetch_add((routed as u64) * passes, Ordering::Relaxed);
+            self.stats_
+                .routed_resident
+                .fetch_add((resident as u64) * passes, Ordering::Relaxed);
+            self.stats_
+                .stream_bytes
+                .fetch_add((miss as u64) * passes, Ordering::Relaxed);
+            return;
+        }
         let d = self.params_.decay;
 
         let mut total: i64 = 0;
@@ -843,6 +885,20 @@ impl HeatEngine {
             && self.busy_[u] == 0
             && self.pos_[u] >= 0
             && self.heat_[self.pos_[u] as usize] >= self.params_.admit_heat
+    }
+
+    pub fn can_demote_unit(&self, unit: i32) -> bool {
+        if !self.enabled_ || unit < 0 || (unit as usize) >= self.tier_.len() {
+            return false;
+        }
+        let i = unit as usize;
+        if self.tier_[i] != Tier::VRAM || self.busy_[i] != 0 || self.pinned_[i] != 0 {
+            return false;
+        }
+        if self.movable_[i] == 0 && self.evictable_[i] == 0 {
+            return false;
+        }
+        self.layer_can_demote(self.cls_[i], self.layer_of_[i])
     }
 
     /// Current heat of `unit`.
@@ -1499,6 +1555,29 @@ pub unsafe extern "C" fn rad_rust_heat_observe(
     eng.observe(layer, slice, weight);
 }
 
+/// Credits a dense routing histogram on `layer`, optionally skipping decay/credit during
+/// pure NVMe prefill passes.
+///
+/// # Safety
+/// `h` must be a valid `HeatEngine` handle; `counts` must be valid for `n_expert` elements when
+/// `n_expert > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_observe_ex(
+    h: *mut c_void,
+    layer: i32,
+    counts: *const i32,
+    n_expert: i32,
+    weight: f32,
+    prefill: bool,
+) {
+    if h.is_null() || counts.is_null() || n_expert < 0 {
+        return;
+    }
+    let eng = unsafe { &mut *h.cast::<HeatEngine>() };
+    let slice = unsafe { std::slice::from_raw_parts(counts, n_expert as usize) };
+    eng.observe_ex(layer, slice, weight, prefill);
+}
+
 /// Proposes swap pairs into `out_swaps` (up to `cap` entries) and writes the count to `*out_len`.
 /// Any excess pairs beyond `cap` are abandoned so no unit leaks a busy flag.
 ///
@@ -1594,6 +1673,19 @@ pub unsafe extern "C" fn rad_rust_heat_admit_hot(h: *const c_void, unit: i32) ->
         return false;
     }
     unsafe { &*h.cast::<HeatEngine>() }.admit_hot(unit)
+}
+
+/// Returns whether a VRAM resident unit is non-busy, non-pinned, movable/evictable,
+/// and its layer is above `layer_floor_frac`.
+///
+/// # Safety
+/// `h` must be null or a valid `HeatEngine` handle.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_heat_can_demote_unit(h: *const c_void, unit: i32) -> bool {
+    if h.is_null() {
+        return false;
+    }
+    unsafe { &*h.cast::<HeatEngine>() }.can_demote_unit(unit)
 }
 
 /// Deep-clones an opaque `HeatEngine` handle (returning null if `h` is null).

@@ -6659,8 +6659,8 @@ int Engine::start() {
         else
             for (auto& r : ranks_) {
                 RAD_TRY(rad_dev_set(r->device));
-                uint64_t lo[kXpMaxPools], hi[kXpMaxPools];
-                const int n = r->mover.host_pool_ranges(lo, hi, kXpMaxPools);
+                uint64_t lo[kCtMaxPools], hi[kCtMaxPools];
+                const int n = r->mover.host_pool_ranges(lo, hi, kCtMaxPools);
                 if (n > 0) r->ctx.ct_open(lo, hi, n);
             }
     }

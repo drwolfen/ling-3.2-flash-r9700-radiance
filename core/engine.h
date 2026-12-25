@@ -1158,6 +1158,7 @@ private:
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;
+    bool     arena_prefill_cont_ = false;
     /* VRAM the budget reserves for allocations after start(), on top of --gpu-headroom-mib: the
      * step batch's staging (allocated by serve()) and what is built on first use, if ever (the KV
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is

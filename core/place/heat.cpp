@@ -5,21 +5,28 @@
 #include <cstdlib>
 #include <cstring>
 
+extern "C" {
+void rad_rust_heat_observe_ex(void* h, int32_t layer, const int32_t* counts, int32_t n_expert,
+                              float weight, bool prefill);
+bool rad_rust_heat_can_demote_unit(const void* h, int32_t unit);
+}
+
 namespace rad {
 
 namespace {
 
 void apply_heat_env_overrides(HeatParams* p) {
-    auto parse_f = [](const char* name, float min_v, float* out) {
+    auto parse_f = [](const char* name, float min_v, float max_v, float* out) {
         const char* s = std::getenv(name);
         if (!s || !s[0]) return;
         char* end = nullptr;
         const float v = std::strtof(s, &end);
-        if (end == s || *end != '\0' || !std::isfinite(v) || v < min_v) return;
+        if (end == s || *end != '\0' || !std::isfinite(v) || v < min_v || v > max_v) return;
         *out = v;
     };
-    parse_f("RADIANCE_HEAT_HYSTERESIS", 1.0f, &p->hysteresis);
-    parse_f("RADIANCE_HEAT_MIN_GAIN", 0.0f, &p->min_gain);
+    parse_f("RADIANCE_HEAT_HYSTERESIS", 1.0f, 1e9f, &p->hysteresis);
+    parse_f("RADIANCE_HEAT_MIN_GAIN", 0.0f, 1e9f, &p->min_gain);
+    parse_f("RADIANCE_HEAT_LAYER_FLOOR_FRAC", 0.0f, 1.0f, &p->layer_floor_frac);
 }
 
 }  // namespace
@@ -70,10 +77,15 @@ void HeatEngine::observe_ids(int32_t layer, const int32_t* experts, const int32_
     if (rust_) rad_rust_heat_observe_ids(rust_, layer, experts, counts, n);
 }
 
-void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight) {
+void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight,
+                         bool prefill) {
     if (!rust_ || !counts || n_expert < 0) return;
     prefetch(counts, n_expert);
-    rad_rust_heat_observe(rust_, layer, counts, n_expert, weight);
+    rad_rust_heat_observe_ex(rust_, layer, counts, n_expert, weight, prefill);
+}
+
+bool HeatEngine::can_demote_unit(int32_t unit) const {
+    return rust_ && rad_rust_heat_can_demote_unit(rust_, unit);
 }
 
 void HeatEngine::set_tier(int32_t unit, Tier t) {

@@ -232,8 +232,14 @@ public:
      *
      * `weight` is how many of the layer's routing passes this histogram stands for (see
      * Ctx::last_histogram_reports): 1 for a non-speculative step, n_spec for a draft head. It
-     * scales the credit, not the decay, because every layer still decays exactly once a step. */
-    void observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight = 1.0f);
+     * scales the credit, not the decay, because every layer still decays exactly once a step.
+     *
+     * When `prefill` is true (a pure prefill pass) and the plan holds SSD/file-tier units, only
+     * routing telemetry is updated so bulk NVMe prefills do not wash out the decode hot set. When
+     * off-device experts live in host RAM, prefill credits heat normally so long prompts promote
+     * their active experts into VRAM. */
+    void observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight = 1.0f,
+                 bool prefill = false);
     /* The same, sparse: distinct expert ids and their counts. `counts` may be null for one each. */
     void observe_ids(int32_t layer, const int32_t* experts, const int32_t* counts, int32_t n);
     /* Starts fetching a histogram observe() will read. A row the card copied into host memory
@@ -274,6 +280,9 @@ public:
     void set_movable(int32_t unit, bool movable);
     bool evictable(int32_t unit) const { return rad_rust_heat_evictable(rust_, unit); }
     bool admit_hot(int32_t unit) const { return rad_rust_heat_admit_hot(rust_, unit); }
+    /* True when `unit` is a non-busy, non-pinned VRAM resident whose layer is above
+     * `layer_floor_frac` -- used by Mover's near-middle eviction tie-break. */
+    bool can_demote_unit(int32_t unit) const;
 
     /* The best swap available, or false when the guards refuse. */
     bool pick(Swap* out) const;

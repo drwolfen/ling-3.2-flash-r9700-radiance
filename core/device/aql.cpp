@@ -2030,6 +2030,7 @@ void set_profiling_enabled(bool on) {
 }
 
 static void set_next_fence(uint8_t f) { t_next_fence = f; }
+thread_local int t_pinned_numa_override = -1;
 
 }  // namespace aql
 
@@ -4917,6 +4918,8 @@ int pinned_host_numa_node_for(int64_t bytes) {
         return 0;
     }();
     const int n_nodes = online_numa_nodes();
+    if (t_pinned_numa_override >= 0 && t_pinned_numa_override < n_nodes)
+        return t_pinned_numa_override;
     if (dual_mode && n_nodes >= 2 && bytes >= ((int64_t)1 << 30)) {
         int dev = 0;
         if (hipGetDevice(&dev) == hipSuccess && dev >= 0) {
@@ -5025,9 +5028,8 @@ void prefault(char* p, int64_t len, int numa_node = -1) {
         for (int64_t o = lo; o < end; o += 4096) ((volatile char*)p)[o] = 0;
     };
     std::vector<std::thread> th;
-    th.reserve((size_t)(n_threads - 1));
-    for (int t = 1; t < n_threads; ++t) th.emplace_back(touch, t * per, (t + 1) * per);
-    touch(0, per);
+    th.reserve((size_t)n_threads);
+    for (int t = 0; t < n_threads; ++t) th.emplace_back(touch, t * per, (t + 1) * per);
     for (std::thread& x : th) if (x.joinable()) x.join();
 }
 
@@ -5792,11 +5794,17 @@ hipError_t hipPeekAtLastError(void) {
     return real().peek ? real().peek() : hipSuccess;
 }
 
+void rad_dev_set_pinned_numa_override(int node) {
+    t_pinned_numa_override = node;
+}
+
 }  // extern "C"
 
 #else
 
 #include "aql.h"
+
+extern "C" void rad_dev_set_pinned_numa_override(int) {}
 
 namespace rad {
 namespace aql {

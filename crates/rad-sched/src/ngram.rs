@@ -187,6 +187,70 @@ impl NgramIndex {
         self.filled = upto;
     }
 
+    /// Returns true if any `n`-gram ending in `seq` (or extended by `draft[..count]`) may repeat.
+    pub fn may_repeat(&mut self, seq: &TokenSeq<'_>, n: i32, draft: &[i32]) -> bool {
+        let len = seq.size();
+        if n < 1 || n > Self::K_MAX_N || len > Self::K_MAX_LEN {
+            return true;
+        }
+        let upto = (len - 1).max(0);
+        if self.nmin != n || self.nmax != n || self.filled > upto {
+            let own = self.owner;
+            self.reset(own);
+            self.nmin = n;
+            self.nmax = n;
+        }
+        self.index_to(seq, upto);
+        if self.find_suffix(seq, n) >= 0 {
+            return true;
+        }
+        let at = |j: i64| -> i32 {
+            if j < len {
+                seq.get(j)
+            } else {
+                draft[(j - len) as usize]
+            }
+        };
+        let n_i64 = n as i64;
+        let mut key = [0i32; Self::K_MAX_N as usize];
+        for k in 1..=(draft.len() as i64) {
+            let end = len + k;
+            if end <= n_i64 {
+                continue;
+            }
+            for j in 0..n {
+                key[j as usize] = at(end - n_i64 + j as i64);
+            }
+            if !self.tab.is_empty() {
+                let probe = TokenSeq::new(&key[..n as usize], &[]);
+                let mut i = Self::hash(&probe, n_i64 - 1, n) & self.mask;
+                while self.tab[i as usize] != 0 {
+                    let start = ((self.tab[i as usize] >> 4) as i64) - n_i64;
+                    let mut j = 0;
+                    while j < n && seq.get(start + j as i64) == key[j as usize] {
+                        j += 1;
+                    }
+                    if j == n {
+                        return true;
+                    }
+                    i = (i + 1) & self.mask;
+                }
+            }
+            let mut prev = len.max(n_i64);
+            while prev < end {
+                let mut j = 0;
+                while j < n && at(prev - n_i64 + j as i64) == key[j as usize] {
+                    j += 1;
+                }
+                if j == n {
+                    return true;
+                }
+                prev += 1;
+            }
+        }
+        false
+    }
+
     /// Finds the latest earlier occurrence `e < seq.size() - 1` of the sequence's last `n` tokens,
     /// or `-1` if none exists.
     pub fn find_suffix(&self, seq: &TokenSeq<'_>, n: i32) -> i64 {
@@ -344,6 +408,36 @@ pub unsafe extern "C" fn rad_rust_ngram_entries(ix: *const NgramIndex) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn rad_rust_ngram_bytes(ix: *const NgramIndex) -> usize {
     ix.as_ref().map_or(0, NgramIndex::bytes)
+}
+
+/// # Safety
+/// `ix`, `a`, and `b` must be valid for their declared lengths.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_ngram_may_repeat(
+    ix: *mut NgramIndex,
+    a: *const i32,
+    na: i64,
+    b: *const i32,
+    nb: i64,
+    n: i32,
+    draft: *const i32,
+    count: i32,
+) -> bool {
+    let Some(idx) = ix.as_mut() else {
+        return true;
+    };
+    if count < 0 || (count > 0 && draft.is_null()) {
+        return true;
+    }
+    let Some(seq) = token_seq_from_raw(a, na, b, nb) else {
+        return true;
+    };
+    let dslice = if count == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(draft, count as usize)
+    };
+    idx.may_repeat(&seq, n, dslice)
 }
 
 /// # Safety

@@ -46,6 +46,7 @@ struct GlmMtp {
     Geom g{};
     Wire w{};
     bool eh_shard = false;
+    bool persist_hidden = true;   /* set false when arena_step() cannot change between trunk and MTP */
     rad_buf x = 0, hidden = 0, embedding = 0, concat = 0;
     rad_weight en = 0, hn = 0, eh = 0, norm = 0;
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0,
@@ -69,7 +70,8 @@ struct GlmMtp {
         eh_shard = eh_want && g.world == 2 && (E % 2) == 0;
         const int64_t K = eh_shard ? E : 2 * E;
         x = decl_b(b, nm.f("x"), RAD_BF16, { g.max_tok, E });
-        hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { g.max_tok, E }, RAD_BUF_PERSIST);
+        hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { g.max_tok, E },
+                        persist_hidden ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
         embedding = decl_b(b, nm.f("embedding"), RAD_BF16, { g.max_tok, E });
         concat = decl_b(b, nm.f("concat"), RAD_BF16, { g.max_tok, K });
         const char* pre = prefix;

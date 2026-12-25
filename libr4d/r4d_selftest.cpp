@@ -20599,10 +20599,11 @@ static std::vector<uint8_t> fetch_bytes(const void* d, size_t bytes) {
  * libref over the output and the whole state buffer, the slots no sequence names included, as a
  * case: the lane reductions sum in another order than libref's loops, so f32 state within
  * 2e-5 + 2e-5 |x| and bf16 output within one rounding step. */
-static void kda_perf(const Plugin& pl, int64_t M, int iters) {
+static void kda_perf(const Plugin& pl, int64_t M, int iters, int64_t H = 8) {
     const bool check = iters < 0;
     if (iters <= 0) iters = 50;
     if (M < 1 || M > 65535) { std::printf("--perfkda: 1 <= M <= 65535\n"); return; }
+    if (H < 1 || H > 65535) { std::printf("--perfkda: 1 <= H <= 65535\n"); return; }
     const RadKernelInfo* row = find(pl, "kda_update_k128_v128_bf16");
     if (!row) { std::printf("--perfkda: row kda_update_k128_v128_bf16 absent\n"); return; }
     const RadKernelInfo* oracle = nullptr;
@@ -20618,11 +20619,13 @@ static void kda_perf(const Plugin& pl, int64_t M, int iters) {
                 if (!std::strcmp(at(i)->op, "kda_update")) oracle = at(i);
     }
     if (check && !oracle) {
-        ok("KDA at GLM's TP8 shape", false, "reference operation unavailable");
+        ok(H == 8 ? "KDA at GLM's TP8 shape"
+                  : fmt("KDA at H=%lld D=128", (long long)H).c_str(),
+           false, "reference operation unavailable");
         if (ref) dlclose(ref);
         return;
     }
-    const int64_t H = 8, D = 128, slots = 64, tokens = std::max<int64_t>(M, 48);
+    const int64_t D = 128, slots = 64, tokens = std::max<int64_t>(M, 48);
     const size_t state_floats = (size_t)(slots * H * D * D);
     std::vector<float> state0(state_floats), alog((size_t)H), bias((size_t)(H * D));
     auto uni = [](uint32_t i, float span) {
@@ -20715,10 +20718,15 @@ static void kda_perf(const Plugin& pl, int64_t M, int iters) {
         cases.push_back(c);
     }
 
-    if (!check)
-        std::printf("kda_update at GLM's TP8 shape (8 heads, 128 x 128), %s, %d launches\n",
+    if (!check) {
+        const std::string shape =
+            H == 8 ? std::string("GLM's TP8 shape (8 heads, 128 x 128)")
+                   : fmt("H=%lld heads, 128 x 128", (long long)H);
+        std::printf("kda_update at %s, %s, %d launches\n", shape.c_str(),
                     g_cold > 0 ? fmt("cold (%lld MiB, median)", (long long)(g_cold >> 20)).c_str()
-                               : "warm (back to back, mean)", iters);
+                               : "warm (back to back, mean)",
+                    iters);
+    }
     const size_t out_bytes = (size_t)(tokens * H * D * 2), state_bytes = state_floats * 4;
     for (Case& c : cases) {
         const int64_t seqs = (int64_t)c.cu.size() - 1;
@@ -20788,8 +20796,12 @@ static void kda_perf(const Plugin& pl, int64_t M, int iters) {
                     ++bad;
                 }
             }
-            ok(fmt("KDA %s: output and whole state at libref's (%zu outside)", c.what.c_str(), bad)
-                   .c_str(), served && !bad, served ? "" : "not served");
+            const std::string label =
+                H == 8 ? fmt("KDA %s: output and whole state at libref's (%zu outside)",
+                             c.what.c_str(), bad)
+                       : fmt("KDA H=%lld %s: output and whole state at libref's (%zu outside)",
+                             (long long)H, c.what.c_str(), bad);
+            ok(label.c_str(), served && !bad, served ? "" : "not served");
             continue;
         }
         const double us = form_us(row, &a, iters);
@@ -20801,7 +20813,8 @@ static void kda_perf(const Plugin& pl, int64_t M, int iters) {
     if (ref) dlclose(ref);
 }
 
-/* Ling-3.2 TP2 anchored KDA prefill check & timing: H = 32, T = 64, 256, 1024, 8192, f32 & f16. */
+/* Ling-3.2 TP2/TP1 KDA prefill check & timing: H = 32, 64, D = 128, T = 32, 64, 128, 256, 1024,
+ * 8192, anchored and non-anchored (per_candidate), f32 & f16 state. */
 static void kda_prefill_r8_check(const Plugin& pl, bool run_perf = true) {
     const RadKernelInfo* row = find(pl, "kda_update_k128_v128_bf16");
     const RadKernelInfo* oracle = find_libref_row("kda_update");
@@ -20809,8 +20822,28 @@ static void kda_prefill_r8_check(const Plugin& pl, bool run_perf = true) {
         ok("kda_prefill_r8_check", false, "row or libref kda_update absent");
         return;
     }
-    const int64_t H = 32, D = 128, slots = 4, width = 2;
-    const int64_t lengths[] = { 64, 256, 1024, 8192 };
+    struct LocalPool {
+        std::vector<void*> ptrs;
+        void* alloc(size_t bytes) {
+            void* p = nullptr;
+            if (bytes == 0) bytes = 16;
+            if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
+            st_memset(p, 0, bytes);
+            ptrs.push_back(p);
+            return p;
+        }
+        template <class T>
+        void* put(const std::vector<T>& v) {
+            void* p = alloc(v.size() * sizeof(T));
+            if (p && !v.empty()) st_memcpy(p, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice);
+            return p;
+        }
+        ~LocalPool() {
+            for (void* p : ptrs) st_free(p);
+        }
+    };
+    const int64_t D = 128, slots = 4;
+    const int64_t lengths[] = { 32, 64, 128, 256, 1024, 8192 };
     auto uni = [](uint32_t i, float span) {
         return (float)((int)(st_mix32(i) % 2001) - 1000) / 1000.0f * span;
     };
@@ -20826,113 +20859,142 @@ static void kda_prefill_r8_check(const Plugin& pl, bool run_perf = true) {
         return fin ? (den > 0.0 ? std::sqrt(num / den) : std::sqrt(num)) : INFINITY;
     };
 
-    std::vector<float> alog((size_t)H), bias((size_t)(H * D));
-    for (int64_t i = 0; i < H; ++i) alog[(size_t)i] = uni((uint32_t)i + 91u, 0.75f) - 0.25f;
-    for (int64_t i = 0; i < H * D; ++i) bias[(size_t)i] = uni((uint32_t)i * 3u + 17u, 1.0f);
-    void* d_alog = dput(alog), *d_bias = dput(bias);
-    if (!d_alog || !d_bias) { ok("kda_prefill_r8_check", false, "alloc failed"); return; }
+    for (int64_t H : { 32, 64 }) {
+        LocalPool hpool;
+        std::vector<float> alog((size_t)H), bias((size_t)(H * D));
+        for (int64_t i = 0; i < H; ++i) alog[(size_t)i] = uni((uint32_t)i + 91u, 0.75f) - 0.25f;
+        for (int64_t i = 0; i < H * D; ++i) bias[(size_t)i] = uni((uint32_t)i * 3u + 17u, 1.0f);
+        void* d_alog = hpool.put(alog), *d_bias = hpool.put(bias);
+        if (!d_alog || !d_bias) { ok("kda_prefill_r8_check", false, "alloc failed"); return; }
 
-    for (bool fp16 : { false, true }) {
-        const uint32_t sdt = fp16 ? (uint32_t)RAD_F16 : (uint32_t)RAD_F32;
-        const size_t st_n = (size_t)(slots * H * D * D);
-        std::vector<uint8_t> st0(st_n * (fp16 ? 2u : 4u));
-        for (size_t i = 0; i < st_n; ++i) {
-            const float v = uni((uint32_t)i * 7u + 1u, 1.0f);
-            if (fp16) ((uint16_t*)st0.data())[i] = rad_f32_to_f16(v);
-            else ((float*)st0.data())[i] = v;
-        }
-        void* d_state = dalloc(st0.size());
-        if (!d_state) { ok("kda_prefill_r8_check", false, "state alloc failed"); return; }
-
-        for (int64_t M : lengths) {
-            std::vector<uint16_t> in[5];
-            void* d_in[5] = {};
-            bool alloc_ok = true;
-            for (int i = 0; i < 5; ++i) {
-                in[i].resize((size_t)(M * H * (i == 4 ? 1 : D)));
-                for (size_t j = 0; j < in[i].size(); ++j)
-                    in[i][j] = h_to_bf16(uni((uint32_t)(j * 5 + (size_t)i * 1000003u),
-                                             i >= 3 ? 2.0f : 1.0f));
-                d_in[i] = dput(in[i]);
-                alloc_ok = alloc_ok && d_in[i] != nullptr;
+        for (bool fp16 : { false, true }) {
+            LocalPool spool;
+            const uint32_t sdt = fp16 ? (uint32_t)RAD_F16 : (uint32_t)RAD_F32;
+            const size_t st_n = (size_t)(slots * H * D * D);
+            std::vector<uint8_t> st0(st_n * (fp16 ? 2u : 4u));
+            for (size_t i = 0; i < st_n; ++i) {
+                const float v = uni((uint32_t)i * 7u + 1u, 1.0f);
+                if (fp16) ((uint16_t*)st0.data())[i] = rad_f32_to_f16(v);
+                else ((float*)st0.data())[i] = v;
             }
-            const std::vector<int> cu = { 0, (int)M }, idx = { 1, 2 }, acc = { 1 }, init = { 1 };
-            void* d_cu = dput(cu), *d_idx = dput(idx), *d_acc = dput(acc), *d_init = dput(init);
-            const size_t out_n = (size_t)(M * H * D);
-            void* d_out = dalloc(out_n * 2);
-            if (!alloc_ok || !d_cu || !d_idx || !d_acc || !d_init || !d_out) {
-                ok("kda_prefill_r8_check", false, "input/out alloc failed");
-                return;
-            }
-            std::vector<RadParam> ps = {
-                PI("M", M), PI("heads", H), PI("head_k", D), PI("head_v", D),
-                PF("lower_bound", -5), PF("scale", 1.0 / std::sqrt(128.0)), PF("l2_eps", 1e-6),
-                PS("mode", "prefill"), PS("dtype", "bf16"), PS("state_form", "anchor")
-            };
+            void* d_state = spool.alloc(st0.size());
+            if (!d_state) { ok("kda_prefill_r8_check", false, "state alloc failed"); return; }
 
-            const bool do_ref = (M <= 1024);
-            std::vector<uint8_t> ref_st = st0;
-            std::vector<uint16_t> ref_out(out_n, 0);
-            if (do_ref) {
-                std::vector<RadTensor> ht = {
-                    T(in[0].data(), RAD_BF16, { M, H, D }), T(in[1].data(), RAD_BF16, { M, H, D }),
-                    T(in[2].data(), RAD_BF16, { M, H, D }), T(in[3].data(), RAD_BF16, { M, H, D }),
-                    T(in[4].data(), RAD_BF16, { M, H }),    T(alog.data(), RAD_F32, { H }),
-                    T(bias.data(), RAD_F32, { H * D }),     T(ref_st.data(), sdt, { slots, H, D, D }),
-                    T(const_cast<int*>(idx.data()), RAD_I32, { 1, width }),
-                    T(const_cast<int*>(cu.data()), RAD_I32, { 2 }),
-                    T(const_cast<int*>(acc.data()), RAD_I32, { 1 }),
-                    T(const_cast<int*>(init.data()), RAD_I32, { 1 }),
-                    T(ref_out.data(), RAD_BF16, { M, H, D })
-                };
-                RadArgs ra = make_args(ht, ps);
-                const int rc = oracle->launch(&ra, nullptr);
-                if (rc != RAD_OK) {
-                    ok(fmt("kda_anchor T=%lld H=%lld %s oracle", (long long)M, (long long)H,
-                           fp16 ? "f16" : "f32").c_str(),
-                       false, "oracle launch failed");
+            for (int64_t M : lengths) {
+                LocalPool mpool;
+                std::vector<uint16_t> in[5];
+                void* d_in[5] = {};
+                bool alloc_ok = true;
+                for (int i = 0; i < 5; ++i) {
+                    in[i].resize((size_t)(M * H * (i == 4 ? 1 : D)));
+                    for (size_t j = 0; j < in[i].size(); ++j)
+                        in[i][j] = h_to_bf16(uni((uint32_t)(j * 5 + (size_t)i * 1000003u),
+                                                 i >= 3 ? 2.0f : 1.0f));
+                    d_in[i] = mpool.put(in[i]);
+                    alloc_ok = alloc_ok && d_in[i] != nullptr;
                 }
-            }
-
-            st_memcpy(d_state, st0.data(), st0.size(), hipMemcpyHostToDevice);
-            st_memset(d_out, 0, out_n * 2);
-            std::vector<RadTensor> dt = {
-                T(d_in[0], RAD_BF16, { M, H, D }), T(d_in[1], RAD_BF16, { M, H, D }),
-                T(d_in[2], RAD_BF16, { M, H, D }), T(d_in[3], RAD_BF16, { M, H, D }),
-                T(d_in[4], RAD_BF16, { M, H }),    T(d_alog, RAD_F32, { H }),
-                T(d_bias, RAD_F32, { H * D }),     T(d_state, sdt, { slots, H, D, D }),
-                T(d_idx, RAD_I32, { 1, width }),   T(d_cu, RAD_I32, { 2 }),
-                T(d_acc, RAD_I32, { 1 }),          T(d_init, RAD_I32, { 1 }),
-                T(d_out, RAD_BF16, { M, H, D })
-            };
-            RadArgs da = make_args(dt, ps);
-            const int drc = row->launch(&da, nullptr);
-            st_stream_sync(nullptr);
-
-            if (do_ref && drc == RAD_OK) {
-                auto got_out = dget<uint16_t>(d_out, out_n);
-                auto got_st = dget<uint8_t>(d_state, st0.size());
-                std::vector<float> of_r(out_n), of_g(out_n), sf_r(st_n), sf_g(st_n);
-                for (size_t i = 0; i < out_n; ++i) {
-                    of_r[i] = h_bf16(ref_out[i]);
-                    of_g[i] = h_bf16(got_out[i]);
+                const size_t out_n = (size_t)(M * H * D);
+                void* d_out = mpool.alloc(out_n * 2);
+                const std::vector<int> cu = { 0, (int)M }, acc = { 1 }, init = { 1 };
+                void* d_cu = mpool.put(cu), *d_acc = mpool.put(acc), *d_init = mpool.put(init);
+                if (!alloc_ok || !d_cu || !d_acc || !d_init || !d_out) {
+                    ok("kda_prefill_r8_check", false, "input/out alloc failed");
+                    return;
                 }
-                for (size_t i = 0; i < st_n; ++i) {
-                    sf_r[i] = fp16 ? rad_f16_to_f32(((const uint16_t*)ref_st.data())[i])
-                                   : ((const float*)ref_st.data())[i];
-                    sf_g[i] = fp16 ? rad_f16_to_f32(((const uint16_t*)got_st.data())[i])
-                                   : ((const float*)got_st.data())[i];
+
+                for (bool anchor : { true, false }) {
+                    const int64_t width = anchor ? 2 : 1;
+                    const char* form = anchor ? "anchor" : "per_candidate";
+                    const char* tag = anchor ? "kda_anchor" : "kda_per_candidate";
+                    const std::vector<int> idx =
+                        anchor ? std::vector<int>{ 1, 2 } : std::vector<int>{ 1 };
+                    void* d_idx = mpool.put(idx);
+                    if (!d_idx) { ok("kda_prefill_r8_check", false, "idx alloc failed"); return; }
+
+                    std::vector<RadParam> ps = {
+                        PI("M", M), PI("heads", H), PI("head_k", D), PI("head_v", D),
+                        PF("lower_bound", -5), PF("scale", 1.0 / std::sqrt(128.0)),
+                        PF("l2_eps", 1e-6), PS("mode", "prefill"), PS("dtype", "bf16"),
+                        PS("state_form", form)
+                    };
+
+                    const bool do_ref = (M <= 1024);
+                    std::vector<uint8_t> ref_st;
+                    std::vector<uint16_t> ref_out;
+                    if (do_ref) {
+                        ref_st = st0;
+                        ref_out.assign(out_n, 0);
+                        std::vector<RadTensor> ht = {
+                            T(in[0].data(), RAD_BF16, { M, H, D }),
+                            T(in[1].data(), RAD_BF16, { M, H, D }),
+                            T(in[2].data(), RAD_BF16, { M, H, D }),
+                            T(in[3].data(), RAD_BF16, { M, H, D }),
+                            T(in[4].data(), RAD_BF16, { M, H }),
+                            T(alog.data(), RAD_F32, { H }),
+                            T(bias.data(), RAD_F32, { H * D }),
+                            T(ref_st.data(), sdt, { slots, H, D, D }),
+                            T(const_cast<int*>(idx.data()), RAD_I32, { 1, width }),
+                            T(const_cast<int*>(cu.data()), RAD_I32, { 2 }),
+                            T(const_cast<int*>(acc.data()), RAD_I32, { 1 }),
+                            T(const_cast<int*>(init.data()), RAD_I32, { 1 }),
+                            T(ref_out.data(), RAD_BF16, { M, H, D })
+                        };
+                        RadArgs ra = make_args(ht, ps);
+                        const int rc = oracle->launch(&ra, nullptr);
+                        if (rc != RAD_OK) {
+                            ok(fmt("%s T=%lld H=%lld %s oracle", tag, (long long)M, (long long)H,
+                                   fp16 ? "f16" : "f32").c_str(),
+                               false, "oracle launch failed");
+                        }
+                    }
+
+                    st_memcpy(d_state, st0.data(), st0.size(), hipMemcpyHostToDevice);
+                    st_memset(d_out, 0, out_n * 2);
+                    std::vector<RadTensor> dt = {
+                        T(d_in[0], RAD_BF16, { M, H, D }), T(d_in[1], RAD_BF16, { M, H, D }),
+                        T(d_in[2], RAD_BF16, { M, H, D }), T(d_in[3], RAD_BF16, { M, H, D }),
+                        T(d_in[4], RAD_BF16, { M, H }),    T(d_alog, RAD_F32, { H }),
+                        T(d_bias, RAD_F32, { H * D }),     T(d_state, sdt, { slots, H, D, D }),
+                        T(d_idx, RAD_I32, { 1, width }),   T(d_cu, RAD_I32, { 2 }),
+                        T(d_acc, RAD_I32, { 1 }),          T(d_init, RAD_I32, { 1 }),
+                        T(d_out, RAD_BF16, { M, H, D })
+                    };
+                    RadArgs da = make_args(dt, ps);
+                    const int drc = row->launch(&da, nullptr);
+                    st_stream_sync(nullptr);
+
+                    if (drc != RAD_OK) {
+                        ok(fmt("%s T=%lld H=%lld %s", tag, (long long)M, (long long)H,
+                               fp16 ? "f16" : "f32").c_str(),
+                           false, "device launch failed");
+                    } else if (do_ref) {
+                        auto got_out = dget<uint16_t>(d_out, out_n);
+                        auto got_st = dget<uint8_t>(d_state, st0.size());
+                        std::vector<float> of_r(out_n), of_g(out_n), sf_r(st_n), sf_g(st_n);
+                        for (size_t i = 0; i < out_n; ++i) {
+                            of_r[i] = h_bf16(ref_out[i]);
+                            of_g[i] = h_bf16(got_out[i]);
+                        }
+                        for (size_t i = 0; i < st_n; ++i) {
+                            sf_r[i] = fp16 ? rad_f16_to_f32(((const uint16_t*)ref_st.data())[i])
+                                           : ((const float*)ref_st.data())[i];
+                            sf_g[i] = fp16 ? rad_f16_to_f32(((const uint16_t*)got_st.data())[i])
+                                           : ((const float*)got_st.data())[i];
+                        }
+                        const double o_rel = rel_l2(of_g, of_r), s_rel = rel_l2(sf_g, sf_r);
+                        const bool pass = o_rel < 5e-4 && s_rel < 1e-4;
+                        ok(fmt("%s T=%lld H=%lld %s (out_rel=%.3e st_rel=%.3e)", tag,
+                               (long long)M, (long long)H, fp16 ? "f16" : "f32", o_rel, s_rel)
+                               .c_str(),
+                           pass);
+                    }
+                    if (run_perf && drc == RAD_OK) {
+                        const double us = form_us(row, &da, M >= 8192 ? 10 : 30);
+                        std::printf("  [perf] %s H=%lld T=%4lld %s: %.1f us (%.2f us/tok)\n", tag,
+                                    (long long)H, (long long)M, fp16 ? "f16" : "f32", us,
+                                    us / (double)M);
+                    }
                 }
-                const double o_rel = rel_l2(of_g, of_r), s_rel = rel_l2(sf_g, sf_r);
-                const bool pass = o_rel < 5e-4 && s_rel < 1e-4;
-                ok(fmt("kda_anchor T=%lld H=%lld %s (out_rel=%.3e st_rel=%.3e)",
-                       (long long)M, (long long)H, fp16 ? "f16" : "f32", o_rel, s_rel).c_str(),
-                   pass);
-            }
-            if (run_perf && drc == RAD_OK) {
-                const double us = form_us(row, &da, M >= 8192 ? 10 : 30);
-                std::printf("  [perf] kda_anchor H=%lld T=%4lld %s: %.1f us (%.2f us/tok)\n",
-                            (long long)H, (long long)M, fp16 ? "f16" : "f32", us, us / (double)M);
             }
         }
     }
@@ -40093,8 +40155,9 @@ static void usage(void) {
                 "             rows (288 experts, top 8, TP8 widths), each against the separate\n"
                 "             launches it replaces: time of both and a byte comparison of every\n"
                 "             output (`= old` or DIFFERS). The router fusion takes M <= 128.\n"
-                "  --perfkda M [iters]:  kda_update at GLM's TP8 shape: prefill of M tokens (one\n"
-                "             sequence, and three anchored) and the 8x6 verify step, timed.\n"
+                "  --perfkda M [iters] [H]:  kda_update at GLM's TP8 shape (default H=8) or H heads:\n"
+                "             prefill of M tokens (one sequence, and three anchored) and the 8x6\n"
+                "             verify step, timed.\n"
                 "  --perfproject M [iters]:  mla_project at GLM's TP8 shape, both modes, timed.\n"
                 "  --perflogits M [iters] [n_embd] [n_vocab]:  logits_gemm_bf16 and\n"
                 "             logits_gemm_bf16_cols over M rows, bytes compared, at GLM-5.3's TP8\n"
@@ -40193,7 +40256,7 @@ int main(int argc, char** argv) {
     int rt_it = 200;
     long long mf_m = 0;
     int mf_it = 200;
-    long long kda_m = 0, proj_m = 0;
+    long long kda_m = 0, kda_h = 8, proj_m = 0;
     int kda_it = 50, proj_it = 100;
     /* Six children a card: at eight, the cards' 16 SDMA queues run out (the driver logs "No more
      * SDMA queue to allocate") and a run is barely shorter. */
@@ -40394,6 +40457,7 @@ int main(int argc, char** argv) {
             const bool kda = !std::strcmp(argv[i], "--perfkda");
             (kda ? kda_m : proj_m) = std::strtoll(argv[++i], nullptr, 0);
             opt_int(i, kda ? kda_it : proj_it);
+            if (kda) opt_ll(i, kda_h);
         } else if (!std::strcmp(argv[i], "--perflogits")) {
             if (i + 1 >= argc) { usage(); return 2; }
             lg_m = std::strtoll(argv[++i], nullptr, 0);
@@ -40553,7 +40617,7 @@ int main(int argc, char** argv) {
     RUN_PERF_MODE(rt_m, "router timing", { router_select(pl, rt_m, 288, 8, 1, false, rt_it); dfree_all(); }, 0);
     RUN_PERF_MODE(mf_m, "MoE fusion timing", { moefuse_perf(pl, mf_m, mf_it); dfree_all(); }, g_fail ? 1 : 0);
     RUN_PERF_MODE(kda_m || proj_m, "kda_update and mla_project timing", {
-        if (kda_m) kda_perf(pl, kda_m, kda_it);
+        if (kda_m) kda_perf(pl, kda_m, kda_it, kda_h);
         if (proj_m) project_perf(pl, proj_m, proj_it);
         dfree_all();
     }, 0);

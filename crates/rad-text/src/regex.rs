@@ -2,7 +2,7 @@
 //! (`tokenizer_regex.h` / `tokenizer_regex.cpp`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::OnceLock;
 
@@ -2286,11 +2286,93 @@ impl TokRegex {
             }
             return;
         }
+        let can_memo = n < (1usize << 32);
+        let mut walk_log: Vec<(usize, u32)> = Vec::new();
+        let mut dead_states: HashSet<u64> = HashSet::new();
+        let dead_key = |bp: usize, st: u32| -> u64 { ((bp as u64) << 32) | (st as u64) };
+        let ascii = !d.trans_ascii.is_empty();
+        let ta = if ascii { &d.trans_ascii } else { &d.trans };
+        let tc = &d.trans_cls;
         let mut pos = 0usize;
         let mut have_prev = false;
         let mut prev_end = 0usize;
         while pos <= n {
-            let e = self.match_at(text, pos);
+            let mut state = if ascii {
+                if pos == 0 {
+                    d.start_text_a
+                } else {
+                    d.start_after_a[d.prev_class(text, pos) as usize]
+                }
+            } else if pos == 0 {
+                d.start_text
+            } else {
+                d.start_after[d.prev_class(text, pos) as usize]
+            };
+            let mut q = pos;
+            let mut best = -1i64;
+            let mut walk_steps = 0usize;
+            walk_log.clear();
+            while q < n {
+                if can_memo
+                    && best < 0
+                    && !dead_states.is_empty()
+                    && q > pos
+                    && dead_states.contains(&dead_key(q, state))
+                {
+                    best = -1;
+                    state = 0;
+                    break;
+                }
+                if can_memo && best < 0 && q > pos {
+                    walk_steps += 1;
+                    if walk_steps >= 64 || !dead_states.is_empty() {
+                        walk_log.push((q, state));
+                    }
+                }
+                let b = text[q];
+                let (t, len) = if b < 0x80 {
+                    let t = if ascii {
+                        ta[state as usize + b as usize]
+                    } else {
+                        ta[state as usize + d.ascii[b as usize] as usize]
+                    };
+                    (t, 1usize)
+                } else {
+                    let (cp, l) = decode_canon(&text[q..]);
+                    let cls = d.cls_of(cp);
+                    let t = if ascii {
+                        tc[((state >> 7) * d.ncls + cls) as usize]
+                    } else {
+                        ta[state as usize + cls as usize]
+                    };
+                    (t, l)
+                };
+                if (t & K_MATCH) != 0 {
+                    best = q as i64;
+                    walk_log.clear();
+                }
+                state = t & !K_MATCH;
+                if state == 0 {
+                    break;
+                }
+                q += len;
+            }
+            if q == n && state != 0 {
+                let sid = if ascii {
+                    state >> 7
+                } else {
+                    state / d.ncls
+                };
+                if d.eoi_match[sid as usize] != 0 {
+                    best = n as i64;
+                }
+            }
+            let e = best;
+            if e < 0 && !walk_log.is_empty() {
+                for &(bp, st) in &walk_log {
+                    dead_states.insert(dead_key(bp, st));
+                }
+            }
             if e >= 0 && !((e as usize) == pos && have_prev && prev_end == pos) {
                 let eu = e as usize;
                 out.push(RadRustTokSpan {
@@ -2304,10 +2386,13 @@ impl TokRegex {
                     continue;
                 }
             }
-            if pos == n {
+            if pos >= n {
                 break;
             }
             let (_, len) = decode_canon(&text[pos..]);
+            if len == 0 {
+                break;
+            }
             pos += len;
         }
     }
@@ -2321,6 +2406,11 @@ impl TokRegex {
         let d = &self.dfa;
         let ta = if ASCII { &d.trans_ascii } else { &d.trans };
         let start = if ASCII { d.start_text_a } else { d.start_text };
+        let can_memo = n < (1usize << 32);
+        let mut walk_log: Vec<(usize, u32)> = Vec::new();
+        let mut dead_states: HashSet<u64> = HashSet::new();
+        let dead_key = |bp: usize, st: u32| -> u64 { ((bp as u64) << 32) | (st as u64) };
+        let mut walk_steps = 0usize;
         let mut pos = 0usize;
         let mut have_prev = false;
         let mut prev_end = 0usize;
@@ -2330,33 +2420,49 @@ impl TokRegex {
         loop {
             let e: i64;
             if q < n {
-                let b = text[q];
-                let (t, len) = if b < 0x80 {
-                    let t = if ASCII {
-                        ta[state as usize + b as usize]
-                    } else {
-                        ta[state as usize + d.ascii[b as usize] as usize]
-                    };
-                    (t, 1usize)
+                if can_memo
+                    && best < 0
+                    && !dead_states.is_empty()
+                    && q > pos
+                    && dead_states.contains(&dead_key(q, state))
+                {
+                    e = -1;
                 } else {
-                    let (cp, l) = decode_canon(&text[q..]);
-                    let cls = d.cls_of(cp);
-                    let t = if ASCII {
-                        d.trans_cls[((state >> 7) * d.ncls + cls) as usize]
+                    if can_memo && best < 0 && q > pos {
+                        walk_steps += 1;
+                        if walk_steps >= 64 || !dead_states.is_empty() {
+                            walk_log.push((q, state));
+                        }
+                    }
+                    let b = text[q];
+                    let (t, len) = if b < 0x80 {
+                        let t = if ASCII {
+                            ta[state as usize + b as usize]
+                        } else {
+                            ta[state as usize + d.ascii[b as usize] as usize]
+                        };
+                        (t, 1usize)
                     } else {
-                        ta[state as usize + cls as usize]
+                        let (cp, l) = decode_canon(&text[q..]);
+                        let cls = d.cls_of(cp);
+                        let t = if ASCII {
+                            d.trans_cls[((state >> 7) * d.ncls + cls) as usize]
+                        } else {
+                            ta[state as usize + cls as usize]
+                        };
+                        (t, l)
                     };
-                    (t, l)
-                };
-                if (t & K_MATCH) != 0 {
-                    best = q as i64;
+                    if (t & K_MATCH) != 0 {
+                        best = q as i64;
+                        walk_log.clear();
+                    }
+                    state = t & !K_MATCH;
+                    if state != 0 {
+                        q += len;
+                        continue;
+                    }
+                    e = best;
                 }
-                state = t & !K_MATCH;
-                if state != 0 {
-                    q += len;
-                    continue;
-                }
-                e = best;
             } else {
                 let sid = if ASCII {
                     state >> 7
@@ -2369,6 +2475,13 @@ impl TokRegex {
                     best
                 };
             }
+            if e < 0 && !walk_log.is_empty() {
+                for &(bp, st) in &walk_log {
+                    dead_states.insert(dead_key(bp, st));
+                }
+            }
+            walk_log.clear();
+            walk_steps = 0;
             if e >= 0 && !((e as usize) == pos && have_prev && prev_end == pos) {
                 let eu = e as usize;
                 out.push(RadRustTokSpan {
@@ -2385,10 +2498,13 @@ impl TokRegex {
                     continue;
                 }
             }
-            if pos == n {
+            if pos >= n {
                 break;
             }
             let (_, len) = decode_canon(&text[pos..]);
+            if len == 0 {
+                break;
+            }
             pos += len;
             q = pos;
             state = start;

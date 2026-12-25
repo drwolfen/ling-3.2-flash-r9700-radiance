@@ -286,6 +286,7 @@ bool    rad_rust_sampler_dry_gen_only(void);
 bool    rad_rust_sampler_dry_reset_on_think_close(void);
 bool    rad_rust_sampler_dry_skip_constrained(void);
 bool    rad_rust_sampler_dry_skip_think(void);
+bool    rad_rust_sampler_pen_skip_think(void);
 bool    rad_rust_sampler_think_freeze(const int32_t* toks, int64_t n);
 float   rad_rust_sampler_think_soft_close_frac(void);
 bool    rad_rust_sampler_is_think_boundary_piece(const uint8_t* ptr, size_t len);
