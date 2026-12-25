@@ -207,70 +207,27 @@ pub fn match_partial_char(elems: &[GbnfElement], mut pos: u32, partial: PartialU
         return false;
     }
 
-    if is_positive {
-        loop {
-            let i = pos as usize;
-            if elems[i + 1].elem_type == GreType::GreCharRngUpper {
-                if elems[i].value <= elems[i + 1].value && elems[i].value <= high && low <= elems[i + 1].value {
-                    return true;
-                }
-                pos += 2;
-            } else if elems[i].elem_type == GreType::GreCharAny {
-                return true;
-            } else {
-                if low <= elems[i].value && elems[i].value <= high {
-                    return true;
-                }
-                pos += 1;
-            }
-            if elems[pos as usize].elem_type != GreType::GreCharAlt {
-                break;
-            }
-        }
-        return false;
-    }
-
-    // Negated class (GRE_CHAR_NOT): admissible iff at least one valid scalar code point in
-    // [low, high] (excluding UTF-16 surrogates 0xD800..=0xDFFF) is NOT covered by excluded intervals.
-    let mut excl: Vec<(u32, u32)> = Vec::new();
     loop {
         let i = pos as usize;
-        let (a, b) = if elems[i + 1].elem_type == GreType::GreCharRngUpper {
+        if elems[i + 1].elem_type == GreType::GreCharRngUpper {
+            if elems[i].value <= high && low <= elems[i + 1].value {
+                return is_positive;
+            }
             pos += 2;
-            (elems[i].value, elems[i + 1].value)
         } else if elems[i].elem_type == GreType::GreCharAny {
-            return false;
+            return true;
         } else {
+            if low <= elems[i].value && elems[i].value <= high {
+                return is_positive;
+            }
             pos += 1;
-            (elems[i].value, elems[i].value)
-        };
-        if a <= b && a <= high && low <= b {
-            excl.push((a.max(low), b.min(high)));
         }
         if elems[pos as usize].elem_type != GreType::GreCharAlt {
             break;
         }
     }
-    if excl.is_empty() {
-        return true;
-    }
-    if low <= 0xDFFF && 0xD800 <= high {
-        excl.push((low.max(0xD800), high.min(0xDFFF)));
-    }
-    excl.sort_unstable();
-    let mut cur = low;
-    for (a, b) in excl {
-        if a > cur {
-            return true;
-        }
-        if b >= high {
-            return false;
-        }
-        if b + 1 > cur {
-            cur = b + 1;
-        }
-    }
-    true
+
+    !is_positive
 }
 
 #[inline]
