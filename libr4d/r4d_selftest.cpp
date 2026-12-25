@@ -20813,6 +20813,27 @@ static void kda_perf(const Plugin& pl, int64_t M, int iters, int64_t H = 8) {
     if (ref) dlclose(ref);
 }
 
+struct KdaLocalPool {
+    std::vector<void*> ptrs;
+    void* alloc(size_t bytes) {
+        void* p = nullptr;
+        if (bytes == 0) bytes = 16;
+        if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
+        st_memset(p, 0, bytes);
+        ptrs.push_back(p);
+        return p;
+    }
+    template <class T>
+    void* put(const std::vector<T>& v) {
+        void* p = alloc(v.size() * sizeof(T));
+        if (p && !v.empty()) st_memcpy(p, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice);
+        return p;
+    }
+    ~KdaLocalPool() {
+        for (void* p : ptrs) st_free(p);
+    }
+};
+
 /* Ling-3.2 TP2/TP1 KDA prefill check & timing: H = 32, 64, D = 128, T = 32, 64, 128, 256, 1024,
  * 8192, anchored and non-anchored (per_candidate), f32 & f16 state. */
 static void kda_prefill_r8_check(const Plugin& pl, bool run_perf = true) {
@@ -20822,26 +20843,6 @@ static void kda_prefill_r8_check(const Plugin& pl, bool run_perf = true) {
         ok("kda_prefill_r8_check", false, "row or libref kda_update absent");
         return;
     }
-    struct LocalPool {
-        std::vector<void*> ptrs;
-        void* alloc(size_t bytes) {
-            void* p = nullptr;
-            if (bytes == 0) bytes = 16;
-            if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
-            st_memset(p, 0, bytes);
-            ptrs.push_back(p);
-            return p;
-        }
-        template <class T>
-        void* put(const std::vector<T>& v) {
-            void* p = alloc(v.size() * sizeof(T));
-            if (p && !v.empty()) st_memcpy(p, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice);
-            return p;
-        }
-        ~LocalPool() {
-            for (void* p : ptrs) st_free(p);
-        }
-    };
     const int64_t D = 128, slots = 4;
     const int64_t lengths[] = { 32, 64, 128, 256, 1024, 8192 };
     auto uni = [](uint32_t i, float span) {
@@ -20860,7 +20861,7 @@ static void kda_prefill_r8_check(const Plugin& pl, bool run_perf = true) {
     };
 
     for (int64_t H : { 32, 64 }) {
-        LocalPool hpool;
+        KdaLocalPool hpool;
         std::vector<float> alog((size_t)H), bias((size_t)(H * D));
         for (int64_t i = 0; i < H; ++i) alog[(size_t)i] = uni((uint32_t)i + 91u, 0.75f) - 0.25f;
         for (int64_t i = 0; i < H * D; ++i) bias[(size_t)i] = uni((uint32_t)i * 3u + 17u, 1.0f);
@@ -20868,7 +20869,7 @@ static void kda_prefill_r8_check(const Plugin& pl, bool run_perf = true) {
         if (!d_alog || !d_bias) { ok("kda_prefill_r8_check", false, "alloc failed"); return; }
 
         for (bool fp16 : { false, true }) {
-            LocalPool spool;
+            KdaLocalPool spool;
             const uint32_t sdt = fp16 ? (uint32_t)RAD_F16 : (uint32_t)RAD_F32;
             const size_t st_n = (size_t)(slots * H * D * D);
             std::vector<uint8_t> st0(st_n * (fp16 ? 2u : 4u));
@@ -20881,7 +20882,7 @@ static void kda_prefill_r8_check(const Plugin& pl, bool run_perf = true) {
             if (!d_state) { ok("kda_prefill_r8_check", false, "state alloc failed"); return; }
 
             for (int64_t M : lengths) {
-                LocalPool mpool;
+                KdaLocalPool mpool;
                 std::vector<uint16_t> in[5];
                 void* d_in[5] = {};
                 bool alloc_ok = true;
