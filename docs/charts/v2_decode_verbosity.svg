@@ -14,8 +14,8 @@
     </linearGradient>
   </defs>
   <rect width="960" height="420" rx="14" fill="url(#bg)"/>
-  <text x="36" y="42" fill="#f8fafc" font-size="20" font-weight="700">10-Task Verbosity &amp; Intelligence Suite (v1.1.0 to v3.4.0)</text>
-  <text x="36" y="64" fill="#94a3b8" font-size="12.5">scripts/bench_verbosity_iq.py (--reasoning-effort low, CPU-TAIL=1) · Throughput (tok/s ↑) &amp; Score</text>
+  <text x="36" y="42" fill="#f8fafc" font-size="20" font-weight="700">10-Task Verbosity &amp; Intelligence Suite (v1.1.0 to v3.5.0)</text>
+  <text x="36" y="64" fill="#94a3b8" font-size="12.5">scripts/bench_verbosity_iq.py (--reasoning-effort low) · Throughput (tok/s ↑) &amp; Total Chatter Tokens (↓)</text>
 
   <!-- Gridlines: 0, 10, 20, 30, 40, 50 tok/s (y=340 -> y=115, 4.5px per tok/s) -->
   <g stroke="#1e293b" stroke-width="1">
@@ -36,40 +36,46 @@
   </g>
 
   <!-- v1.1.0: 9/10 ~8.8 -->
-  <rect x="95" y="300.4" width="88" height="39.6" rx="5" fill="#64748b"/>
-  <text x="139" y="293" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="700">~8.8</text>
-  <text x="139" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="600">v1.1.0</text>
-  <text x="139" y="378" text-anchor="middle" fill="#f87171" font-size="10" font-weight="600">9/10 (7,735 tok)</text>
+  <rect x="88" y="300.4" width="80" height="39.6" rx="5" fill="#64748b"/>
+  <text x="128" y="293" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="700">~8.8</text>
+  <text x="128" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="600">v1.1.0</text>
+  <text x="128" y="378" text-anchor="middle" fill="#f87171" font-size="9.5" font-weight="600">9/10 (7,735 tok)</text>
 
   <!-- v2.1.0: 10/10 ~10.4 -->
-  <rect x="230" y="293.2" width="88" height="46.8" rx="5" fill="url(#gBlue)"/>
-  <text x="274" y="286" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">~10.4</text>
-  <text x="274" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="600">v2.1.0</text>
-  <text x="274" y="378" text-anchor="middle" fill="#94a3b8" font-size="10">10/10 (4,491 tok)</text>
+  <rect x="204" y="293.2" width="80" height="46.8" rx="5" fill="url(#gBlue)"/>
+  <text x="244" y="286" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">~10.4</text>
+  <text x="244" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="600">v2.1.0</text>
+  <text x="244" y="378" text-anchor="middle" fill="#94a3b8" font-size="9.5">10/10 (4,491 tok)</text>
 
   <!-- v3.0.0: 10/10 31.3 -->
-  <rect x="365" y="199.2" width="88" height="140.8" rx="5" fill="url(#gBlue)"/>
-  <text x="409" y="192" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">31.3</text>
-  <text x="409" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="600">v3.0.0</text>
-  <text x="409" y="378" text-anchor="middle" fill="#94a3b8" font-size="10">10/10 (149.4 s)</text>
+  <rect x="320" y="199.2" width="80" height="140.8" rx="5" fill="url(#gBlue)"/>
+  <text x="360" y="192" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">31.3</text>
+  <text x="360" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="600">v3.0.0</text>
+  <text x="360" y="378" text-anchor="middle" fill="#94a3b8" font-size="9.5">10/10 (4,683 tok)</text>
 
   <!-- v3.2.0: 10/10 29.1 -->
-  <rect x="500" y="209.1" width="88" height="130.9" rx="5" fill="url(#gBlue)"/>
-  <text x="544" y="202" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">29.1</text>
-  <text x="544" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="600">v3.2.0</text>
-  <text x="544" y="378" text-anchor="middle" fill="#94a3b8" font-size="10">10/10 (122.3 s)</text>
+  <rect x="436" y="209.1" width="80" height="130.9" rx="5" fill="url(#gBlue)"/>
+  <text x="476" y="202" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">29.1</text>
+  <text x="476" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="600">v3.2.0</text>
+  <text x="476" y="378" text-anchor="middle" fill="#94a3b8" font-size="9.5">10/10 (3,558 tok)</text>
 
   <!-- v3.3.0: 10/10 35.63 -->
-  <rect x="635" y="179.7" width="88" height="160.3" rx="5" fill="url(#gBlue)"/>
-  <text x="679" y="172" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">35.63</text>
-  <text x="679" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="600">v3.3.0</text>
-  <text x="679" y="378" text-anchor="middle" fill="#94a3b8" font-size="10">10/10 (131.6 s)</text>
+  <rect x="552" y="179.7" width="80" height="160.3" rx="5" fill="url(#gBlue)"/>
+  <text x="592" y="172" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">35.63</text>
+  <text x="592" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="600">v3.3.0</text>
+  <text x="592" y="378" text-anchor="middle" fill="#94a3b8" font-size="9.5">10/10 (131.6 s)</text>
 
   <!-- v3.4.0: 10/10 41.42 -->
-  <rect x="770" y="153.6" width="92" height="186.4" rx="5" fill="url(#gGreen)"/>
-  <text x="816" y="146" text-anchor="middle" fill="#a7f3d0" font-size="12.5" font-weight="700">41.42 tok/s</text>
-  <text x="816" y="362" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">v3.4.0</text>
-  <text x="816" y="378" text-anchor="middle" fill="#a7f3d0" font-size="10">10/10 (105.5 s, pk 49.33)</text>
+  <rect x="668" y="153.6" width="80" height="186.4" rx="5" fill="url(#gBlue)"/>
+  <text x="708" y="146" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">41.42</text>
+  <text x="708" y="362" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="600">v3.4.0</text>
+  <text x="708" y="378" text-anchor="middle" fill="#94a3b8" font-size="9.5">10/10 (4,369 tok)</text>
 
-  <text x="36" y="405" fill="#64748b" font-size="10.5">v3.4.0 peak task speeds: math_system 49.33, logic_knights 49.25, linux_cmd 46.84, code_race 42.98 tok/s (4,369 tok, vision_svg included).</text>
+  <!-- v3.5.0: 10/10 37.39 (3,018 tok, -30.9%!) -->
+  <rect x="784" y="171.7" width="96" height="168.3" rx="5" fill="url(#gGreen)"/>
+  <text x="832" y="164" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">37.39 tok/s</text>
+  <text x="832" y="362" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">v3.5.0</text>
+  <text x="832" y="378" text-anchor="middle" fill="#a7f3d0" font-size="9.5" font-weight="700">10/10 (3,018 tok, -31%)</text>
+
+  <text x="36" y="405" fill="#64748b" font-size="10.5">v3.5.0 (sc=0.65, hes=3@384, ps=1): -30.9% IQ tokens vs v3.4.0 (-61.0% vs v1.1.0), -50%..-59% decisiveness reasoning tokens, math_modular ok=True.</text>
 </svg>

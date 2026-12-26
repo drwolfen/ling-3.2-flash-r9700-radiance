@@ -1,16 +1,17 @@
 # ling-3.2-flash-r9700-radiance
 
-[![Version](https://img.shields.io/badge/release-v3.4.0-brightgreen.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.4.0)
+[![Version](https://img.shields.io/badge/release-v3.5.0-brightgreen.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.5.0)
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-Ling--3.2--Flash--UD--IQ6KDA-yellow.svg)](https://huggingface.co/Muoniolalusta/Ling-3.2-Flash-Uncensored-Radiance-UD-IQ6KDA)
-[![Docker](https://img.shields.io/badge/ghcr.io-ling--3.2--flash--r9700--radiance:v3.4.0-blue.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/pkgs/container/ling-3.2-flash-r9700-radiance)
-[![License](https://img.shields.io/badge/license-Apache--2.0-orange.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/LICENSE)
+[![Docker](https://img.shields.io/badge/ghcr.io-ling--3.2--flash--r9700--radiance:v3.5.0-blue.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/pkgs/container/ling-3.2-flash-r9700-radiance)
+[![License](https://img.shields.io/badge/license-Apache--2.0-orange.svg)](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/LICENSE)
 
 > [!IMPORTANT]
-> **Release `v3.4.0` — Pass 8 & Pass 9 Gap-Closure Release: `47.16 tok/s` Agentic Med / `57.29 tok/s` Peak, `50.81 tok/s` `c=2`, `41.42 tok/s` `10/10` IQ, `23.68 tok/s` @ `135.1K`, `0` Stalls & `0` DMA Fallbacks:**
-> - **Shared-Expert Overlap, Sharded MTP `eh_proj` & `CPU-TAIL` Overhaul:** `RADIANCE_LING_SHEXP_OVERLAP=1` (`+4.42 tok/s` `c=1`), `RADIANCE_MTP_EH_SHARD=1` (`+2.63 tok/s` `c=1`), folded `L72` MoE AR, batched `68`-cut table refresh, auto-gated fused Phase A+B, and `nb=5` outer prefetch lifted Hermes agentic decode to **`47.16 tok/s` warm med (`+45.7%`) / `57.29 tok/s` peak (`+28.9%`)**, 8-turn wall **`112.30 s` (`-18.8%`)**, `c=2` aggregate **`50.81 tok/s` (`+14.4%`, A/B `63.33`)**, and Vision PNG/SVG **`2.16 / 3.02 s` (`2.3× / 1.75×` faster)**.
-> - **Wave32 `gfx1201` Group Router, Chained `m16` BF16 Router GEMM & `prefill-span-min: 8192`:** Native `router_sigmoid_group_topk_f32` + scatter (`<=26 KiB` LDS), chained `gemm_nt_f32_bf16_m16` (`r4dchain`/`R4dUnchained`), and `prefill-span-min: 8192` (keeping `3` staging ring levels) cut `8.4K` cold TTFT **`14.24 → 10.31 s` (`-27.6%`)** and warm TTFT **`3.53 → 0.30 s` (`11.8×`)**, while lifting `130.1K` cold decode **`9.68 → 30.62 tok/s` (`3.16×`)** and clean 100%-cached `135.1K` decode **`20.09 → 23.68 tok/s` (`+17.9%`)**.
-> - **Zero-Fallback DMA Pacing & Context-Bucketed Drafts:** Pacing `Mover::fill()` to DMA headroom and draining before forced flushes eliminated **all** DMA fallback warnings (**`DMA_FALLBACK_COUNT = 0`**). Wired `window_for_ctx()` into `Scheduler::draft_cap()` for 4 context-length EMA draft buckets.
-> - **100% Quality, Audit & Safety Gates:** **`10/10` IQ** (`41.42 tok/s`, peak `49.33`), **`12/12` NIAH** through `130,106` tok, **`9/9`** GPU checks (**`51.72%` MTP accept**), **`3/3` + `3/3`** Hermes path/register stress, **`0`** GPU stalls, **`253/253`** CTests (no `TEST_EXCLUDE`), **`0`** unstripped ISA violations, **`0`** `chain_scalar_audit` violations (`3,327` chained kernels), **`0`** new/increased VGPR spills vs `v3.3.0`.
+> **Release `v3.5.0` — Pass 10 & Pass 11 Optimization Release: Coupled `GlmMtp` (`64.06%` Accept), `4096`-Row `CPU-TAIL` (`2.0×` @ `3.2K`), `91.67 s` Agentic Wall, Atomic Prefix Cache, `-30.9%` IQ Chatter & `66–72 s` Boot (Zero Further Quantization):**
+> - **Coupled `GlmMtp` + Adaptive Depth (`lag=0`) + Hybrid Suffix:** Opt-in `draft-coupling: "on"` over `f32` TP-sharded `row_topk` + `mtp_couple_propose` lifted **MTP acceptance `51.72% → 64.06%` (`+12.34 pp`)**, sampled `c=1` **`46.38 tok/s`** (`10.8%` spread), agentic wall **`112.30 → 91.67 s` (`-18.4%`)**, warm agentic TTFT **`7.66 → 3.96 s` (`1.94×`)**, and Vision PNG/SVG **`1.34 / 1.91 s`**.
+> - **`4096`-Row `CPU-TAIL` Prefill Split (`PM=16`, `PREFILL_MAX=4096`) & `RB=0` Spill Fix:** Raised `kCtMaxRows 2048 → 4096` / `kCtMaxPostSlots 16384 → 32768` (`0` spills, `12.4 KiB` LDS), boosting **`1.1K` `505.8 tok/s` (`2.62×`)**, **`1.7K` `638.1` (`2.25×`)**, **`3.2K` `851.0` (`2.0×` vs `4.2K`)**, **`33.9K` `1,943.8` (`+17.0%`)**, **`67.7K` `1,793.3` (`+8.0%`)**, **`130.1K` `1,514.5` (`+2.7%`)**.
+> - **Atomic Prefix Cache, `prefault()` Fix & VRAM Reclaim:** Eliminated `481 B` empty-save cache wipe (retains **`9.37 GiB` / `25,617` entries** across zero-request restart with `.bak` fallback); fixed `mmap_lock` convoy (**`97 s → 66–72 s` boot**, pool init `35 s → 10 s`); reclaimed activation arena (**`2,223 → 3,097–3,102` perm slots/card, `5,832` total decode slots**).
+> - **Decisiveness & Anti-Chatter (`sc=0.65`, `hes=3@384`, `ps=1`):** Kept **`10/10` IQ** with **`-30.9%` fewer tokens (`4,369 → 3,018`, `math_modular ok=True`)** and cut decisiveness reasoning **`-50% to -59%`** / wall **`-27% to -45%`** (`high_b4096_pp0`: `5/8 → 7/8`, hesitations `43 → 5`).
+> - **100% Quality & Audit Gates:** **`253/253`** CTests (zero `TEST_EXCLUDE`), `cargo test -D warnings`, `llvm-check.sh`, `0` ISA violations, **`0` new/increased VGPR spills (`13` reduced in `libr4d.so`)**, **`9/9`** GPU checks, **`3/3 + 3/3`** Hermes stress, **`12/12`** NIAH, **`0`** merge timeouts (`870,263` layers), **`0`** DMA fallbacks.
 
 A production inference engine for serving **[OpenUncensored/Ling-3.2-flash-Uncensored](https://huggingface.co/OpenUncensored/Ling-3.2-flash-Uncensored)** (`bailing_moe_v3_vl`: `73` layers [`63` KDA linear + `9` trunk MLA + `1` Layer-72 `GlmMtp` MLA; `4` dense + `69` MoE], `512` routed + `1` shared expert, native `qwen3_moe_vit` PNG/SVG vision) on **Dual AMD Radeon AI PRO R9700 (`gfx1201`, RDNA 4, `2 × 31.86 GiB` VRAM, `64 MiB` MALL/card, TP=2)** + **Dual Intel Xeon Platinum 8160 (`48C/96T`, `754.5 GiB` DDR4, Dual-NUMA `2 MiB` THP, AVX-512BW)**.
 
@@ -22,9 +23,9 @@ Forked from [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
 
 - **Pre-Converted `RAD2` Model Weights (Hugging Face):** [**`Muoniolalusta/Ling-3.2-Flash-Uncensored-Radiance-UD-IQ6KDA`**](https://huggingface.co/Muoniolalusta/Ling-3.2-Flash-Uncensored-Radiance-UD-IQ6KDA) (`ling-3.2-flash-uncensored-ud-iq6kda-w4nl64.rad`, `281.99 GiB` weights / `282.28 GiB` file across `8` split parts + `SHA256SUMS` + `radiance.yaml` + `ling32-expert-profile.json`, built via [`data/recipes/ling-3.2-flash-ud-iq6kda-w4nl64.recipe`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/data/recipes/ling-3.2-flash-ud-iq6kda-w4nl64.recipe); `v3.0.0` fallback [`ling-3.2-flash-iq8rkda-w4nl64.recipe`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/data/recipes/ling-3.2-flash-iq8rkda-w4nl64.recipe) remains fully compatible)
 - **Uncensored Source Checkpoint:** [huggingface.co/OpenUncensored/Ling-3.2-flash-Uncensored](https://huggingface.co/OpenUncensored/Ling-3.2-flash-Uncensored) (base architecture: [inclusionAI/Ling-3.2-flash](https://huggingface.co/inclusionAI/Ling-3.2-flash))
-- **Container Registry (GHCR):** [`ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/pkgs/container/ling-3.2-flash-r9700-radiance) — tags: `:v3.4.0` (`:latest`) · `:v3.3.0` · `:v3.2.0` · `:v3.0.0` · `:v2.1.0` · `:v2.0.0` · `:v1.1.0` · `:v1.0.0`
-- **Documentation & Releases:** [**`CHANGELOG.md`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/CHANGELOG.md) | **Releases & Git Tags:** [**`v3.4.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.4.0) (Latest, [`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.3.0...v3.4.0)) · [**`v3.3.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.3.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.2.0...v3.3.0)) · [**`v3.2.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.2.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.0.0...v3.2.0)) · [**`v3.0.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.0.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v2.1.0...v3.0.0)) · [**`v2.1.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v2.1.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v2.0.0...v2.1.0)) · [**`v2.0.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v2.0.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v1.1.0...v2.0.0)) · [**`v1.1.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v1.1.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v1.0.0...v1.1.0)) · [**`v1.0.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v1.0.0)
-- **Benchmark, Retrospective & Audit Reports:** [**`v3.4.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v3.4.0.md) · [**`Pass 8 & 9 Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/pass8-pass9-retrospective-v3.4.md) · [**`v3.3.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v3.3.0.md) · [**`Pass 6 & 7 Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/pass6-pass7-retrospective-v3.3.md) · [**`v3.2.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v3.2.0.md) · [**`Pass 4 & 5 Holistic Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/pass4-pass5-holistic-retrospective-v3.2.md) · [**`v3.0.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v3.0.0.md) · [**`Pass 3 Holistic Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/pass3-holistic-retrospective-v3.md) · [**`v2.1.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v2.1.0.md) · [**`Pass 2 Retrospective (v2)`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/pass2-retrospective-v2.md) · [**`v2.0.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v2.0.0.md) · [**`v1.1.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v1.1.0.md) · [**`Pass 2 Retrospective (v1)`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/pass2-retrospective.md) · [**`v1.0.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v1.0.0.md) · [**`rc1 Baseline`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-baseline-rc1.md) · [**`Affinity Patch Audit`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/affinity-patch-audit.md) · [**`Related Engines Audit`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/related-engines-audit.md) · [**`Ling-3.2 Spec`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/ling32-spec/SPEC.md)
+- **Container Registry (GHCR):** [`ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/pkgs/container/ling-3.2-flash-r9700-radiance) — tags: `:v3.5.0` (`:latest`) · `:v3.4.0` · `:v3.3.0` · `:v3.2.0` · `:v3.0.0` · `:v2.1.0` · `:v2.0.0` · `:v1.1.0` · `:v1.0.0`
+- **Documentation & Releases:** [**`CHANGELOG.md`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/CHANGELOG.md) | **Releases & Git Tags:** [**`v3.5.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.5.0) (Latest, [`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.4.0...v3.5.0)) · [**`v3.4.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.4.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.3.0...v3.4.0)) · [**`v3.3.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.3.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.2.0...v3.3.0)) · [**`v3.2.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.2.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.0.0...v3.2.0)) · [**`v3.0.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.0.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v2.1.0...v3.0.0)) · [**`v2.1.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v2.1.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v2.0.0...v2.1.0)) · [**`v2.0.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v2.0.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v1.1.0...v2.0.0)) · [**`v1.1.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v1.1.0) ([`compare`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v1.0.0...v1.1.0)) · [**`v1.0.0`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v1.0.0)
+- **Benchmark, Retrospective & Audit Reports:** [**`v3.5.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v3.5.0.md) · [**`Pass 10 & 11 Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/pass10-pass11-retrospective-v3.5.md) · [**`v3.4.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v3.4.0.md) · [**`Pass 8 & 9 Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/pass8-pass9-retrospective-v3.4.md) · [**`v3.3.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v3.3.0.md) · [**`Pass 6 & 7 Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/pass6-pass7-retrospective-v3.3.md) · [**`v3.2.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v3.2.0.md) · [**`Pass 4 & 5 Holistic Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/pass4-pass5-holistic-retrospective-v3.2.md) · [**`v3.0.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v3.0.0.md) · [**`Pass 3 Holistic Retrospective`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/pass3-holistic-retrospective-v3.md) · [**`v2.1.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v2.1.0.md) · [**`Pass 2 Retrospective (v2)`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/pass2-retrospective-v2.md) · [**`v2.0.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v2.0.0.md) · [**`v1.1.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v1.1.0.md) · [**`Pass 2 Retrospective (v1)`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/pass2-retrospective.md) · [**`v1.0.0 Benchmarks`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v1.0.0.md) · [**`rc1 Baseline`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-baseline-rc1.md) · [**`Affinity Patch Audit`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/affinity-patch-audit.md) · [**`Related Engines Audit`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/related-engines-audit.md) · [**`Ling-3.2 Spec`**](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/ling32-spec/SPEC.md)
 
 ---
 
@@ -97,13 +98,26 @@ Forked from [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance
 | **[`v3.0.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.0.0)** | [`bbb4c8ef`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/bbb4c8ef) | [`diff`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v2.1.0...v3.0.0) | `4,853 / 5,365` | `36.20 / 39.99` | `29.33` | `10/10` (`4,683`, `149s`) | `659.2 / 472.1` (`0%`) | `8.29 tok/s` | `27.44 s` | [`v3.0.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/docs/benchmarks-v3.0.0.md) |
 | **[`v3.2.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.2.0)** | [`b957efb8`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/b957efb8) | [`diff`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.0.0...v3.2.0) | `5,671 / 5,720` | `36.41 / 38.70` *(agent `37.87`)* | `29.33` | `10/10` (`3,558`, `122s`) | `743.3 / 749.0` (`0%`) | `11.75 tok/s` (`15.7×`) | `0.46 s` (`59.7×`) | [`v3.2.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.3.0/docs/benchmarks-v3.2.0.md) |
 | **[`v3.3.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.3.0)** | [`ffab73d2`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/ffab73d2) | [`diff`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.2.0...v3.3.0) | `5,732` tot (`32K` cfg) | `35.28 / 44.46` *(peak)* | `44.43` (`+51.5%`) | `10/10` (`35.63`, pk `46.05`) | `1,734.0 / 1,529.4` (`2.04–2.33×`) | `20.09 tok/s` (`MR=0`) | `0.29 s` (`294.6×`) | [`v3.3.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v3.3.0.md) |
-| **[`v3.4.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.4.0)** | `HEAD` | [`diff`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.3.0...v3.4.0) | **`5,734` tot** (`3` rings) | **`36.54 / 57.29`** *(agent med `47.16`)* | **`50.81` (`+14.4%`)** | **`10/10` (`41.42`, pk `49.33`)** | **`1,661.9 / 1,474.5`** (`8.4K`: `817.6`) | **`23.68 tok/s` (`135.1K`)** | **`0.31 s` (`8.4K`: `0.30 s`)** | [`v3.4.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v3.4.0.md) |
+| **[`v3.4.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.4.0)** | [`b27cce4a`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/b27cce4a) | [`diff`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.3.0...v3.4.0) | `5,734` tot (`2,223` perm) | `36.54 / 57.29` *(agent med `47.16`)* | `50.81` (`+14.4%`) | `10/10` (`4,369`, `41.42`) | `1,661.9 / 1,474.5` (`8.4K`: `817.6`) | `23.68 tok/s` (`135.1K`) | `0.38 s` (`8.4K`: `0.30 s`) | [`v3.4.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v3.4.0.md) |
+| **[`v3.5.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/releases/tag/v3.5.0)** | [`f5ff3015`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/f5ff3015) | [`diff`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.4.0...v3.5.0) | **`5,832` tot (`3,097` perm)** | **`46.38` (`t=1.0`) / `49.85`** *(W2A `54.5`)* | `46.34` *(W2A `48.6`)* | **`10/10` (`3,018`, `-31%`)** | **`1,943.8 / 1,514.5`** (`3.2K`: `851`) | **`26.21 tok/s` (`130.1K`)** | **`0.37 s` (`8.4K`: `0.29 s`)** | [`v3.5.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v3.5.0.md) |
 
 *\*Methodology note: Pre-`v3.0.0` `make_haystack` allowed ~50% prefix overlap; `v3.0.0`+ enforces a byte-0 nonce and verifies `cold_cached_tokens == 0` on every cell.*
 
 ---
 
-## Complete Patch Catalog (`v1.0.0` → `v3.4.0`)
+## Complete Patch Catalog (`v1.0.0` → `v3.5.0`)
+
+### `v3.5.0`: Pass 10 & Pass 11 — Coupled `GlmMtp`, `4096`-Row `CPU-TAIL`, Atomic Prefix Cache, `prefault()` Fix & Decisiveness (`P3.5-1`–`P3.5-5`) ([`compare v3.4.0...v3.5.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.4.0...v3.5.0) · [`Benchmarks`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/benchmarks-v3.5.0.md) · [`Retrospective`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/docs/pass10-pass11-retrospective-v3.5.md))
+
+| Patch ID | Commit | Files / Symbols | Technical Mechanism & Verified Result |
+|---|:---:|---|---|
+| **`P3.5-1`** | [`7c172df0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/7c172df0), [`d139a59d`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/d139a59d) | `core/engine.cpp`, `core/mem/prefix_file.cpp`, `tests/mem_test.cpp` | **Prefix Cache Safety:** Skips empty saves, stops unlink-on-load, atomic temp-file writes + `.bak` rotation & corrupt-primary fallback; `docker stop -t 90` / `TimeoutStopSec=120`. Retains `9.37 GiB` (`25,617` entries) across zero-request restart. |
+| **`P3.5-2`** | [`c118766b`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/c118766b), [`7c172df0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/7c172df0) | `core/device/aql.cpp`, `arch/bailing_hybrid/bailing_hybrid.cpp` | **`prefault()` Convoy Fix & VRAM Reclaim:** `min(16, hw/nodes/2)` workers, `go` gate, `64 MiB` `MADV_POPULATE_WRITE` (`35 s → 10 s` pool init, **`97 s → 66–72 s` boot**). Activation arena `7.37 → 4.15 GiB/card`, perm slab **`2,223 → 3,097–3,102` slots/card (`5,832` total decode)**. |
+| **`P3.5-3`** | [`1174844b`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/1174844b) | `arch/common/rad_block_glm_mtp.h`, `arch/bailing_hybrid/bailing_hybrid.cpp`, `tests/bailing_hybrid_arch_test.cpp` | **Opt-In Coupled `GlmMtp` Drafting:** `DraftTopK::declare_merge` (`R=8` `f32`, TP-sharded merge), `mtp_couple_propose`, `proposal_pitch=8`. Unlocks `draft-depth: adaptive` + `lag=0` + `draft-suffix: on`: **MTP accept `51.72% → 64.06%`**, sampled `c=1` **`46.38 tok/s`**, agentic wall **`91.67 s` (`-18.4%`)**, warm TTFT **`3.96 s` (`1.94×`)**. |
+| **`P3.5-4`** | [`afb600c2`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/afb600c2), [`1174844b`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/1174844b) | `core/runtime/cputail.{h,hip}`, `arch/common/rad_block_moe_q.h`, `libr4d/r4d_gemm_8a8_prefill.h`, `tests/cputail_test.cpp` | **`4096`-Row `CPU-TAIL` Split (`PM=16`, `PREFILL_MAX=4096`) & `RB=0` Spill Fix:** Closes `2049..4096` dead zone (`12.4 KiB` LDS, `0` spills); **`1.1K` `505.8` (`2.62×`)**, **`1.7K` `638.1` (`2.25×`)**, **`3.2K` `851.0` (`2.0×` vs `4.2K`)**, **`33.9K` `1,943.8` (`+17.0%`)**, **`130.1K` `1,514.5`**. **`0` new/increased VGPR spills (`13` reduced in `libr4d.so`)**. |
+| **`P3.5-5`** | [`7c172df0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/7c172df0), [`f5ff3015`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/f5ff3015) | `crates/rad-sample/src/sampler.rs`, `Dockerfile`, `scripts/bench_ling32_decisiveness.py` | **Decisiveness Guards + Min-Token Floor:** `SOFT_CLOSE_FRAC=0.65`, `HESITATION_MAX_NGRAM_REPEAT=3`, `HESITATION_MIN_TOK=384`, `PEN_SKIP_THINK=1`. **`10/10` IQ with `-30.9%` chatter (`3,018` tok)** and **`-50% to -59%`** decisiveness reasoning tokens (`high_b4096_pp0`: `5/8 → 7/8`, hesitations `43 → 5`). |
+
+---
 
 ### `v3.4.0`: Pass 8 & Pass 9 Gap-Closure — Shared-Expert Overlap, Sharded MTP, Wave32 Router, `CPU-TAIL` Auto Fused A+B & Zero-Fallback DMA (`P3.4-1`–`P3.4-4`) ([`compare v3.3.0...v3.4.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.3.0...v3.4.0) · [`Benchmarks`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/benchmarks-v3.4.0.md) · [`Retrospective`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.4.0/docs/pass8-pass9-retrospective-v3.4.md))
 
@@ -232,10 +246,10 @@ sha256sum -c SHA256SUMS
 rm -f ling-3.2-flash-uncensored-ud-iq6kda-w4nl64.rad.part-*
 ```
 
-### 2. Docker Quickstart (`v3.2.0`)
+### 2. Docker Quickstart (`v3.5.0`)
 
 ```bash
-docker pull ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v3.2.0
+docker pull ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v3.5.0
 
 docker run -d --name ling32-radiance \
   --device=/dev/kfd --device=/dev/dri \
@@ -245,11 +259,11 @@ docker run -d --name ling32-radiance \
   --cpuset-cpus=0-95 \
   -p 8000:8000 \
   -v /path/to/Ling-3.2-flash-Uncensored-rad:/models \
-  ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v3.2.0 \
+  ghcr.io/drwolfen/ling-3.2-flash-r9700-radiance:v3.5.0 \
   --config /models/radiance.yaml
 ```
 
-### 3. Recommended `/models/radiance.yaml` (`v3.2.0`)
+### 3. Recommended `/models/radiance.yaml` (`v3.5.0`)
 
 ```yaml
 server:
@@ -273,7 +287,10 @@ models:
     min-p: 0.01
     max-model-len: 262144
     max-num-seqs: 2
-    max-num-batched-tokens: 8192
+    max-num-batched-tokens: 32768
+    prefill-span: 4
+    prefill-span-min: 8192
+    prefill-span-first: on
     kv-cache-dtype: i8
     state-cache-dtype: f32
     placement: expert_tiered
@@ -289,22 +306,28 @@ models:
     prefix-resume: nearest
     prefix-cache-save: /models/pcache-ling32-udiq6kda.bin
     num-speculative-tokens: 3
-    draft-window: adaptive
-    draft-coupling: off
+    draft-window: fixed
+    draft-coupling: "on"
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-lag: 0
+    draft-hybrid: "on"
+    draft-suffix: "on"
 ```
 
-### 4. Built-in Image `ENV` Defaults ([`Dockerfile`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.2.0/Dockerfile))
+### 4. Built-in Image `ENV` Defaults ([`Dockerfile`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/blob/v3.5.0/Dockerfile))
 
 | Variable | Default | Role |
 |---|---|---|
 | `GPU_MAX_ALLOC_PERCENT` / `GPU_MAX_HEAP_SIZE` / `GPU_MAX_HW_QUEUES` | `100` / `100` / `1` | Allow full `31.86 GiB` slab allocations & single-queue deterministic AQL dispatch on R9700 |
-| `RADIANCE_DUAL_NUMA_POOL` / `RADIANCE_PLE_NUMA_THP` | `1` / `1` | Dual-NUMA host pool + `2 MiB` THP + adaptive `32 GiB` KFD lock |
-| `RADIANCE_CPU_TAIL` / `RADIANCE_CPU_TAIL_THREADS` | `1` / `22` | Dual-NUMA Skylake-SP `AVX-512BW` 4-row-blocked `w4nl64`/`i8` routed-expert tail |
+| `RADIANCE_DUAL_NUMA_POOL` / `RADIANCE_PLE_NUMA_THP` | `1` / `1` | Dual-NUMA host pool + `2 MiB` THP + chunked `prefault()` (`66–72 s` boot) |
+| `RADIANCE_CPU_TAIL` / `RADIANCE_CPU_TAIL_THREADS` / `RADIANCE_CPU_TAIL_PF` | `1` / `23` / `2` | Dual-NUMA Skylake-SP `AVX-512BW` `T0` routed-expert tail (`w4nl64`/`i8`) |
+| `RADIANCE_CPU_TAIL_PREFILL_MAX` / `RADIANCE_CPU_TAIL_PREFILL_MAX_EXPERT_ROWS` | `4096` / `16` | Heterogeneous CPU+GPU prefill split closing the `2049..4096` dead zone |
 | `RADIANCE_HOST_WAIT_SPIN_US` / `RADIANCE_KFD_PREFLIGHT` | `150` / `1` | `cwsr_enable=0` low-latency spin drain & KFD preflight guard |
 | `RADIANCE_SPEC_RECOVERY_V2` / `RADIANCE_SPEC_QUAD_PRIOR` / `RADIANCE_ADAPTIVE_COST_RESCALE` | `1` / `1` / `1` | Fast speculative step-cost calibration & quadratic draft prior |
 | `RADIANCE_SUFFIX_GATE_V2` / `RADIANCE_SAM_PROGRESSION` | `1` / `1` | Adaptive suffix preemption gate + stride-1 `DigitVocabTable` progression |
-| `RADIANCE_DRY_GEN_ONLY` / `RADIANCE_DRY_RESET_ON_THINK_CLOSE` / `RADIANCE_DRY_SKIP_CONSTRAINED` / `RADIANCE_DRY_SKIP_THINK` | `1` / `1` / `1` / `1` | DRY isolation + Hermes path-elision & `<think>` register-counting guards |
-| `RADIANCE_THINK_FREEZE_BREAKER` / `RADIANCE_THINK_SOFT_CLOSE_FRAC` / `RADIANCE_RECOVER_UNCLOSED_THINK_JSON` | `1` / `0.75` / `1` | Thinking loop breaker, clean `<think>` soft-close & stranded JSON recovery |
+| `RADIANCE_DRY_GEN_ONLY` / `RADIANCE_DRY_RESET_ON_THINK_CLOSE` / `RADIANCE_DRY_SKIP_CONSTRAINED` / `RADIANCE_DRY_SKIP_THINK` / `RADIANCE_PEN_SKIP_THINK` | `1` / `1` / `1` / `1` / `1` | DRY & penalty isolation + Hermes path-elision & `<think>` register-counting guards |
+| `RADIANCE_THINK_FREEZE_BREAKER` / `RADIANCE_THINK_SOFT_CLOSE_FRAC` / `RADIANCE_THINK_HESITATION_MAX_NGRAM_REPEAT` / `RADIANCE_THINK_HESITATION_MIN_TOK` / `RADIANCE_RECOVER_UNCLOSED_THINK_JSON` | `1` / `0.65` / `3` / `384` / `1` | Decisiveness guards, min-token-gated hesitation loop breaker & clean JSON recovery |
 
 ### 5. Building from Source
 
