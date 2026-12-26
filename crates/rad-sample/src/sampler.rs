@@ -20,6 +20,7 @@ static THINK_FREEZE_WINDOW: OnceLock<usize> = OnceLock::new();
 static THINK_NOVELTY_MIN_TOK: OnceLock<usize> = OnceLock::new();
 static THINK_NOVELTY_RATIO: OnceLock<f32> = OnceLock::new();
 static THINK_HESITATION_MAX_NGRAM_REPEAT: OnceLock<usize> = OnceLock::new();
+static THINK_HESITATION_MIN_TOK: OnceLock<usize> = OnceLock::new();
 static THINK_4GRAM_MIN_RATIO: OnceLock<f32> = OnceLock::new();
 static THINK_SOFT_CLOSE_FRAC: OnceLock<f32> = OnceLock::new();
 
@@ -159,6 +160,7 @@ pub struct ThinkFreezeParams {
     pub novelty_min_ratio: f32,
     pub novelty_min_tokens: usize,
     pub hesitation_max_4gram_repeat: usize,
+    pub hesitation_min_tokens: usize,
     pub hesitation_4gram_min_ratio: f32,
 }
 
@@ -206,6 +208,12 @@ impl Default for ThinkFreezeParams {
                 .or_else(|| std::env::var("AFF_THINK_HESITATION_MAX_NGRAM_REPEAT").ok());
             parse_env_usize(v.as_deref(), 0, 0)
         });
+        let hesitation_min_tokens = *THINK_HESITATION_MIN_TOK.get_or_init(|| {
+            let v = std::env::var("RADIANCE_THINK_HESITATION_MIN_TOK")
+                .ok()
+                .or_else(|| std::env::var("AFF_THINK_HESITATION_MIN_TOK").ok());
+            parse_env_usize(v.as_deref(), 384, 4)
+        });
         let hesitation_4gram_min_ratio = *THINK_4GRAM_MIN_RATIO.get_or_init(|| {
             let v = std::env::var("RADIANCE_THINK_4GRAM_MIN_RATIO")
                 .ok()
@@ -224,6 +232,7 @@ impl Default for ThinkFreezeParams {
             novelty_min_ratio,
             novelty_min_tokens,
             hesitation_max_4gram_repeat,
+            hesitation_min_tokens,
             hesitation_4gram_min_ratio,
         }
     }
@@ -279,7 +288,8 @@ pub fn think_freeze_tripped(body: &[i32], p: &ThinkFreezeParams) -> bool {
         }
     }
     // 4. Opt-in 4-gram hesitation-loop detector (default off: hesitation_max_4gram_repeat == 0).
-    if p.hesitation_max_4gram_repeat > 0 && n >= 4 && p.window >= 4 {
+    // Gated by hesitation_min_tokens (default 384) so short math/logic derivations are never cut.
+    if p.hesitation_max_4gram_repeat > 0 && n >= p.hesitation_min_tokens.max(4) && p.window >= 4 {
         let w = &body[n - p.window.min(n)..];
         if w.len() >= 4 {
             let total = w.len() - 3;
@@ -2679,6 +2689,7 @@ mod tests {
             novelty_min_ratio: 0.28,
             novelty_min_tokens: 1024,
             hesitation_max_4gram_repeat: 0,
+            hesitation_min_tokens: 384,
             hesitation_4gram_min_ratio: 0.0,
         };
         // Healthy short reasoning must never freeze.
@@ -2904,6 +2915,7 @@ mod tests {
             novelty_min_ratio: 0.0,
             novelty_min_tokens: 1024,
             hesitation_max_4gram_repeat: 0,
+            hesitation_min_tokens: 4,
             hesitation_4gram_min_ratio: 0.0,
         };
 
@@ -2958,5 +2970,14 @@ mod tests {
         assert!(think_freeze_tripped(&low_ratio, &p));
         p.hesitation_4gram_min_ratio = 0.0;
         assert!(!think_freeze_tripped(&low_ratio, &p));
+
+        // Min-token floor prevents short derivations from tripping early.
+        p.hesitation_max_4gram_repeat = 3;
+        p.hesitation_min_tokens = 384;
+        assert!(!think_freeze_tripped(&body, &p));
+        let mut long_body: Vec<i32> = (1000..1360).collect();
+        long_body.extend_from_slice(&body);
+        assert!(long_body.len() >= 384);
+        assert!(think_freeze_tripped(&long_body, &p));
     }
 }
