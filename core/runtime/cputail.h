@@ -51,9 +51,9 @@
 
 namespace rad {
 
-constexpr int kCtMaxRows      = 2048;    /* tokens a pass (supports T <= 2048 heterogeneous prefill) */
+constexpr int kCtMaxRows      = 4096;    /* tokens a pass (supports T <= 4096 heterogeneous prefill) */
 constexpr int kCtMaxSlots     = 2048;    /* max offloaded tail rows (rows * top_k capped here) */
-constexpr int kCtMaxPostSlots = 16384;   /* max total pass routing slots accepted by ct_post_k */
+constexpr int kCtMaxPostSlots = 32768;   /* max total pass routing slots accepted by ct_post_k */
 constexpr int kCtMaxNe        = 512;     /* experts a rank's layer */
 constexpr int kCtMaxJobs      = 512;
 constexpr int kCtMaxEmbd      = 4096;
@@ -158,12 +158,12 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
 
 #if !defined(__HIP_DEVICE_COMPILE__)
 /* Maximum pass rows eligible for medium-tail CPU-TAIL chunked MoE execution
- * (RADIANCE_CPU_TAIL_PREFILL_MAX, default 256, clamped to [0, 2048]). */
+ * (RADIANCE_CPU_TAIL_PREFILL_MAX, default 256, clamped to [0, 4096]). */
 inline int ct_prefill_max() {
     static const int v = [] {
         const char* s = std::getenv("RADIANCE_CPU_TAIL_PREFILL_MAX");
         const int n = (s && *s) ? std::atoi(s) : 256;
-        return n < 0 ? 0 : (n > 2048 ? 2048 : n);
+        return n < 0 ? 0 : (n > 4096 ? 4096 : n);
     }();
     return v;
 }

@@ -1300,4 +1300,147 @@ TEST(chunked_32k_and_step_local_transient_hidden) {
     }
 }
 
+TEST(ling32_mtp_coupled_declare_and_step) {
+    MetaKV mk = ling32_meta();
+
+    /* Uncoupled default declares zero coupled MTP ops or planes. */
+    {
+        RadBuilder b;
+        flash_w4nl64_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        ctx.max_spec = 3;
+        ctx.draft_coupling = 0;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "mtp_couple_propose"), 0);
+        CHECK_EQ(count_op(b, "row_topk"), 0);
+        CHECK_EQ(count_op(b, "row_topk_merge"), 0);
+        CHECK(find_b(b, "mtp.mtp_couple_draws") == nullptr);
+        CHECK(find_b(b, "mtp.mtp_couple_state") == nullptr);
+        CHECK(find_b(b, "mtp.didx") == nullptr);
+        CHECK_EQ(b.drafter.proposal, (rad_buf)0);
+    }
+
+    /* TP=1 coupled MTP: row_topk (f32, R=8, no merge), mtp_couple_propose x max_spec, persistent planes. */
+    {
+        RadBuilder b;
+        flash_w4nl64_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 1);
+        ctx.max_spec = 3;
+        ctx.draft_coupling = 1;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const bailing_hybrid::Model& m = bailing_hybrid::g_model[0];
+        CHECK(m.mtp.coupled);
+        CHECK_EQ(count_op(b, "row_topk"), 1);
+        CHECK_EQ(count_op(b, "all_gather"), 0);
+        CHECK_EQ(count_op(b, "row_topk_merge"), 0);
+        CHECK_EQ(count_op(b, "mtp_couple_propose"), 3);
+        const RecOp* topk = find_op(b, "row_topk");
+        REQUIRE(topk != nullptr);
+        CHECK_EQ(pstr(topk, "dtype"), std::string("f32"));
+        CHECK_EQ(param(topk, "R")->ival, 8);
+        for (int i = 0; i < 3; ++i) {
+            const RecOp* cp = find_op(b, "mtp_couple_propose", i);
+            REQUIRE(cp != nullptr);
+            CHECK_EQ(param(cp, "n_vocab")->ival, m.g.n_vocab_all);
+            CHECK_EQ(param(cp, "round")->ival, i + 1);
+            CHECK_EQ(param(cp, "max_rounds")->ival, 3);
+        }
+        const RecBuf* didx = find_b(b, "mtp.didx");
+        const RecBuf* draws = find_b(b, "mtp.mtp_couple_draws");
+        const RecBuf* state = find_b(b, "mtp.mtp_couple_state");
+        REQUIRE(didx && draws && state);
+        CHECK_EQ(didx->d.kind, (int)RAD_BUF_PERSIST);
+        CHECK_EQ(draws->d.kind, (int)RAD_BUF_PERSIST);
+        CHECK_EQ(state->d.kind, (int)RAD_BUF_PERSIST);
+        CHECK_EQ(b.drafter.proposal, m.mtp.didx);
+        CHECK_EQ(b.drafter.proposal_pitch, 8);
+    }
+
+    /* TP=2 coupled MTP at max_spec=3 and max_spec=7 (covers --draft-suffix on), plus shape_probe parity. */
+    for (int max_spec : { 3, 7 }) {
+        RadBuilder b;
+        flash_w4nl64_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        ctx.max_spec = max_spec;
+        ctx.draft_coupling = 1;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const bailing_hybrid::Model& m = bailing_hybrid::g_model[0];
+        CHECK_EQ(count_op(b, "row_topk"), 1);
+        CHECK_EQ(count_op(b, "row_topk_merge"), 1);
+        CHECK_EQ(count_op(b, "mtp_couple_propose"), max_spec);
+        const RecOp* topk = find_op(b, "row_topk");
+        const RecOp* merge = find_op(b, "row_topk_merge");
+        REQUIRE(topk && merge);
+        CHECK(param(topk, "vocab_off") != nullptr);
+        CHECK_EQ(pstr(merge, "dtype"), std::string("f32"));
+        bool found_ag16 = false;
+        for (const RecOp& o : b.ops)
+            if (o.op == "all_gather" && param(&o, "row") && param(&o, "row")->ival == 16)
+                found_ag16 = true;
+        CHECK(found_ag16);
+        CHECK_EQ(b.drafter.proposal, m.mtp.didx);
+        CHECK_EQ(b.drafter.proposal_pitch, 8);
+
+        /* shape_probe buffer-list parity for TP=2 coupled MTP. */
+        RadBuilder pb;
+        flash_w4nl64_encs(&pb);
+        RadBuildCtx pctx = ctx;
+        pctx.max_tok = 32;
+        pctx.shape_probe = 1;
+        REQUIRE_EQ(bailing_hybrid::declare(&pb, mk.meta(), &pctx), RAD_OK);
+        REQUIRE_EQ(pb.bufs.size(), b.bufs.size());
+        for (size_t i = 0; i < b.bufs.size(); ++i) CHECK_EQ(pb.bufs[i].name, b.bufs[i].name);
+
+        if (max_spec == 3) {
+            for (int rk = 0; rk < 2; ++rk) {
+                RadBuilder br;
+                flash_w4nl64_encs(&br);
+                RadBuildCtx rctx = ling_ctx(rk, 2);
+                rctx.max_spec = 3;
+                rctx.draft_coupling = 1;
+                REQUIRE_EQ(bailing_hybrid::declare(&br, mk.meta(), &rctx), RAD_OK);
+                std::vector<int32_t> sids = { 0 };
+                std::vector<int32_t> out_ids = { 0 };
+                std::vector<int32_t> d_out_ids = { 0 };
+                auto trunk = kit(br, {}, { 4 }, 0);
+                auto hist = kit(br, {}, { 4 }, 0);
+                hist->b.draft_pass = -1;
+                hist->b.n_out = 1;
+                hist->b.out_ids = out_ids.data();
+                hist->b.n_draft_out = 1;
+                hist->b.draft_out_ids = d_out_ids.data();
+                hist->b.seq_ids = sids.data();
+                auto dr2 = kit(br, { 1 }, {}, 4);
+                dr2->b.draft_pass = 2;
+                dr2->b.seq_ids = sids.data();
+                auto dr3 = kit(br, { 1 }, {}, 5);
+                dr3->b.draft_pass = 3;
+                dr3->b.seq_ids = sids.data();
+                auto v = run_passes(br, bailing_hybrid::step,
+                                    { trunk.get(), hist.get(), dr2.get(), dr3.get() }, rk, 2);
+                CHECK_PASSES(br, v);
+            }
+        }
+    }
+
+    /* Negative guards: depth > RAD_MTP_COUPLE_MAX_ROUNDS and missing mtp_couple_propose. */
+    {
+        RadBuilder b;
+        flash_w4nl64_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        ctx.max_spec = RAD_MTP_COUPLE_MAX_ROUNDS + 1;
+        ctx.draft_coupling = 1;
+        CHECK_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+    {
+        RadBuilder b;
+        flash_w4nl64_encs(&b);
+        b.undeclared.insert("mtp_couple_propose");
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        ctx.max_spec = 3;
+        ctx.draft_coupling = 1;
+        CHECK_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+}
+
 RAD_TEST_MAIN()

@@ -25,6 +25,7 @@
 #define RAD_BLOCK_GLM_MTP_H
 #include "rad_glm_tp.h"
 #include "rad_block_vit.h"
+#include "rad_draft_head.h"
 #include "rad_linear.h"
 #include <cstdlib>
 #include <cstring>
@@ -38,6 +39,7 @@ struct GlmMtp {
         rad_weight token = 0, head = 0;
     };
     static constexpr int kDepth = 3;   /* --num-speculative-tokens auto */
+    static constexpr int kCoupleTopR = 8;
     int64_t     width = 4096;
     const char* prefix = "model.language_model.layers.45";
     int         layer = 45;
@@ -47,12 +49,16 @@ struct GlmMtp {
     Wire w{};
     bool eh_shard = false;
     bool persist_hidden = true;   /* set false when arena_step() cannot change between trunk and MTP */
+    bool coupled = false;
     rad_buf x = 0, hidden = 0, embedding = 0, concat = 0;
+    rad_buf didx = 0, dval = 0, dpair = 0, dgath = 0, couple_draws = 0, couple_state = 0;
     rad_weight en = 0, hn = 0, eh = 0, norm = 0;
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0,
            op_eh_ar = 0;
     rad_op op_residual = 0, op_select = 0, op_back = 0;
     rad_op op_add = 0, op_head_arn = 0, op_norm = 0, op_head = 0;
+    DraftTopK topk{};
+    rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     MediaRows mrows{};
 
     /* The buffers, the weights, and the ops up to the layer's input. `media`: the encoder's rows
@@ -170,11 +176,51 @@ struct GlmMtp {
                             RAD_WEIGHTS(w.head)),
                      { hidden }, { w.logits });
         if (!op_norm || !op_head) return RAD_E_INVAL;
+        if (coupled) {
+            if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
+                std::fprintf(stderr, "radiance: GlmMtp coupled drafting requires draft depth in 1..%d\n",
+                             RAD_MTP_COUPLE_MAX_ROUNDS);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (!rad_op_declared(b, "mtp_couple_propose") || !rad_op_declared(b, "row_topk") ||
+                (g.world > 1 && !rad_op_declared(b, "row_topk_merge"))) {
+                std::fprintf(stderr, "radiance: load the spechub and generic kernels for GlmMtp draft coupling\n");
+                return RAD_E_UNSUPPORTED;
+            }
+            didx = decl_b(b, nm.f("didx"), RAD_I32, { g.max_seqs, kCoupleTopR }, RAD_BUF_PERSIST);
+            dval = decl_b(b, nm.f("dval"), RAD_F32, { g.max_seqs, kCoupleTopR });
+            if (g.world > 1) {
+                dpair = decl_b(b, nm.f("dpair"), RAD_F32, { g.max_seqs, kCoupleTopR, 2 });
+                dgath = decl_b(b, nm.f("dgath"), RAD_F32, { g.max_seqs, (int64_t)g.world * kCoupleTopR, 2 });
+            }
+            couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                  { g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
+            couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                  { g.max_spec, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS }, RAD_BUF_PERSIST);
+            if (!didx || !dval || (g.world > 1 && (!dpair || !dgath)) || !couple_draws || !couple_state)
+                return RAD_E_INVAL;
+            RAD_ARCH_TRY(topk.declare_merge(b, g, g.max_seqs, g.n_vocab, kCoupleTopR,
+                                            "f32", "f32", g.world > 1,
+                                            w.logits, didx, dval, dpair, dgath));
+            for (int rd = 1; rd <= g.max_spec; ++rd) {
+                op_couple[rd - 1] = rw(b, RAD_OP(b, "mtp_couple_propose",
+                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("n_vocab", g.n_vocab_all),
+                               RAD_INT("round", rd), RAD_INT("max_rounds", g.max_spec)),
+                    RAD_NOWEIGHTS),
+                    { didx, dval, couple_draws }, { didx, couple_state });
+                if (!op_couple[rd - 1]) return RAD_E_INVAL;
+            }
+            if (rad_op_reads(b, op_couple[g.max_spec - 1], &hidden, 1) < 0) return RAD_E_INVAL;
+        }
         RadDrafterDecl dd{};
         dd.name = "mtp";
         dd.kind = RAD_DRAFT_SERIAL;
         dd.depth = g.max_spec;
         dd.mask_token = -1;
+        if (coupled) {
+            dd.proposal = didx;
+            dd.proposal_pitch = kCoupleTopR;
+        }
         return rad_declare_drafter(b, &dd);
     }
 
@@ -225,6 +271,25 @@ struct GlmMtp {
             RAD_ISSUE_N(c, op_norm, L, brows(x, L), RAD_W(norm), brows(hidden, L));
         }
         RAD_ISSUE_N(c, op_head, L, brows(hidden, L), RAD_W(w.head), brows(w.logits, L));
+        if (coupled) {
+            const int r = batch->draft_pass;
+            const int rd = r < 0 ? 1 : r;
+            if (r == 0 || rd < 1 || rd > g.max_spec) {
+                rad_step_fail(c, "GlmMtp coupled round outside the declared draft depth");
+                return;
+            }
+            if (L > g.max_seqs) {
+                rad_step_fail(c, "GlmMtp coupled pass rows exceed max_seqs");
+                return;
+            }
+            if (L > 0) {
+                topk.step_topk(c, L, w.logits, didx, dval, dpair);
+                topk.step_merge(c, L, dpair, dgath, didx, dval);
+                RAD_ISSUE_N(c, op_couple[rd - 1], L, brows(didx, L), brows(dval, L),
+                            praw(batch->seq_ids, RAD_I32, batch->n_seq),
+                            brows(couple_draws, L), RAD_B(couple_state));
+            }
+        }
     }
 
 private:

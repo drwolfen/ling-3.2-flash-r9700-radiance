@@ -1049,9 +1049,9 @@ TEST(static_first_work_split_covers_every_item_exactly_once) {
         }
     }
     CHECK_EQ(ct_prefill_max(), 256);
-    CHECK_EQ(kCtMaxRows, 2048);
+    CHECK_EQ(kCtMaxRows, 4096);
     CHECK_EQ(kCtMaxSlots, 2048);
-    CHECK_EQ(kCtMaxPostSlots, 16384);
+    CHECK_EQ(kCtMaxPostSlots, 32768);
     CHECK_EQ(kCtMaxJobs, 512);
     CHECK_EQ(kCtMaxPools, 16);
 }
@@ -1852,6 +1852,49 @@ TEST(ct_select_host_experts_gpu_share_and_prefill_overflow_guards) {
         CHECK_EQ(host[256], 0);
         CHECK_EQ(host[257], 0);
     }
+}
+
+TEST(pool_handles_rows_above_2048_up_to_4096) {
+    if (!have_vnni()) SKIP("the host has no supported CPU-tail ISA");
+    const int64_t E = 256;
+    const int rows = 3500;
+    const int top_k = 8;
+    std::vector<Expert> ex;
+    ex.push_back(make_expert(128, E));
+    Pool p(2);
+    const int layer = 4;
+    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = p.x.layers[(size_t)layer].wmax = 128;
+    p.start();
+
+    /* Exercise ct_select_host_experts with prefill_max_exp_rows = 16 at T=3500*8=28000 slots. */
+    {
+        std::vector<int32_t> cnt(256, 2);
+        cnt[10] = 32; /* exceeds 16 -> kept on GPU */
+        std::vector<int32_t> host(256, 1);
+        int slots = 0;
+        const int nj = ct_select_host_experts(cnt.data(), 256, 512, 0, 5, 16, host.data(), &slots);
+        CHECK_EQ(nj, 255);
+        CHECK_EQ(host[10], 0);
+        CHECK_EQ(slots, 510);
+    }
+
+    Pass ps;
+    ps.rows = rows;
+    ps.top_k = top_k;
+    ps.a_group = 128;
+    ps.aq.assign((size_t)rows * E, 0);
+    ps.as.assign((size_t)rows * (E / 128), 0.0f);
+    for (int r : { 0, 2048, 2500, 3499 }) {
+        for (int64_t i = 0; i < E; ++i)
+            ps.aq[(size_t)r * E + i] = (int8_t)((int)(rnd() % 121u) - 60);
+        for (int g = 0; g < E / 128; ++g)
+            ps.as[(size_t)r * (E / 128) + g] = 0.01f * (float)(1 + (r % 7));
+    }
+    /* Slot values reference tokens >= 2048 to prove ti_tok does not clamp at old 2048 cap. */
+    ps.jobs.push_back({ 0, 0, { 0 * top_k + 1, 2048 * top_k + 3, 2500 * top_k + 5, 3499 * top_k + 7 } });
+    double rel = 1.0;
+    run_pass(p, ps, ex, layer, 1, &rel);
+    CHECK(rel < 0.02);
 }
 
 RAD_TEST_MAIN()

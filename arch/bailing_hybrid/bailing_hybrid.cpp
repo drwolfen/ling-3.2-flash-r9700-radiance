@@ -1813,6 +1813,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         mt.layer = l;
         mt.norm_src = "final_layernorm.weight";
         mt.persist_hidden = false;
+        mt.coupled = ctx->draft_coupling != 0;
         const GlmMtp::Wire tw{ m.final_hidden, m.logits, m.token, m.head };
         RAD_ARCH_TRY(mt.declare_inputs(b, g, tw, m.media));
         Layer& d = m.draft;
@@ -1840,6 +1841,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             d.moe.sh_down_first_hi = 16;
         }
         RAD_ARCH_TRY(mt.declare_head(b, m.mtp_fold_moe ? m.act.x : 0, m.mtp_fold_moe));
+        if (mt.coupled)
+            rad_note(b, "Ling-3.0 (bailing_hybrid): MTP coupled enabled (top-%d shortlist, %lld round(s))",
+                     GlmMtp::kCoupleTopR, (long long)g.max_spec);
         m.have_mtp = true;
     }
     rad_note(b,

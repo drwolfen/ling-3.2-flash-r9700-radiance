@@ -147,7 +147,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     __syncthreads();
     if (nj > 0 && !check) {
         /* Compact VRAM/GPU-retained slots leftwards in-place using chunked LDS passes of
-         * kCtMaxSlots so T up to kCtMaxPostSlots (16384) compacts safely without >8 KiB LDS. */
+         * kCtMaxSlots so T up to kCtMaxPostSlots (32768) compacts safely without >8 KiB LDS. */
         if (tid == 0) s_wbase = 0;
         __syncthreads();
         for (int base = 0; base < T; base += rad::kCtMaxSlots) {
