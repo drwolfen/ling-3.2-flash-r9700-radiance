@@ -43,12 +43,16 @@ __device__ bool ct_in_pool(uint64_t p, const rad::CtPools& pl) {
 __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
     rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
-    int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
+    int n_embd, int n_as, int top_k, int cap, int gpu_share, int gpu_share_min_host,
+    int prefill_max_exp_rows, int check, rad::CtBox* box, const uint32_t* done,
     rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax, int fmt, int swiglu_step,
     float swiglu_limit) {
     __shared__ int s_sorted[rad::kCtMaxSlots];
+    __shared__ uint32_t s_is_host[rad::kCtMaxPostSlots / 32];
     __shared__ int s_w[33];
-    __shared__ int s_ok, s_skip;
+    __shared__ int s_best_cnt[32];
+    __shared__ int s_best_id[32];
+    __shared__ int s_ok, s_skip, s_wbase;
     const int tid = threadIdx.x;
     /* Skip offloading if the tail is dead or a prior timed-out mailbox is still in flight on the
      * CPU workers; never overwrite `box` until `*done == ctl->ctr` is observed with acquire. */
@@ -60,8 +64,9 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     }
     __syncthreads();
     if (s_skip) return;
-    for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
     if (tid == 0) s_ok = map != nullptr && eoff[ne] == T;
+    const int n_words = (T + 31) >> 5;
+    for (int i = tid; i < n_words; i += blockDim.x) s_is_host[i] = 0u;
     int c0 = 0, cnt = 0, host = 0;
     uint64_t p[4] = { 0, 0, 0, 0 };
     if (tid < ne) {
@@ -80,34 +85,95 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     }
     __syncthreads();
     if (!s_ok) host = 0;
+    /* Opt-in medium-prefill heterogeneous row-split: keep cold experts with more than
+     * `prefill_max_exp_rows` rows on GPU zero-copy in parallel with CPU-TAIL. */
+    if (prefill_max_exp_rows > 0 && cnt > prefill_max_exp_rows) host = 0;
     int n_host = 0;
-    const int hpos = ct_scan(host, s_w, &n_host);
-    const int eff = host && hpos < cap && hpos < rad::kCtMaxJobs;
-    int nj = 0, nl = 0, row0 = c0, lpos = 0;
+    int hpos = ct_scan(host, s_w, &n_host);
+    /* Hybrid CPU+GPU host-expert split: when RADIANCE_CPU_TAIL_GPU_SHARE > 0 and enough host
+     * experts exist, steer the top-G highest-row-count host experts back to GPU zero-copy over
+     * PCIe so GPU HBM/PCIe run concurrently with CPU-TAIL on the remaining low-row experts. */
+    if (gpu_share > 0 && n_host >= gpu_share_min_host && n_host > 1) {
+        const int g_drop = gpu_share < (n_host - 1) ? gpu_share : (n_host - 1);
+        const int lane = tid % warpSize, wave = tid / warpSize;
+        const int nw = (blockDim.x + warpSize - 1) / warpSize;
+        for (int g = 0; g < g_drop; ++g) {
+            int my_c = (tid < ne && host) ? cnt : -1;
+            int my_i = (tid < ne && host) ? tid : kPostThreads;
+            for (int d = warpSize >> 1; d > 0; d >>= 1) {
+                const int oc = __shfl_xor(my_c, d, warpSize);
+                const int oi = __shfl_xor(my_i, d, warpSize);
+                if (oc > my_c || (oc == my_c && oi < my_i)) { my_c = oc; my_i = oi; }
+            }
+            if (lane == 0) { s_best_cnt[wave] = my_c; s_best_id[wave] = my_i; }
+            __syncthreads();
+            if (tid == 0) {
+                int bc = -1, bi = kPostThreads;
+                for (int w = 0; w < nw; ++w) {
+                    if (s_best_cnt[w] > bc || (s_best_cnt[w] == bc && s_best_id[w] < bi)) {
+                        bc = s_best_cnt[w];
+                        bi = s_best_id[w];
+                    }
+                }
+                s_best_id[0] = bi;
+            }
+            __syncthreads();
+            if (tid == s_best_id[0]) host = 0;
+            __syncthreads();
+        }
+        hpos = ct_scan(host, s_w, &n_host);
+    }
+    if (hpos >= cap || hpos >= rad::kCtMaxJobs) host = 0;
+    /* Bound offloaded tail slots to kCtMaxSlots; overflow experts remain on GPU zero-copy. */
+    int n_hslots = 0;
+    const int slot_pre = ct_scan(host ? cnt : 0, s_w, &n_hslots);
+    const int eff = host && (slot_pre + cnt <= rad::kCtMaxSlots);
+    int nj = 0, nl = 0, vt = 0, lpos = 0;
     const int j = ct_scan(eff, s_w, &nj);
-    if (check) {
-        /* Nothing moves: the jobs name the rows where the card writes them too. */
-        lpos = ct_scan(eff ? cnt : 0, s_w, &nl);
-    } else {
-        int vt = 0, ht = 0;
-        const int vpre = ct_scan(eff ? 0 : cnt, s_w, &vt);
-        lpos = ct_scan(eff ? cnt : 0, s_w, &ht);
-        nl = ht;
-        if (nj > 0) {
-            if (tid < ne) eoff[tid] = vpre;
-            if (tid == 0) eoff[ne] = vt;
-            if (cnt > 0 && !eff)
-                for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_sorted[c0 + i];
-            row0 = vt + lpos;
+    const int vpre = ct_scan(eff ? 0 : cnt, s_w, &vt);
+    lpos = ct_scan(eff ? cnt : 0, s_w, &nl);
+    if (nj > 0 && eff) {
+        /* Decouple compact tail index (`lpos` in [0, nl) for box->slot, plane, gbuf, q_q*) from
+         * the `edn` row (`dst_row0` in [0, T), stored in ctl->list for ct_merge_k/fallback). */
+        const int dst_row0 = check ? c0 : (vt + lpos);
+        box->jobs[j] = { p[0], p[1], p[2], p[3], tid & 1, lpos, cnt, 0 };
+        for (int i = 0; i < cnt; ++i) {
+            const int sl = sorted[c0 + i];
+            box->slot[lpos + i] = sl;
+            ctl->list[lpos + i] = dst_row0 + i;
+            if (!check) atomicOr(&s_is_host[(c0 + i) >> 5], 1u << ((c0 + i) & 31));
         }
     }
-    if (eff) {
-        box->jobs[j] = { p[0], p[1], p[2], p[3], tid & 1, row0, cnt, 0 };
-        for (int i = 0; i < cnt; ++i) {
-            if (!check) sorted[row0 + i] = s_sorted[c0 + i];
-            box->slot[row0 + i] = s_sorted[c0 + i];
-            ctl->list[lpos + i] = row0 + i;
+    __syncthreads();
+    if (nj > 0 && !check) {
+        /* Compact VRAM/GPU-retained slots leftwards in-place using chunked LDS passes of
+         * kCtMaxSlots so T up to kCtMaxPostSlots (32768) compacts safely without >8 KiB LDS. */
+        if (tid == 0) s_wbase = 0;
+        __syncthreads();
+        for (int base = 0; base < T; base += rad::kCtMaxSlots) {
+            const int clen = (T - base < rad::kCtMaxSlots) ? (T - base) : rad::kCtMaxSlots;
+            for (int i = tid; i < clen; i += blockDim.x)
+                s_sorted[i] = sorted[base + i];
+            __syncthreads();
+            int wbase = s_wbase;
+            for (int off = 0; off < clen; off += blockDim.x) {
+                const int idx = off + tid;
+                const int in_b = idx < clen;
+                const int gidx = base + idx;
+                const int keep = in_b && !((s_is_host[gidx >> 5] >> (gidx & 31)) & 1u);
+                int n_keep = 0;
+                const int kpos = ct_scan(keep, s_w, &n_keep);
+                if (keep) sorted[wbase + kpos] = s_sorted[idx];
+                wbase += n_keep;
+            }
+            __syncthreads();
+            if (tid == 0) s_wbase = wbase;
+            __syncthreads();
         }
+        if (tid < ne) eoff[tid] = vpre;
+        if (tid == 0) eoff[ne] = vt;
+        if (eff)
+            for (int i = 0; i < cnt; ++i) sorted[vt + lpos + i] = box->slot[lpos + i];
     }
     if (tid == 0) ctl->n_list = nj > 0 ? nl : 0;
     if (nj > 0) {
@@ -186,7 +252,8 @@ constexpr int kFbMaxRows = 16;
  * (freeing 40 KiB of static LDS), and tiles rows by kFbMaxRows (so LDS stays 12.4 KiB even when
  * kCtMaxRows is raised) and inner dot loops by 4 (zero VGPR spills, zero scratch). */
 __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, float* fb,
-                                uint16_t* edn, int n_embd, unsigned char* lds) {
+                                uint16_t* edn, int n_embd, unsigned char* lds,
+                                const int32_t* list) {
     constexpr int kFbNbE = rad::kCtFbEmbd / 128;
     constexpr int kFbNbF = rad::kCtFbFf / 128;
     constexpr int kRowTile = 4;
@@ -346,7 +413,7 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
                                 acc[r] += (float)id0[r] * (qs_r * ws0) + (float)id1[r] * (qs_r * ws1);
                             }
                     }
-                    for (int r = 0; r < rcnt; ++r) edn[(size_t)(row0 + r0 + r) * n_embd + o] = ct_f2bf(acc[r]);
+                    for (int r = 0; r < rcnt; ++r) edn[(size_t)list[row0 + r0 + r] * n_embd + o] = ct_f2bf(acc[r]);
                 }
             }
         } else {
@@ -369,7 +436,7 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
                         for (int r = 0; r < kRowTile; ++r)
                             if (r < rcnt) acc[r] += (float)id[r] * (s_qs[(r0 + r) * kFbNbF + b] * ws);
                     }
-                    for (int r = 0; r < rcnt; ++r) edn[(size_t)(row0 + r0 + r) * n_embd + o] = ct_f2bf(acc[r]);
+                    for (int r = 0; r < rcnt; ++r) edn[(size_t)list[row0 + r0 + r] * n_embd + o] = ct_f2bf(acc[r]);
                 }
             }
         }
@@ -439,14 +506,14 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
         const int nj = box->n_jobs;
         for (int j = blockIdx.x; j < nj; j += gridDim.x) {
             const rad::CtJob jb = box->jobs[j];
-            ct_fallback_job(box, jb, fb, edn, n_embd, s_lds);
+            ct_fallback_job(box, jb, fb, edn, n_embd, s_lds, ctl->list);
         }
         return;
     }
     if (!check) {
         for (int r = blockIdx.x; r < n; r += gridDim.x) {
             const int row = ctl->list[r];
-            const uint64_t* src = (const uint64_t*)(plane + (size_t)row * n_embd);
+            const uint64_t* src = (const uint64_t*)(plane + (size_t)r * n_embd);
             uint64_t* dst = (uint64_t*)(edn + (size_t)row * n_embd);
             for (int w = threadIdx.x; w < w64; w += blockDim.x)
                 dst[w] = __hip_atomic_load(src + w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -457,7 +524,7 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     double d2 = 0, r2 = 0, mx = 0;
     for (int r = 0; r < n; ++r) {
         const int row = ctl->list[r];
-        const uint16_t* src = plane + (size_t)row * n_embd;
+        const uint16_t* src = plane + (size_t)r * n_embd;
         const uint16_t* ref = edn + (size_t)row * n_embd;
         for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
             const uint16_t a = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -506,15 +573,17 @@ extern "C" int rad_ct_wall_clock_khz(int device) {
 
 extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne, void* const* map,
                                   rad::CtPools pools, const int8_t* aq, const float* as, int rows,
-                                  int n_embd, int n_as, int top_k, int cap, int check,
+                                  int n_embd, int n_as, int top_k, int cap, int gpu_share,
+                                  int gpu_share_min_host, int prefill_max_exp_rows, int check,
                                   rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
                                   int wq0, int wq1, int wmax, int fmt, int swiglu_step,
                                   float swiglu_limit, void* stream) {
-    if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
+    if (ne > kPostThreads || T > rad::kCtMaxPostSlots || rows > rad::kCtMaxRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
     hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,
-                       ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, done, ctl,
+                       ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, gpu_share,
+                       gpu_share_min_host, prefill_max_exp_rows, check, box, done, ctl,
                        layer, wq0, wq1, wmax, fmt, swiglu_step, swiglu_limit);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }

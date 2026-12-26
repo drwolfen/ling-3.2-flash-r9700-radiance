@@ -11,33 +11,42 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace rad {
 
-/* 64-byte-aligned scratch buffer for AVX-512 loads/stores without cacheline splits. */
+/* 64-byte-aligned scratch buffer for AVX-512 loads/stores without cacheline splits.
+ * Supports lazy mmap + raw SYS_mbind NUMA placement (zero libnuma dependency) so bring-up
+ * never first-touches Rank 1's scratch buffers on NUMA node 0. */
 template <class T>
 class CtAlignedBuf {
 public:
     CtAlignedBuf() = default;
-    ~CtAlignedBuf() { std::free(ptr_); }
+    ~CtAlignedBuf() { release(); }
     CtAlignedBuf(const CtAlignedBuf&) = delete;
     CtAlignedBuf& operator=(const CtAlignedBuf&) = delete;
-    CtAlignedBuf(CtAlignedBuf&& o) noexcept : ptr_(o.ptr_), len_(o.len_) { o.ptr_ = nullptr; o.len_ = 0; }
+    CtAlignedBuf(CtAlignedBuf&& o) noexcept
+        : ptr_(o.ptr_), len_(o.len_), cap_(o.cap_), mmap_bytes_(o.mmap_bytes_) {
+        o.ptr_ = nullptr; o.len_ = 0; o.cap_ = 0; o.mmap_bytes_ = 0;
+    }
     CtAlignedBuf& operator=(CtAlignedBuf&& o) noexcept {
         if (this != &o) {
-            std::free(ptr_);
+            release();
             ptr_ = o.ptr_;
             len_ = o.len_;
-            o.ptr_ = nullptr;
-            o.len_ = 0;
+            cap_ = o.cap_;
+            mmap_bytes_ = o.mmap_bytes_;
+            o.ptr_ = nullptr; o.len_ = 0; o.cap_ = 0; o.mmap_bytes_ = 0;
         }
         return *this;
     }
     void assign(size_t n, T val = T{}) {
         if (n > cap_) {
-            std::free(ptr_);
-            ptr_ = nullptr;
-            cap_ = 0;
+            release();
             if (n > 0) {
                 const size_t bytes = ((n * sizeof(T) + 63u) & ~size_t(63u));
                 ptr_ = static_cast<T*>(std::aligned_alloc(64u, bytes));
@@ -47,10 +56,58 @@ public:
         }
         len_ = n;
         if (val == T{}) {
-            if (len_ > 0) std::memset(ptr_, 0, len_ * sizeof(T));
+            zero();
         } else {
             for (size_t i = 0; i < len_; ++i) ptr_[i] = val;
         }
+    }
+    /* Allocate without touching/zeroing any pages; on Linux uses MAP_PRIVATE|MAP_ANONYMOUS
+     * and optionally binds the virtual range to `numa_node` via SYS_mbind (MPOL_BIND, falling
+     * back to MPOL_PREFERRED). Call zero() inside the pinned worker thread to first-touch. */
+    void alloc_numa(size_t n, int numa_node = -1) {
+        release();
+        if (n == 0) return;
+#ifdef __linux__
+        const size_t raw_bytes = n * sizeof(T);
+        const size_t page_bytes = (raw_bytes + 4095u) & ~size_t(4095u);
+        void* p = ::mmap(nullptr, page_bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) std::abort();
+        ptr_ = static_cast<T*>(p);
+        mmap_bytes_ = page_bytes;
+        len_ = n;
+        cap_ = n;
+#ifdef SYS_mbind
+        if (numa_node >= 0 && numa_node < 1024) {
+            constexpr int kMaxNodes = 1024;
+            constexpr int kBits = 8 * (int)sizeof(unsigned long);
+            constexpr int kMpolPreferred = 1;
+            constexpr int kMpolBind = 2;
+            constexpr int kMpolStaticNodes = 1 << 15;
+            unsigned long mask[kMaxNodes / kBits] = {};
+            mask[numa_node / kBits] |= 1ul << (numa_node % kBits);
+            if (::syscall(SYS_mbind, ptr_, (unsigned long)page_bytes,
+                          kMpolBind | kMpolStaticNodes, mask,
+                          (unsigned long)kMaxNodes + 1, 0u) != 0) {
+                (void)::syscall(SYS_mbind, ptr_, (unsigned long)page_bytes,
+                                kMpolPreferred | kMpolStaticNodes, mask,
+                                (unsigned long)kMaxNodes + 1, 0u);
+            }
+        }
+#else
+        (void)numa_node;
+#endif
+#else
+        (void)numa_node;
+        const size_t bytes = ((n * sizeof(T) + 63u) & ~size_t(63u));
+        ptr_ = static_cast<T*>(std::aligned_alloc(64u, bytes));
+        if (!ptr_) std::abort();
+        len_ = n;
+        cap_ = n;
+#endif
+    }
+    void zero() noexcept {
+        if (len_ > 0 && ptr_) std::memset(ptr_, 0, len_ * sizeof(T));
     }
     T* data() noexcept { return ptr_; }
     const T* data() const noexcept { return ptr_; }
@@ -59,9 +116,24 @@ public:
     const T& operator[](size_t i) const noexcept { return ptr_[i]; }
 
 private:
+    void release() noexcept {
+        if (ptr_) {
+#ifdef __linux__
+            if (mmap_bytes_ > 0) ::munmap(ptr_, mmap_bytes_);
+            else std::free(ptr_);
+#else
+            std::free(ptr_);
+#endif
+        }
+        ptr_ = nullptr;
+        len_ = 0;
+        cap_ = 0;
+        mmap_bytes_ = 0;
+    }
     T*     ptr_ = nullptr;
     size_t len_ = 0;
     size_t cap_ = 0;
+    size_t mmap_bytes_ = 0;
 };
 
 constexpr size_t kCtQScStride = 16; /* 16 floats = 64 B per row (>= kCtMaxFf / 128 = 8) */
@@ -88,9 +160,15 @@ struct CtState {
     int      rank = 0;
     int      nthr = 0;
     int      cap = kCtMaxJobs;
+    int      gpu_share = 0;            /* RADIANCE_CPU_TAIL_GPU_SHARE (0..4) */
+    int      gpu_share_min_host = 5;   /* RADIANCE_CPU_TAIL_GPU_SHARE_MIN_HOST (>= 1) */
+    int      prefill_max_exp_rows = 0; /* RADIANCE_CPU_TAIL_PREFILL_MAX_EXPERT_ROWS (>= 0) */
     int      check = 0;
     int      fuse_ab_mode = -1;        /* RADIANCE_CPU_TAIL_FUSE_AB (-1 auto, 0 off, 1 on) */
     bool     fuse_ab_now = false;      /* per-layer resolved fused Phase A+B flag */
+    bool     par_prep = false;         /* parallelize activation prep across workers when rows > 8 */
+    bool     defer_scratch_zero = false; /* first-touch CtAlignedBufs in pinned worker 0 */
+    std::atomic<bool> scratch_ready{ false };
     CtPools  pools{};
     /* Pinned host memory (same address on the card). */
     CtBox*    box = nullptr;
@@ -246,11 +324,15 @@ inline CtWorkSplit ct_work_split(int64_t N, int n_thr, int id) {
     return w;
 }
 
-/* Host test hooks for AVX-512BW 2-weight-row kernel, fast expf, and fused Phase B block. */
+/* Host test hooks for AVX-512BW 2-weight-row kernel, 1-weight-row many-rows kernel, fast expf,
+ * and fused Phase B block. */
 bool ct_dot_2w_w4nl64_test(const uint8_t* w0, int64_t w_stride, const uint8_t* ws0,
                            int64_t s_stride, int nb, const int8_t* const* aq_lo,
                            const int8_t* const* aq_hi, const float* const* asc, int ash, int nr,
                            float* out, int out_stride);
+bool ct_dot_1w_w4nl64_test(const uint8_t* w, const uint8_t* ws, int nb,
+                           const int8_t* const* aq_lo, const int8_t* const* aq_hi,
+                           const float* const* asc, int ash, int nr, float* out);
 bool ct_expf_avx512f_test(const float* in, float* out, int n);
 bool ct_phase_b_block_test(int fmt, bool swiglu_step, float swiglu_lim, const float* gt_in,
                            const float* up_in, int8_t* q_out, int8_t* q_lo_out, int8_t* q_hi_out,

@@ -427,6 +427,7 @@ pub struct SuffixIndex {
     filled: i64,
     k: i32,
     gate: SuffixGate,
+    digits: Option<DigitVocabTable>,
 }
 
 impl SuffixIndex {
@@ -548,7 +549,13 @@ impl SuffixIndex {
         );
         if n <= 0 {
             if sam_progression_enabled() {
-                return propose_stride1_progression(seq, None, min_match, max_rows, out);
+                return propose_stride1_progression(
+                    seq,
+                    self.digits.as_ref(),
+                    min_match,
+                    max_rows,
+                    out,
+                );
             }
             return r;
         }
@@ -737,6 +744,23 @@ pub unsafe extern "C" fn rad_rust_suffix_gate_burst_max(s: *const SuffixIndex) -
 #[no_mangle]
 pub unsafe extern "C" fn rad_rust_suffix_gate_cooling(s: *const SuffixIndex) -> bool {
     s.as_ref().is_some_and(|idx| idx.gate.cooldown > 0)
+}
+
+/// # Safety
+/// `s` and `ids` (10 elements) must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_suffix_set_digits(s: *mut SuffixIndex, ids: *const i32) {
+    if let Some(idx) = s.as_mut() {
+        if ids.is_null() {
+            idx.digits = None;
+        } else {
+            let sl = slice::from_raw_parts(ids, 10);
+            let mut arr = [0i32; 10];
+            arr.copy_from_slice(sl);
+            let d = DigitVocabTable::from_digits(arr);
+            idx.digits = if d.valid { Some(d) } else { None };
+        }
+    }
 }
 
 #[cfg(test)]

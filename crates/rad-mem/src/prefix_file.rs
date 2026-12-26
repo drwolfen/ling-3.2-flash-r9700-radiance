@@ -3,11 +3,107 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rad_core::{RAD_E_FORMAT, RAD_E_IO, RAD_E_NOTFOUND, RAD_OK};
 
 use crate::prefix::BlockHash;
+
+/// Minimum file size (bytes) considered non-empty for empty-save protection and `.bak` rotation.
+const PCACHE_NONEMPTY_MIN_BYTES: u64 = 1024;
+
+fn tmp_path_of(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+fn bak_path_of(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+fn unlink_on_load_enabled() -> bool {
+    std::env::var("RADIANCE_PCACHE_UNLINK_ON_LOAD")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn is_nonempty_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file() && m.len() > PCACHE_NONEMPTY_MIN_BYTES)
+        .unwrap_or(false)
+}
+
+fn should_skip_empty_save(
+    path: &Path,
+    n_entries: usize,
+    n_snaps: usize,
+    n_sessions: usize,
+) -> bool {
+    if n_entries > 0 || n_snaps > 0 || n_sessions > 0 {
+        return false;
+    }
+    is_nonempty_regular_file(path) || is_nonempty_regular_file(&bak_path_of(path))
+}
+
+fn copy_to_bak_tmp(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut src_f = fs::File::open(src)?;
+    let mut dst_f = open_tmp_exclusive(dst)?;
+    std::io::copy(&mut src_f, &mut dst_f)?;
+    dst_f.sync_all()
+}
+
+fn rotate_to_bak(path: &Path) {
+    if !is_nonempty_regular_file(path) {
+        return;
+    }
+    let bak_path = bak_path_of(path);
+    let bak_tmp = tmp_path_of(&bak_path);
+    let _ = fs::remove_file(&bak_tmp);
+
+    let staged = match fs::hard_link(path, &bak_tmp) {
+        Ok(()) => true,
+        Err(e) => {
+            #[cfg(unix)]
+            let use_copy = matches!(e.raw_os_error(), Some(libc::EXDEV) | Some(libc::EPERM));
+            #[cfg(not(unix))]
+            let use_copy = {
+                let _ = e;
+                true
+            };
+            if use_copy {
+                copy_to_bak_tmp(path, &bak_tmp).is_ok()
+            } else {
+                false
+            }
+        }
+    };
+    if !staged {
+        let _ = fs::remove_file(&bak_tmp);
+        eprintln!(
+            "prefix cache: warning: failed to stage backup {} from {}",
+            bak_path.display(),
+            path.display()
+        );
+        return;
+    }
+    if fs::rename(&bak_tmp, &bak_path).is_err() {
+        let _ = fs::remove_file(&bak_tmp);
+        eprintln!(
+            "prefix cache: warning: failed to rotate backup {} from {}",
+            bak_path.display(),
+            path.display()
+        );
+    }
+}
 
 /// Seed for `sum64` (`0xcbf29ce484222325ull` in `prefix_file.cpp`).
 pub const PCACHE_SUM_SEED: u64 = 0xcbf2_9ce4_8422_2325;
@@ -404,6 +500,8 @@ pub fn decode_pcache<R: Read>(
 }
 
 /// Atomically writes `pcache-v120.bin` via `<path>.tmp` with mode `0600` (`O_NOFOLLOW`) and fsync.
+/// Skips empty saves when a non-empty primary or `.bak` exists, and rotates an existing non-empty
+/// primary to `<path>.bak` before replacing it.
 pub fn write_pcache_file(
     path: &Path,
     identity: &str,
@@ -412,28 +510,20 @@ pub fn write_pcache_file(
     block_size: i64,
     file: &PcacheFile,
 ) -> Result<PcacheFileStats, i32> {
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp_path = std::path::PathBuf::from(tmp_os);
-    let _ = fs::remove_file(&tmp_path);
-
-    #[cfg(unix)]
-    let open_res = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp_path)
-    };
-    #[cfg(not(unix))]
-    let open_res = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path);
-
-    let f = open_res.map_err(|_| RAD_E_IO)?;
+    if should_skip_empty_save(
+        path,
+        file.entries.len(),
+        file.snapshots.len(),
+        file.sessions.len(),
+    ) {
+        eprintln!(
+            "prefix cache: skipping empty save to preserve existing {}",
+            path.display()
+        );
+        return Ok(PcacheFileStats::default());
+    }
+    let tmp_path = tmp_path_of(path);
+    let f = open_tmp_exclusive(&tmp_path).map_err(|_| RAD_E_IO)?;
     let res = {
         let mut bw = BufWriter::with_capacity(1 << 20, f);
         encode_pcache(&mut bw, identity, slot_bytes, ck_bytes, block_size, file)?;
@@ -450,6 +540,9 @@ pub fn write_pcache_file(
             return Err(e);
         }
     };
+    if !file.entries.is_empty() || !file.snapshots.is_empty() || !file.sessions.is_empty() {
+        rotate_to_bak(path);
+    }
     if fs::rename(&tmp_path, path).is_err() {
         let _ = fs::remove_file(&tmp_path);
         return Err(RAD_E_IO);
@@ -462,8 +555,7 @@ pub fn write_pcache_file(
     })
 }
 
-/// Reads and unlinks a `pcache-v120.bin` file once (matching `PrefixCache::load`).
-pub fn read_pcache_file(
+fn read_pcache_file_once(
     path: &Path,
     identity: &str,
     slot_bytes: i64,
@@ -491,7 +583,6 @@ pub fn read_pcache_file(
             });
         }
     };
-    let _ = fs::remove_file(path);
 
     #[cfg(unix)]
     {
@@ -501,6 +592,9 @@ pub fn read_pcache_file(
         if !meta.file_type().is_file() || meta.uid() != euid || (meta.mode() & 0o022) != 0 {
             return Err(RAD_E_FORMAT);
         }
+    }
+    if unlink_on_load_enabled() {
+        let _ = fs::remove_file(path);
     }
 
     let bytes = f.metadata().map(|m| m.len() as i64).unwrap_or(0);
@@ -516,6 +610,40 @@ pub fn read_pcache_file(
         return Err(RAD_E_FORMAT);
     }
     Ok((parsed, stats))
+}
+
+/// Reads a `pcache-v120.bin` file without unlinking it unless `RADIANCE_PCACHE_UNLINK_ON_LOAD=1`.
+/// Falls back to `<path>.bak` if the primary fails to open/validate or contains 0 entries.
+pub fn read_pcache_file(
+    path: &Path,
+    identity: &str,
+    slot_bytes: i64,
+    ck_bytes: i64,
+    block_size: i64,
+) -> Result<(PcacheFile, PcacheFileStats), i32> {
+    let primary = read_pcache_file_once(path, identity, slot_bytes, ck_bytes, block_size);
+    let need_bak = match &primary {
+        Err(_) => true,
+        Ok((_, stats)) => stats.entries == 0,
+    };
+    if need_bak {
+        let bak_path = bak_path_of(path);
+        if is_regular_file(&bak_path) {
+            if let Ok(bak) =
+                read_pcache_file_once(&bak_path, identity, slot_bytes, ck_bytes, block_size)
+            {
+                if primary.is_err() || bak.1.entries > 0 {
+                    eprintln!(
+                        "prefix cache: warning: primary {} unavailable or empty; loaded backup {}",
+                        path.display(),
+                        bak_path.display()
+                    );
+                    return Ok(bak);
+                }
+            }
+        }
+    }
+    primary
 }
 
 // ------------------------------------------------------------------ C ABI
@@ -624,9 +752,14 @@ pub unsafe extern "C" fn rad_rust_pcache_write_file(
     let path_str = std::ffi::CStr::from_ptr(path).to_string_lossy();
     let id_str = std::ffi::CStr::from_ptr(identity).to_string_lossy();
     let p = Path::new(path_str.as_ref());
-    let mut tmp_os = p.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp_path = std::path::PathBuf::from(tmp_os);
+    if should_skip_empty_save(p, n_entries, n_snaps, n_sessions) {
+        eprintln!(
+            "prefix cache: skipping empty save to preserve existing {}",
+            p.display()
+        );
+        return RAD_OK;
+    }
+    let tmp_path = tmp_path_of(p);
 
     let f = match open_tmp_exclusive(&tmp_path) {
         Ok(f) => f,
@@ -744,6 +877,9 @@ pub unsafe extern "C" fn rad_rust_pcache_write_file(
     if !out_bytes.is_null() {
         *out_bytes = bytes;
     }
+    if n_entries > 0 || n_snaps > 0 || n_sessions > 0 {
+        rotate_to_bak(p);
+    }
     if fs::rename(&tmp_path, p).is_err() {
         let _ = fs::remove_file(&tmp_path);
         return RAD_E_IO;
@@ -778,39 +914,29 @@ pub struct RadRustPcacheReadCallbacks {
     pub on_cold_reason: Option<extern "C" fn(*mut std::ffi::c_void, *const u8, usize)>,
 }
 
-/// Reads and unlinks a `pcache-v120.bin` file once, verifying ownership, permissions, identity,
-/// and `sum64` checksum while streaming payloads directly into arena buffers.
-///
-/// # Safety
-/// `path`, `identity`, and `cb` must be valid; `out_bytes` may be null.
-#[no_mangle]
-pub unsafe extern "C" fn rad_rust_pcache_read_file(
-    path: *const std::ffi::c_char,
-    identity: *const std::ffi::c_char,
+enum ReadOnceOutcome {
+    Ok {
+        bytes: i64,
+        entries: u64,
+    },
+    EmptyWithBak,
+    Err {
+        code: i32,
+        reason: &'static str,
+        committed_any: bool,
+    },
+}
+
+unsafe fn read_pcache_file_c_once(
+    p: &Path,
+    id_str: &str,
     ready: bool,
     slot_bytes: i64,
     ck_bytes: i64,
     block_size: i64,
-    cb: *const RadRustPcacheReadCallbacks,
-    out_bytes: *mut i64,
-) -> i32 {
-    if !out_bytes.is_null() {
-        *out_bytes = 0;
-    }
-    if path.is_null() || identity.is_null() || cb.is_null() {
-        return RAD_E_FORMAT;
-    }
-    let cbs = &*cb;
-    let cold = |why: &str| -> i32 {
-        if let Some(f) = cbs.on_cold_reason {
-            f(cbs.ctx, why.as_ptr(), why.len());
-        }
-        RAD_E_FORMAT
-    };
-
-    let path_str = std::ffi::CStr::from_ptr(path).to_string_lossy();
-    let p = Path::new(path_str.as_ref());
-
+    cbs: &RadRustPcacheReadCallbacks,
+    stop_on_zero_entries: bool,
+) -> ReadOnceOutcome {
     #[cfg(unix)]
     let open_res = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -825,52 +951,88 @@ pub unsafe extern "C" fn rad_rust_pcache_read_file(
     let f = match open_res {
         Ok(f) => f,
         Err(e) => {
-            return if e.kind() == std::io::ErrorKind::NotFound {
-                RAD_E_NOTFOUND
-            } else {
-                RAD_E_IO
+            return ReadOnceOutcome::Err {
+                code: if e.kind() == std::io::ErrorKind::NotFound {
+                    RAD_E_NOTFOUND
+                } else {
+                    RAD_E_IO
+                },
+                reason: "",
+                committed_any: false,
             };
         }
     };
-    let _ = fs::remove_file(p);
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let Ok(meta) = f.metadata() else {
-            return cold("not a regular file owned and writable only by this server's user");
+            return ReadOnceOutcome::Err {
+                code: RAD_E_FORMAT,
+                reason: "not a regular file owned and writable only by this server's user",
+                committed_any: false,
+            };
         };
         let euid = libc::geteuid();
         if !meta.file_type().is_file() || meta.uid() != euid || (meta.mode() & 0o022) != 0 {
-            return cold("not a regular file owned and writable only by this server's user");
+            return ReadOnceOutcome::Err {
+                code: RAD_E_FORMAT,
+                reason: "not a regular file owned and writable only by this server's user",
+                committed_any: false,
+            };
         }
+    }
+    if unlink_on_load_enabled() {
+        let _ = fs::remove_file(p);
     }
 
     if !ready || slot_bytes < 0 || ck_bytes < 0 || block_size <= 0 {
-        return cold("this server has no host tier to load it into");
+        return ReadOnceOutcome::Err {
+            code: RAD_E_FORMAT,
+            reason: "this server has no host tier to load it into",
+            committed_any: false,
+        };
     }
 
     let file_len = f.metadata().map(|m| m.len() as i64).unwrap_or(0);
-    let id_str = std::ffi::CStr::from_ptr(identity).to_string_lossy();
-    let want_id = pcache_file_id(&id_str, slot_bytes, ck_bytes, block_size);
+    let want_id = pcache_file_id(id_str, slot_bytes, ck_bytes, block_size);
     let mut hr = HashReader::new(BufReader::new(f));
 
     let mut id_len_buf = [0u8; 4];
     if hr.raw(&mut id_len_buf).is_err() {
-        return cold("written by another model, build or KV layout");
+        return ReadOnceOutcome::Err {
+            code: RAD_E_FORMAT,
+            reason: "written by another model, build or KV layout",
+            committed_any: false,
+        };
     }
     let id_len = u32::from_ne_bytes(id_len_buf) as usize;
     if id_len != want_id.len() {
-        return cold("written by another model, build or KV layout");
+        return ReadOnceOutcome::Err {
+            code: RAD_E_FORMAT,
+            reason: "written by another model, build or KV layout",
+            committed_any: false,
+        };
     }
     let mut id_buf = vec![0u8; id_len];
     if hr.raw(&mut id_buf).is_err() || id_buf != want_id.as_bytes() {
-        return cold("written by another model, build or KV layout");
+        return ReadOnceOutcome::Err {
+            code: RAD_E_FORMAT,
+            reason: "written by another model, build or KV layout",
+            committed_any: false,
+        };
     }
 
     let (Ok(n_ent), Ok(n_ck), Ok(n_rows)) = (hr.get_u64(), hr.get_u64(), hr.get_u64()) else {
-        return cold("short file");
+        return ReadOnceOutcome::Err {
+            code: RAD_E_FORMAT,
+            reason: "short file",
+            committed_any: false,
+        };
     };
+    if stop_on_zero_entries && n_ent == 0 {
+        return ReadOnceOutcome::EmptyWithBak;
+    }
 
     let mut skip = vec![0u8; slot_bytes.max(ck_bytes) as usize];
     let mut toks = vec![0i32; block_size as usize];
@@ -878,6 +1040,7 @@ pub unsafe extern "C" fn rad_rust_pcache_read_file(
     let slot_len = slot_bytes as usize;
     let ck_len = ck_bytes as usize;
 
+    let mut committed_any = false;
     let mut ok = true;
     for _ in 0..n_ent {
         let Ok(key) = hr.get_block_hash() else {
@@ -918,6 +1081,7 @@ pub unsafe extern "C" fn rad_rust_pcache_read_file(
                 toks.as_ptr(),
                 slot_id,
             );
+            committed_any = true;
         }
     }
 
@@ -945,6 +1109,7 @@ pub unsafe extern "C" fn rad_rust_pcache_read_file(
             }
             if slot_id >= 0 {
                 (cbs.snap_commit)(cbs.ctx, &prefix, session, pos, age_ns, slot_id);
+                committed_any = true;
             }
         }
     }
@@ -998,19 +1163,181 @@ pub unsafe extern "C" fn rad_rust_pcache_read_file(
                 chain.as_ptr(),
                 chain.len(),
             );
+            committed_any = true;
         }
     }
 
     let want_sum = hr.sum;
     let mut sum_buf = [0u8; 8];
     if !ok || hr.raw(&mut sum_buf).is_err() || u64::from_ne_bytes(sum_buf) != want_sum {
-        return cold("short file or bad checksum");
+        return ReadOnceOutcome::Err {
+            code: RAD_E_FORMAT,
+            reason: "short file or bad checksum",
+            committed_any,
+        };
     }
 
-    if !out_bytes.is_null() {
-        *out_bytes = file_len;
+    ReadOnceOutcome::Ok {
+        bytes: file_len,
+        entries: n_ent,
     }
-    RAD_OK
+}
+
+/// Reads a `pcache-v120.bin` file without unlinking it unless `RADIANCE_PCACHE_UNLINK_ON_LOAD=1`,
+/// verifying ownership, permissions, identity, and `sum64` checksum while streaming payloads
+/// directly into arena buffers. Transparently falls back to `<path>.bak` when the primary fails
+/// before committing any records or contains 0 entries.
+///
+/// # Safety
+/// `path`, `identity`, and `cb` must be valid; `out_bytes` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn rad_rust_pcache_read_file(
+    path: *const std::ffi::c_char,
+    identity: *const std::ffi::c_char,
+    ready: bool,
+    slot_bytes: i64,
+    ck_bytes: i64,
+    block_size: i64,
+    cb: *const RadRustPcacheReadCallbacks,
+    out_bytes: *mut i64,
+) -> i32 {
+    if !out_bytes.is_null() {
+        *out_bytes = 0;
+    }
+    if path.is_null() || identity.is_null() || cb.is_null() {
+        return RAD_E_FORMAT;
+    }
+    let cbs = &*cb;
+    let cold = |why: &str| -> i32 {
+        if let Some(f) = cbs.on_cold_reason {
+            f(cbs.ctx, why.as_ptr(), why.len());
+        }
+        RAD_E_FORMAT
+    };
+
+    let path_str = std::ffi::CStr::from_ptr(path).to_string_lossy();
+    let id_str = std::ffi::CStr::from_ptr(identity).to_string_lossy();
+    let p = Path::new(path_str.as_ref());
+    let bak_path = bak_path_of(p);
+    let has_bak = is_regular_file(&bak_path);
+
+    let outcome = read_pcache_file_c_once(
+        p,
+        id_str.as_ref(),
+        ready,
+        slot_bytes,
+        ck_bytes,
+        block_size,
+        cbs,
+        has_bak,
+    );
+    match outcome {
+        ReadOnceOutcome::Ok { bytes, .. } => {
+            if !out_bytes.is_null() {
+                *out_bytes = bytes;
+            }
+            RAD_OK
+        }
+        ReadOnceOutcome::EmptyWithBak => {
+            match read_pcache_file_c_once(
+                &bak_path,
+                id_str.as_ref(),
+                ready,
+                slot_bytes,
+                ck_bytes,
+                block_size,
+                cbs,
+                false,
+            ) {
+                ReadOnceOutcome::Ok { bytes, entries } if entries > 0 => {
+                    eprintln!(
+                        "prefix cache: warning: primary {} has 0 entries; loaded backup {}",
+                        p.display(),
+                        bak_path.display()
+                    );
+                    if !out_bytes.is_null() {
+                        *out_bytes = bytes;
+                    }
+                    RAD_OK
+                }
+                ReadOnceOutcome::Err {
+                    reason,
+                    committed_any: true,
+                    ..
+                } => cold(reason),
+                _ => match read_pcache_file_c_once(
+                    p,
+                    id_str.as_ref(),
+                    ready,
+                    slot_bytes,
+                    ck_bytes,
+                    block_size,
+                    cbs,
+                    false,
+                ) {
+                    ReadOnceOutcome::Ok { bytes, .. } => {
+                        if !out_bytes.is_null() {
+                            *out_bytes = bytes;
+                        }
+                        RAD_OK
+                    }
+                    ReadOnceOutcome::Err {
+                        code: RAD_E_FORMAT,
+                        reason,
+                        ..
+                    } => cold(reason),
+                    ReadOnceOutcome::Err { code, .. } => code,
+                    ReadOnceOutcome::EmptyWithBak => RAD_OK,
+                },
+            }
+        }
+        ReadOnceOutcome::Err {
+            code,
+            reason,
+            committed_any,
+        } => {
+            if !committed_any && has_bak {
+                match read_pcache_file_c_once(
+                    &bak_path,
+                    id_str.as_ref(),
+                    ready,
+                    slot_bytes,
+                    ck_bytes,
+                    block_size,
+                    cbs,
+                    false,
+                ) {
+                    ReadOnceOutcome::Ok { bytes, .. } => {
+                        eprintln!(
+                            "prefix cache: warning: primary {} failed ({}); loaded backup {}",
+                            p.display(),
+                            if reason.is_empty() {
+                                "open error"
+                            } else {
+                                reason
+                            },
+                            bak_path.display()
+                        );
+                        if !out_bytes.is_null() {
+                            *out_bytes = bytes;
+                        }
+                        return RAD_OK;
+                    }
+                    ReadOnceOutcome::Err {
+                        reason: bak_reason,
+                        committed_any: true,
+                        ..
+                    } => return cold(bak_reason),
+                    _ => {}
+                }
+            }
+            if code == RAD_E_FORMAT {
+                cold(reason)
+            } else {
+                code
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1121,5 +1448,411 @@ mod tests {
             .unwrap_err(),
             RAD_E_FORMAT
         );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rad-pcache-test-{}-{}-{n}",
+                std::process::id(),
+                label
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_pcache(seed: u8, slot_bytes: usize, ck_bytes: usize, block_size: usize) -> PcacheFile {
+        let toks: Vec<i32> = (0..block_size).map(|i| (seed as i32) * 100 + i as i32).collect();
+        let k0 = chain_block_hash(BlockHash::default(), &toks, &[], 0);
+        PcacheFile {
+            entries: vec![PcacheEntry {
+                key: k0,
+                age_ns: 10_000 + seed as u64,
+                depth: 0,
+                n_children: 1,
+                tokens: toks,
+                slot_bytes: vec![seed; slot_bytes],
+            }],
+            snapshots: vec![PcacheSnapshot {
+                prefix: k0,
+                session: seed as u64 + 1,
+                pos: block_size as i64,
+                age_ns: 5_000,
+                ck_bytes: vec![seed.wrapping_add(1); ck_bytes],
+            }],
+            sessions: vec![PcacheSession {
+                id: seed as u64 + 1,
+                n_tokens: block_size as i64,
+                first_seen_age_ns: 20_000,
+                last_used_age_ns: 10_000,
+                label: format!("s-{seed}").into_bytes(),
+                chain: vec![k0],
+            }],
+        }
+    }
+
+    #[derive(Default)]
+    struct TestSink {
+        entries: Vec<(BlockHash, Vec<u8>)>,
+        snaps: Vec<(BlockHash, Vec<u8>)>,
+        sessions: Vec<u64>,
+        buf: Vec<u8>,
+        slot_len: usize,
+        ck_len: usize,
+        cold_reason: String,
+    }
+
+    extern "C" fn test_entry_alloc(
+        ctx: *mut std::ffi::c_void,
+        _key: *const BlockHash,
+        slot_out: *mut i32,
+    ) -> *mut u8 {
+        let s = unsafe { &mut *ctx.cast::<TestSink>() };
+        s.buf.clear();
+        s.buf.resize(s.slot_len, 0);
+        unsafe { *slot_out = 0 };
+        s.buf.as_mut_ptr()
+    }
+    extern "C" fn test_entry_abort(_ctx: *mut std::ffi::c_void, _slot: i32) {}
+    extern "C" fn test_entry_commit(
+        ctx: *mut std::ffi::c_void,
+        key: *const BlockHash,
+        _age_ns: u64,
+        _depth: i64,
+        _n_children: u8,
+        _toks: *const i32,
+        _slot: i32,
+    ) {
+        let s = unsafe { &mut *ctx.cast::<TestSink>() };
+        let k = unsafe { *key };
+        let data = s.buf.clone();
+        s.entries.push((k, data));
+    }
+    extern "C" fn test_snap_alloc(
+        ctx: *mut std::ffi::c_void,
+        _prefix: *const BlockHash,
+        _pos: i64,
+        slot_out: *mut i32,
+    ) -> *mut u8 {
+        let s = unsafe { &mut *ctx.cast::<TestSink>() };
+        s.buf.clear();
+        s.buf.resize(s.ck_len, 0);
+        unsafe { *slot_out = 0 };
+        s.buf.as_mut_ptr()
+    }
+    extern "C" fn test_snap_abort(_ctx: *mut std::ffi::c_void, _slot: i32) {}
+    extern "C" fn test_snap_commit(
+        ctx: *mut std::ffi::c_void,
+        prefix: *const BlockHash,
+        _session: u64,
+        _pos: i64,
+        _age_ns: u64,
+        _slot: i32,
+    ) {
+        let s = unsafe { &mut *ctx.cast::<TestSink>() };
+        let p = unsafe { *prefix };
+        let data = s.buf.clone();
+        s.snaps.push((p, data));
+    }
+    extern "C" fn test_on_session(
+        ctx: *mut std::ffi::c_void,
+        sid: u64,
+        _n_tokens: i64,
+        _first: u64,
+        _last: u64,
+        _label: *const u8,
+        _label_len: usize,
+        _chain: *const BlockHash,
+        _chain_len: usize,
+    ) {
+        let s = unsafe { &mut *ctx.cast::<TestSink>() };
+        s.sessions.push(sid);
+    }
+    extern "C" fn test_cold_reason(ctx: *mut std::ffi::c_void, ptr: *const u8, len: usize) {
+        let s = unsafe { &mut *ctx.cast::<TestSink>() };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        s.cold_reason = String::from_utf8_lossy(bytes).into_owned();
+    }
+
+    fn test_callbacks(sink: &mut TestSink) -> RadRustPcacheReadCallbacks {
+        RadRustPcacheReadCallbacks {
+            ctx: (sink as *mut TestSink).cast(),
+            entry_alloc: test_entry_alloc,
+            entry_abort: test_entry_abort,
+            entry_commit: test_entry_commit,
+            snap_alloc: test_snap_alloc,
+            snap_abort: test_snap_abort,
+            snap_commit: test_snap_commit,
+            on_session: test_on_session,
+            on_cold_reason: Some(test_cold_reason),
+        }
+    }
+
+    #[test]
+    fn save_rotates_nonempty_file_to_bak() {
+        let dir = TempDir::new("rotate");
+        let p = dir.path("pcache-v120.bin");
+        let bak = bak_path_of(&p);
+        let id = "ling32-test";
+        let slot_bytes = 2048i64;
+        let ck_bytes = 64i64;
+        let block_size = 4i64;
+
+        let pf1 = make_pcache(1, slot_bytes as usize, ck_bytes as usize, block_size as usize);
+        let pf2 = make_pcache(2, slot_bytes as usize, ck_bytes as usize, block_size as usize);
+
+        let st1 = write_pcache_file(&p, id, slot_bytes, ck_bytes, block_size, &pf1).unwrap();
+        assert!(st1.bytes > PCACHE_NONEMPTY_MIN_BYTES as i64);
+        assert!(p.exists());
+        assert!(!bak.exists());
+
+        let st2 = write_pcache_file(&p, id, slot_bytes, ck_bytes, block_size, &pf2).unwrap();
+        assert!(st2.bytes > PCACHE_NONEMPTY_MIN_BYTES as i64);
+        assert!(p.exists());
+        assert!(bak.exists());
+
+        let (got_cur, _) = read_pcache_file(&p, id, slot_bytes, ck_bytes, block_size).unwrap();
+        let (got_bak, _) = read_pcache_file(&bak, id, slot_bytes, ck_bytes, block_size).unwrap();
+        assert_eq!(got_cur.entries[0].slot_bytes[0], 2);
+        assert_eq!(got_bak.entries[0].slot_bytes[0], 1);
+    }
+
+    #[test]
+    fn empty_save_preserves_existing_nonempty_file_and_bak() {
+        let dir = TempDir::new("empty-guard");
+        let p = dir.path("pcache-v120.bin");
+        let bak = bak_path_of(&p);
+        let id = "ling32-test";
+        let slot_bytes = 2048i64;
+        let ck_bytes = 64i64;
+        let block_size = 4i64;
+
+        let pf1 = make_pcache(7, slot_bytes as usize, ck_bytes as usize, block_size as usize);
+        let orig = write_pcache_file(&p, id, slot_bytes, ck_bytes, block_size, &pf1).unwrap();
+        let orig_bytes = fs::read(&p).unwrap();
+
+        // Safe API empty save does not overwrite primary.
+        let empty = PcacheFile::default();
+        let st_empty = write_pcache_file(&p, id, slot_bytes, ck_bytes, block_size, &empty).unwrap();
+        assert_eq!(st_empty, PcacheFileStats::default());
+        assert_eq!(fs::read(&p).unwrap(), orig_bytes);
+        assert!(!bak.exists());
+
+        // C ABI empty save does not overwrite primary.
+        let c_path = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        let c_id = std::ffi::CString::new(id).unwrap();
+        let mut out_bytes = -1i64;
+        let rc = unsafe {
+            rad_rust_pcache_write_file(
+                c_path.as_ptr(),
+                c_id.as_ptr(),
+                slot_bytes,
+                ck_bytes,
+                block_size,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut out_bytes,
+            )
+        };
+        assert_eq!(rc, RAD_OK);
+        assert_eq!(out_bytes, 0);
+        assert_eq!(fs::read(&p).unwrap().len() as i64, orig.bytes);
+
+        // Even if primary is removed and only .bak exists (>1024 bytes), empty save skips.
+        fs::rename(&p, &bak).unwrap();
+        let st_empty2 =
+            write_pcache_file(&p, id, slot_bytes, ck_bytes, block_size, &empty).unwrap();
+        assert_eq!(st_empty2, PcacheFileStats::default());
+        assert!(!p.exists());
+        assert_eq!(fs::read(&bak).unwrap(), orig_bytes);
+    }
+
+    #[test]
+    fn load_keeps_files_intact_by_default() {
+        let dir = TempDir::new("no-unlink");
+        let p = dir.path("pcache-v120.bin");
+        let id = "ling32-test";
+        let slot_bytes = 2048i64;
+        let ck_bytes = 64i64;
+        let block_size = 4i64;
+        let pf = make_pcache(3, slot_bytes as usize, ck_bytes as usize, block_size as usize);
+
+        write_pcache_file(&p, id, slot_bytes, ck_bytes, block_size, &pf).unwrap();
+        let (got, st) = read_pcache_file(&p, id, slot_bytes, ck_bytes, block_size).unwrap();
+        assert_eq!(st.entries, 1);
+        assert_eq!(got.entries[0].slot_bytes[0], 3);
+        assert!(p.exists(), "safe read_pcache_file must not unlink by default");
+
+        let c_path = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        let c_id = std::ffi::CString::new(id).unwrap();
+        let mut sink = TestSink {
+            slot_len: slot_bytes as usize,
+            ck_len: ck_bytes as usize,
+            ..Default::default()
+        };
+        let cbs = test_callbacks(&mut sink);
+        let mut bytes_read = 0i64;
+        let rc = unsafe {
+            rad_rust_pcache_read_file(
+                c_path.as_ptr(),
+                c_id.as_ptr(),
+                true,
+                slot_bytes,
+                ck_bytes,
+                block_size,
+                &cbs,
+                &mut bytes_read,
+            )
+        };
+        assert_eq!(rc, RAD_OK);
+        assert_eq!(sink.entries.len(), 1);
+        assert_eq!(sink.entries[0].1[0], 3);
+        assert!(bytes_read > PCACHE_NONEMPTY_MIN_BYTES as i64);
+        assert!(p.exists(), "C ABI read must not unlink by default");
+    }
+
+    #[test]
+    fn corrupt_or_truncated_primary_falls_back_to_bak() {
+        let dir = TempDir::new("corrupt-fallback");
+        let p = dir.path("pcache-v120.bin");
+        let bak = bak_path_of(&p);
+        let id = "ling32-test";
+        let slot_bytes = 2048i64;
+        let ck_bytes = 64i64;
+        let block_size = 4i64;
+
+        let pf_good = make_pcache(9, slot_bytes as usize, ck_bytes as usize, block_size as usize);
+        let pf_bad = make_pcache(5, slot_bytes as usize, ck_bytes as usize, block_size as usize);
+
+        write_pcache_file(&p, id, slot_bytes, ck_bytes, block_size, &pf_good).unwrap();
+        write_pcache_file(&p, id, slot_bytes, ck_bytes, block_size, &pf_bad).unwrap();
+        assert!(bak.exists());
+
+        // Flip a payload byte (checksum mismatch).
+        let mut raw = fs::read(&p).unwrap();
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0xff;
+        fs::write(&p, &raw).unwrap();
+
+        let (got, st) = read_pcache_file(&p, id, slot_bytes, ck_bytes, block_size).unwrap();
+        assert_eq!(st.entries, 1);
+        assert_eq!(got.entries[0].slot_bytes[0], 9);
+        assert!(p.exists());
+        assert!(bak.exists());
+
+        // Truncate primary header/body -> both safe API and C ABI fall back to .bak.
+        fs::write(&p, &raw[..12]).unwrap();
+        let (got2, _) = read_pcache_file(&p, id, slot_bytes, ck_bytes, block_size).unwrap();
+        assert_eq!(got2.entries[0].slot_bytes[0], 9);
+
+        let c_path = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        let c_id = std::ffi::CString::new(id).unwrap();
+        let mut sink = TestSink {
+            slot_len: slot_bytes as usize,
+            ck_len: ck_bytes as usize,
+            ..Default::default()
+        };
+        let cbs = test_callbacks(&mut sink);
+        let mut bytes_read = 0i64;
+        let rc = unsafe {
+            rad_rust_pcache_read_file(
+                c_path.as_ptr(),
+                c_id.as_ptr(),
+                true,
+                slot_bytes,
+                ck_bytes,
+                block_size,
+                &cbs,
+                &mut bytes_read,
+            )
+        };
+        assert_eq!(rc, RAD_OK);
+        assert_eq!(sink.entries.len(), 1);
+        assert_eq!(sink.entries[0].1[0], 9);
+        assert!(p.exists());
+        assert!(bak.exists());
+    }
+
+    #[test]
+    fn zero_entry_primary_falls_back_to_nonempty_bak() {
+        let dir = TempDir::new("zero-entry-fallback");
+        let p = dir.path("pcache-v120.bin");
+        let bak = bak_path_of(&p);
+        let id = "ling32-test";
+        let slot_bytes = 2048i64;
+        let ck_bytes = 64i64;
+        let block_size = 4i64;
+
+        let pf_good = make_pcache(11, slot_bytes as usize, ck_bytes as usize, block_size as usize);
+        write_pcache_file(&p, id, slot_bytes, ck_bytes, block_size, &pf_good).unwrap();
+        fs::rename(&p, &bak).unwrap();
+
+        // Write a valid 0-entry primary directly (bypassing empty-save guard).
+        let mut wire = Vec::new();
+        encode_pcache(
+            &mut wire,
+            id,
+            slot_bytes,
+            ck_bytes,
+            block_size,
+            &PcacheFile::default(),
+        )
+        .unwrap();
+        fs::write(&p, &wire).unwrap();
+
+        let (got, st) = read_pcache_file(&p, id, slot_bytes, ck_bytes, block_size).unwrap();
+        assert_eq!(st.entries, 1);
+        assert_eq!(got.entries[0].slot_bytes[0], 11);
+        assert!(p.exists());
+        assert!(bak.exists());
+
+        // C ABI also falls back to .bak when primary header has 0 entries.
+        let c_path = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        let c_id = std::ffi::CString::new(id).unwrap();
+        let mut sink = TestSink {
+            slot_len: slot_bytes as usize,
+            ck_len: ck_bytes as usize,
+            ..Default::default()
+        };
+        let cbs = test_callbacks(&mut sink);
+        let mut bytes_read = 0i64;
+        let rc = unsafe {
+            rad_rust_pcache_read_file(
+                c_path.as_ptr(),
+                c_id.as_ptr(),
+                true,
+                slot_bytes,
+                ck_bytes,
+                block_size,
+                &cbs,
+                &mut bytes_read,
+            )
+        };
+        assert_eq!(rc, RAD_OK);
+        assert_eq!(sink.entries.len(), 1);
+        assert_eq!(sink.entries[0].1[0], 11);
+        assert!(p.exists());
+        assert!(bak.exists());
     }
 }

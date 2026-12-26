@@ -625,9 +625,11 @@ public:
      * next request. Call only while the rank thread is parked. */
     int idle_tick(HeatEngine* heat);
     /* The swaps the heat engine proposed this step (all classes), once a step before they are
-     * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as a
-     * running mean over about kTurnMean steps. */
+     * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as running
+     * means over about kTurnMean steps. The global mean feeds legacy callers and the A/B switch;
+     * each slab class follows its own mean when the vector overload is used. */
     void swap_demand(int64_t proposed);
+    void swap_demand(const std::vector<Swap>& proposed);
     /* Re-invalidate every range written by async mover copies since the last quiet drain, so a
      * concurrent dev_page_promote() that snapshotted gen mid-copy sees the post-drain write. */
     void flush_invalidations();
@@ -930,10 +932,13 @@ private:
     std::vector<uint16_t>   copying_;
     /* balance()'s drop candidates, (heat, unit), kept between calls so a step allocates nothing. */
     std::vector<std::pair<float, int32_t>> drop_cand_;
-    /* The running mean of swaps proposed a step (swap_demand), and the steps left for which a
-     * promotion that found no free slab slot keeps every turnover slot free. */
-    float   demand_mean_ = 0.0f;
-    int64_t turn_boost_ = 0;
+    /* Running means of swaps proposed a step (swap_demand), globally and per slab class, and the
+     * steps left for which a promotion that found no free slab slot keeps every turnover slot
+     * free. */
+    float              demand_mean_ = 0.0f;
+    std::vector<float> demand_mean_by_class_;
+    bool               demand_per_class_seen_ = false;
+    int64_t            turn_boost_ = 0;
     static constexpr float   kTurnMean = 64.0f;
     static constexpr int64_t kTurnBoost = 512;
     /* The most slots a class's kept-free count falls by in one balance(): each slot given up is

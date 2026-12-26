@@ -198,6 +198,10 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     for (const MoveUnit& mu : plan.units) n_layers_ = std::max(n_layers_, mu.layer + 1);
     pools_.clear();
     pools_.resize(plan.classes.size());
+    demand_mean_ = 0.0f;
+    demand_mean_by_class_.assign(plan.classes.size(), 0.0f);
+    demand_per_class_seen_ = false;
+    turn_boost_ = 0;
 
     /* ---- how many slots each class needs, counted before anything is allocated ------------- */
     std::vector<int64_t> n_slab(plan.classes.size(), 0), n_pool(plan.classes.size(), 0);
@@ -2166,11 +2170,20 @@ int Mover::balance(HeatEngine* heat) {
         if (cfg_.turnover_adaptive) {
             /* Three steps of the mean swaps a step (a swap holds its slot about three steps,
              * RAD_PLACE_TURNOVER_SLOTS), between the floor and the configured count; all of
-             * them while a starved promotion is recent. The mean is over every class, so a
-             * class keeps a little more than its own share asks for. */
+             * them while a starved promotion is recent. Each class follows its own mean once the
+             * vector overload is used, so an idle class cannot shrink a busy class's reserve. The
+             * A/B switch selects the old global mean. */
+            static const bool per_class_demand = [] {
+                const char* e = std::getenv("RADIANCE_MOVER_DEMAND_DIV");
+                return !(e && e[0] == '0');
+            }();
+            const float dm = (per_class_demand && demand_per_class_seen_ &&
+                              c < demand_mean_by_class_.size())
+                ? demand_mean_by_class_[c]
+                : demand_mean_;
             const int64_t floor_ = std::min<int64_t>(cp.n_turn, std::max(cfg_.turnover_floor, 0));
             const int64_t want = turn_boost_ > 0 ? cp.n_turn : std::min<int64_t>(
-                cp.n_turn, std::max<int64_t>(floor_, (int64_t)std::lround(3.0f * demand_mean_)));
+                cp.n_turn, std::max<int64_t>(floor_, (int64_t)std::lround(3.0f * dm)));
             cp.turn_now = want >= cp.turn_now ? want : std::max(want, cp.turn_now - kTurnShrink);
         } else {
             cp.turn_now = cp.n_turn;
@@ -2240,6 +2253,20 @@ int Mover::balance(HeatEngine* heat) {
 void Mover::swap_demand(int64_t proposed) {
     if (!cfg_.turnover_adaptive) return;
     demand_mean_ += ((float)std::max<int64_t>(proposed, 0) - demand_mean_) / kTurnMean;
+    if (turn_boost_ > 0) --turn_boost_;
+}
+
+void Mover::swap_demand(const std::vector<Swap>& proposed) {
+    if (!cfg_.turnover_adaptive || !plan_) return;
+    demand_per_class_seen_ = true;
+    demand_mean_ += ((float)proposed.size() - demand_mean_) / kTurnMean;
+    for (float& mean : demand_mean_by_class_) mean -= mean / kTurnMean;
+    for (const Swap& s : proposed) {
+        if (s.promote < 0 || (size_t)s.promote >= plan_->units.size()) continue;
+        const int c = plan_->units[(size_t)s.promote].slab_class;
+        if (c >= 0 && (size_t)c < demand_mean_by_class_.size())
+            demand_mean_by_class_[(size_t)c] += 1.0f / kTurnMean;
+    }
     if (turn_boost_ > 0) --turn_boost_;
 }
 

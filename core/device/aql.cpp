@@ -2030,6 +2030,7 @@ void set_profiling_enabled(bool on) {
 }
 
 static void set_next_fence(uint8_t f) { t_next_fence = f; }
+thread_local int t_pinned_numa_override = -1;
 
 }  // namespace aql
 
@@ -4917,6 +4918,8 @@ int pinned_host_numa_node_for(int64_t bytes) {
         return 0;
     }();
     const int n_nodes = online_numa_nodes();
+    if (t_pinned_numa_override >= 0 && t_pinned_numa_override < n_nodes)
+        return t_pinned_numa_override;
     if (dual_mode && n_nodes >= 2 && bytes >= ((int64_t)1 << 30)) {
         int dev = 0;
         if (hipGetDevice(&dev) == hipSuccess && dev >= 0) {
@@ -5011,23 +5014,32 @@ void prefault(char* p, int64_t len, int numa_node = -1) {
         const char* e = std::getenv("RADIANCE_PLE_NUMA_THP");
         return !e || std::strcmp(e, "0") != 0;
     }();
-    const int n_threads = (opt && len >= ((int64_t)256 << 20))
-        ? std::min(44, std::max(4, (int)std::thread::hardware_concurrency()))
-        : 4;
+    const int hw = std::max(4, (int)std::thread::hardware_concurrency());
+    const int max_t = opt ? std::min(16, std::max(4, hw / std::max(1, online_numa_nodes()) / 2)) : 4;
+    const int n_threads = (opt && len >= ((int64_t)256 << 20)) ? max_t : 4;
     const int64_t per = align_up((len + n_threads - 1) / n_threads, (int64_t)RAD_ALIGN_POOL);
-    auto touch = [p, len, numa_node](int64_t lo, int64_t hi) {
+    /* Spawn every worker before any enters MADV_POPULATE_WRITE: pthread_create calls mmap/mprotect
+     * (down_write(&mm->mmap_lock)), which otherwise convoys behind MADV_POPULATE_WRITE's read lock
+     * during THP direct compaction. Chunking at 64 MiB also bounds mmap_lock hold duration. */
+    std::atomic<bool> go{false};
+    auto touch = [p, len, numa_node, &go](int64_t lo, int64_t hi) {
         if (numa_node >= 0) pin_thread_to_numa(numa_node);
+        while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
         const int64_t end = std::min(hi, len);
         if (lo >= end) return;
+        constexpr int64_t kChunk = (int64_t)64 << 20;
+        for (int64_t cur = lo; cur < end; cur += kChunk) {
+            const int64_t seg = std::min(kChunk, end - cur);
 #ifdef MADV_POPULATE_WRITE
-        if (opt && ::madvise(p + lo, (size_t)(end - lo), MADV_POPULATE_WRITE) == 0) return;
+            if (opt && ::madvise(p + cur, (size_t)seg, MADV_POPULATE_WRITE) == 0) continue;
 #endif
-        for (int64_t o = lo; o < end; o += 4096) ((volatile char*)p)[o] = 0;
+            for (int64_t o = 0; o < seg; o += 4096) ((volatile char*)p)[cur + o] = 0;
+        }
     };
     std::vector<std::thread> th;
-    th.reserve((size_t)(n_threads - 1));
-    for (int t = 1; t < n_threads; ++t) th.emplace_back(touch, t * per, (t + 1) * per);
-    touch(0, per);
+    th.reserve((size_t)n_threads);
+    for (int t = 0; t < n_threads; ++t) th.emplace_back(touch, t * per, (t + 1) * per);
+    go.store(true, std::memory_order_release);
     for (std::thread& x : th) if (x.joinable()) x.join();
 }
 
@@ -5792,11 +5804,17 @@ hipError_t hipPeekAtLastError(void) {
     return real().peek ? real().peek() : hipSuccess;
 }
 
+void rad_dev_set_pinned_numa_override(int node) {
+    t_pinned_numa_override = node;
+}
+
 }  // extern "C"
 
 #else
 
 #include "aql.h"
+
+extern "C" void rad_dev_set_pinned_numa_override(int) {}
 
 namespace rad {
 namespace aql {

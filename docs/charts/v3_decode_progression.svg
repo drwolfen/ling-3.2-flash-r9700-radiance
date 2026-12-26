@@ -18,8 +18,8 @@
     </linearGradient>
   </defs>
   <rect width="960" height="440" rx="14" fill="url(#bg)"/>
-  <text x="36" y="42" fill="#f8fafc" font-size="20" font-weight="700">Ling-3.2-Flash R9700 Radiance — Decode Progression (v1.1.0 to v3.4.0)</text>
-  <text x="36" y="64" fill="#94a3b8" font-size="12.5">Dual R9700 (gfx1201) + Dual Xeon 8160 (CPU-TAIL + Sharded MTP + Shexp Overlap) · 10/10 IQ, 0 Stalls, 0 DMA FB</text>
+  <text x="36" y="42" fill="#f8fafc" font-size="20" font-weight="700">Ling-3.2-Flash R9700 Radiance — Decode Progression (v1.1.0 to v3.5.0)</text>
+  <text x="36" y="64" fill="#94a3b8" font-size="12.5">Dual R9700 (gfx1201) + Dual Xeon 8160 (Coupled GlmMtp + Suffix + PM=16/4096) · 10/10 IQ, 64.1% MTP, 0 Timeouts</text>
 
   <!-- Gridlines: 0..60 tok/s (y=356 -> y=104, 4.2px per tok/s) -->
   <g stroke="#1e293b" stroke-width="1">
@@ -45,64 +45,64 @@
   </g>
 
   <!-- v1.1.0: 8.81 -->
-  <rect x="82" y="319.0" width="60" height="37.0" rx="5" fill="url(#barBlue)"/>
-  <text x="112" y="312" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="700">8.81</text>
-  <text x="112" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v1.1.0</text>
-  <text x="112" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">BF16 KV</text>
+  <rect x="82" y="319.0" width="58" height="37.0" rx="5" fill="url(#barBlue)"/>
+  <text x="111" y="312" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="700">8.81</text>
+  <text x="111" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v1.1.0</text>
+  <text x="111" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">BF16 KV</text>
 
   <!-- v2.1.0: 10.44 -->
-  <rect x="170" y="312.2" width="60" height="43.8" rx="5" fill="url(#barBlue)"/>
-  <text x="200" y="305" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="700">10.44</text>
-  <text x="200" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v2.1.0</text>
-  <text x="200" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">i8 KV</text>
+  <rect x="166" y="312.2" width="58" height="43.8" rx="5" fill="url(#barBlue)"/>
+  <text x="195" y="305" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="700">10.44</text>
+  <text x="195" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v2.1.0</text>
+  <text x="195" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">i8 KV</text>
 
   <!-- v3.0.0: 36.20 -->
-  <rect x="258" y="204.0" width="60" height="152.0" rx="5" fill="url(#barBlue)"/>
-  <text x="288" y="197" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">36.20</text>
-  <text x="288" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v3.0.0</text>
-  <text x="288" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">AVX-512BW</text>
+  <rect x="250" y="204.0" width="58" height="152.0" rx="5" fill="url(#barBlue)"/>
+  <text x="279" y="197" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">36.20</text>
+  <text x="279" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v3.0.0</text>
+  <text x="279" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">AVX-512BW</text>
 
   <!-- v3.2.0: 38.70 -->
-  <rect x="346" y="193.5" width="60" height="162.5" rx="5" fill="url(#barBlue)"/>
-  <text x="376" y="187" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">38.70</text>
-  <text x="376" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v3.2.0</text>
-  <text x="376" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">Agent pk</text>
+  <rect x="334" y="193.5" width="58" height="162.5" rx="5" fill="url(#barBlue)"/>
+  <text x="363" y="187" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">38.70</text>
+  <text x="363" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v3.2.0</text>
+  <text x="363" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">Agent pk</text>
 
   <!-- v3.3.0 pk: 44.46 -->
-  <rect x="434" y="169.3" width="60" height="186.7" rx="5" fill="url(#barBlue)"/>
-  <text x="464" y="162" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">44.46</text>
-  <text x="464" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v3.3.0 pk</text>
-  <text x="464" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">56.8K ctx</text>
+  <rect x="418" y="169.3" width="58" height="186.7" rx="5" fill="url(#barBlue)"/>
+  <text x="447" y="162" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">44.46</text>
+  <text x="447" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v3.3.0 pk</text>
+  <text x="447" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">56.8K ctx</text>
 
-  <!-- v3.4.0 c=1 warm (bench): 36.54 -->
-  <rect x="522" y="202.5" width="60" height="153.5" rx="5" fill="url(#barGreen)"/>
-  <text x="552" y="196" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="700">36.54</text>
-  <text x="552" y="376" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="600">v3.4 c=1</text>
-  <text x="552" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">bench_l32</text>
+  <!-- v3.4.0 c=1: 36.54 -->
+  <rect x="502" y="202.5" width="58" height="153.5" rx="5" fill="url(#barBlue)"/>
+  <text x="531" y="196" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">36.54</text>
+  <text x="531" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v3.4 c=1</text>
+  <text x="531" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">bench_l32</text>
 
   <!-- v3.4.0 agentic med: 47.16 -->
-  <rect x="610" y="157.9" width="60" height="198.1" rx="5" fill="url(#barGreen)"/>
-  <text x="640" y="151" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="700">47.16</text>
-  <text x="640" y="376" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="600">v3.4 med</text>
-  <text x="640" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">agent (+46%)</text>
+  <rect x="586" y="157.9" width="58" height="198.1" rx="5" fill="url(#barBlue)"/>
+  <text x="615" y="151" text-anchor="middle" fill="#bae6fd" font-size="11" font-weight="700">47.16</text>
+  <text x="615" y="376" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-weight="600">v3.4 med</text>
+  <text x="615" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">agentic</text>
 
-  <!-- v3.4.0 c=2 agg: 50.81 -->
-  <rect x="698" y="142.6" width="60" height="213.4" rx="5" fill="url(#barGreen)"/>
-  <text x="728" y="136" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="700">50.81</text>
-  <text x="728" y="376" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="600">v3.4 c=2</text>
-  <text x="728" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">agg (+14%)</text>
+  <!-- v3.5.0 c=1 sampled (t=1.0): 46.38 -->
+  <rect x="670" y="161.2" width="58" height="194.8" rx="5" fill="url(#barGreen)"/>
+  <text x="699" y="154" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="700">46.38</text>
+  <text x="699" y="376" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="700">v3.5 c=1s</text>
+  <text x="699" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">t=1.0 prod</text>
 
-  <!-- v3.4.0 130K cold dec: 30.62 -> replace with agentic peak 57.29 and A/B c2 63.33? Stay <=60 axis! Show IQ pk 49.33 & agentic pk 57.29 -->
-  <rect x="786" y="148.8" width="60" height="207.2" rx="5" fill="url(#barGold)"/>
-  <text x="816" y="142" text-anchor="middle" fill="#fde68a" font-size="11" font-weight="700">49.33</text>
-  <text x="816" y="376" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="700">v3.4 IQ pk</text>
-  <text x="816" y="392" text-anchor="middle" fill="#94a3b8" font-size="9.5">math_sys</text>
+  <!-- v3.5.0 c=2 agg: 46.34 -->
+  <rect x="754" y="161.4" width="58" height="194.6" rx="5" fill="url(#barGreen)"/>
+  <text x="783" y="154" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="700">46.34</text>
+  <text x="783" y="376" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="700">v3.5 c=2</text>
+  <text x="783" y="392" text-anchor="middle" fill="#64748b" font-size="9.5">agg (std)</text>
 
-  <!-- v3.4.0 agentic peak: 57.29 -->
-  <rect x="862" y="115.4" width="56" height="240.6" rx="5" fill="url(#barGold)"/>
-  <text x="890" y="109" text-anchor="middle" fill="#fde68a" font-size="11" font-weight="700">57.29</text>
-  <text x="890" y="376" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="700">v3.4 pk</text>
-  <text x="890" y="392" text-anchor="middle" fill="#94a3b8" font-size="9.5">54.9K ctx</text>
+  <!-- v3.5.0 W2A agentic warm med: 54.50 -->
+  <rect x="838" y="127.1" width="66" height="228.9" rx="5" fill="url(#barGold)"/>
+  <text x="871" y="120" text-anchor="middle" fill="#fde68a" font-size="11.5" font-weight="700">54.50</text>
+  <text x="871" y="376" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="700">v3.5 ag med</text>
+  <text x="871" y="392" text-anchor="middle" fill="#94a3b8" font-size="9.5">W2A (W2B 42.5)</text>
 
-  <text x="36" y="422" fill="#64748b" font-size="10.5">All v3.4.0 bars verified on ud-iq6kda-w4nl64.rad (0 stalls, 0 DMA fallbacks, 12/12 NIAH, 10/10 IQ, 72.0 GB/s peak CPU-TAIL).</text>
+  <text x="36" y="422" fill="#64748b" font-size="10.5">v3.5.0: coupled GlmMtp + draft-suffix + lag=0 + PM=16/4096 (MTP accept 64.06%, agentic wall 91.67s -18.4%, warm TTFT 3.96s 1.94x, 0 timeouts).</text>
 </svg>

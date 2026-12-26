@@ -13,11 +13,18 @@
 #include <cstring>
 #include <unordered_set>
 
+#include <sys/stat.h>
+
 namespace rad {
 
 namespace {
 
 int64_t slot_bytes_of(const HostArena* a) { return a && a->enabled() ? a->slot_bytes() : 0; }
+
+bool existing_nonempty_file(const std::string& p) {
+    struct stat st{};
+    return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 1024;
+}
 
 }  // namespace
 
@@ -100,6 +107,12 @@ int PrefixCache::save(const std::string& path, const std::string& identity,
         sr.chain = reinterpret_cast<const RadRustBlockHash*>(s.chain.data());
         sr.chain_len = s.chain.size();
         w_rows.push_back(sr);
+    }
+
+    if (w_ents.empty() && w_snaps.empty() && w_rows.empty() &&
+        (existing_nonempty_file(path) || existing_nonempty_file(path + ".bak"))) {
+        RAD_INFO("prefix cache: skipping empty save to preserve existing %s", path.c_str());
+        return RAD_OK;
     }
 
     const int64_t slot_bytes = T.arena_.slot_bytes();
@@ -226,10 +239,7 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
         static_cast<LoadCtx*>(ctx)->cold_why.assign(reinterpret_cast<const char*>(ptr), len);
     };
 
-    int64_t bytes_read = 0;
-    const int rc = rad_rust_pcache_read_file(path.c_str(), identity.c_str(), ready, slot_bytes,
-                                             ck_bytes, block_size_, &cbs, &bytes_read);
-    if (rc != RAD_OK) {
+    auto clear_partial = [&]() {
         if (ready && tiers_) {
             clear();
             std::lock_guard lk(tiers_->mu_);
@@ -237,6 +247,32 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
             tiers_->roots_.clear();
         }
         *out = FileStats{};
+    };
+
+    int64_t bytes_read = 0;
+    int rc = rad_rust_pcache_read_file(path.c_str(), identity.c_str(), ready, slot_bytes,
+                                       ck_bytes, block_size_, &cbs, &bytes_read);
+    if (rc != RAD_OK) {
+        const bool had_partial =
+            out->entries > 0 || out->snapshots > 0 || out->sessions > 0;
+        clear_partial();
+        /* If primary committed partial records before failing mid-stream, Rust could not safely
+         * mix .bak records into the dirty arena; now that the arena is cleared, try .bak once. */
+        if (had_partial) {
+            const std::string bak = path + ".bak";
+            struct stat st{};
+            if (::lstat(bak.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                RAD_WARN("prefix cache: %s failed mid-read (%s); trying %s",
+                         path.c_str(), lctx.cold_why.c_str(), bak.c_str());
+                lctx.cold_why.clear();
+                bytes_read = 0;
+                rc = rad_rust_pcache_read_file(bak.c_str(), identity.c_str(), ready, slot_bytes,
+                                               ck_bytes, block_size_, &cbs, &bytes_read);
+                if (rc != RAD_OK) clear_partial();
+            }
+        }
+    }
+    if (rc != RAD_OK) {
         if (rc == RAD_E_FORMAT) {
             RAD_WARN("prefix cache: %s is not used (%s); starting cold",
                      path.c_str(), lctx.cold_why.c_str());

@@ -28,9 +28,9 @@
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
 extern "C" int rad_ct_wall_clock_khz(int) { return 100000; }
 extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int, int, void* const*, rad::CtPools,
-                                  const int8_t*, const float*, int, int, int, int, int, int,
-                                  rad::CtBox*, const uint32_t*, rad::CtCtl*, int, int, int, int,
-                                  int, int, float, void*) {
+                                  const int8_t*, const float*, int, int, int, int, int, int, int,
+                                  int, int, rad::CtBox*, const uint32_t*, rad::CtCtl*, int, int,
+                                  int, int, int, int, float, void*) {
     return -1;
 }
 extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint16_t*, uint16_t*, int,
@@ -39,6 +39,8 @@ extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint16_t*
     return -1;
 }
 #endif
+
+extern "C" void rad_dev_set_pinned_numa_override(int node);
 
 namespace rad {
 
@@ -748,22 +750,128 @@ __attribute__((target("avx512f,avx512bw"))) inline void dot_1w_rows_w4nl64_avx51
     for (int r = 0; r < R; ++r) out[r] = _mm512_reduce_add_ps(f[r]);
 }
 
+/* Unpacked-weight-reuse 1-weight-row AVX-512BW w4nl64 GEMV for nr >= 9 (medium prefill /
+ * batched decode). Decodes each w4nl64 weight row ONCE per K-block tile (up to 32 blocks = 4.8 KiB
+ * L1D) and reuses the unpacked magnitude bytes, sign masks, and FP8 scales across all ceil(nr/8)
+ * row tiles instead of re-reading and re-unpacking weights per 8-row tile. Bit-exact against
+ * dot_1w_rows_w4nl64_avx512bw. */
+template <int R, bool Ash1>
+__attribute__((target("avx512f,avx512bw"))) inline void dot_1w_unpacked_tile_avx512bw(
+    const uint8_t (*mag_lo)[64], const uint8_t (*mag_hi)[64], const uint64_t* neg_lo,
+    const uint64_t* neg_hi, const float* wsc0, const float* wsc1, int b0, int nb_t,
+    const int8_t* const* aq_lo, const int8_t* const* aq_hi, const float* const* asc,
+    bool accum, float* out) {
+    __m512 f[R];
+    for (int r = 0; r < R; ++r) f[r] = _mm512_setzero_ps();
+    const __m512i z = _mm512_setzero_si512();
+    const __m512i one16 = _mm512_set1_epi16(1);
+    __m512 as_v[Ash1 ? R : 1]{};
+    for (int bt = 0; bt < nb_t; ++bt) {
+        const int b = b0 + bt;
+        if constexpr (Ash1) {
+            if (bt == 0 || (b & 1) == 0) {
+                for (int r = 0; r < R; ++r) as_v[r] = _mm512_set1_ps(asc[r][b >> 1]);
+            }
+        }
+        const __m512i mlo = _mm512_load_si512((const void*)mag_lo[bt]);
+        const __m512i mhi = _mm512_load_si512((const void*)mag_hi[bt]);
+        const __mmask64 nlo = (__mmask64)neg_lo[bt];
+        const __mmask64 nhi = (__mmask64)neg_hi[bt];
+        const __m512 wsc_v = _mm512_mask_mov_ps(_mm512_set1_ps(wsc0[bt]), (__mmask16)0xFF00u,
+                                                _mm512_set1_ps(wsc1[bt]));
+        for (int r = 0; r < R; ++r) {
+            const __m512i a0 = _mm512_loadu_si512((const void*)(aq_lo[r] + b * 64));
+            const __m512i a1 = _mm512_loadu_si512((const void*)(aq_hi[r] + b * 64));
+            const __m512i sa0 = _mm512_mask_sub_epi8(a0, nlo, z, a0);
+            const __m512i sa1 = _mm512_mask_sub_epi8(a1, nhi, z, a1);
+            const __m512i p0 = _mm512_madd_epi16(_mm512_maddubs_epi16(mlo, sa0), one16);
+            const __m512i p1 = _mm512_madd_epi16(_mm512_maddubs_epi16(mhi, sa1), one16);
+            const __m512i acc = _mm512_add_epi32(p0, p1);
+            const __m512 asr = Ash1 ? as_v[r] : _mm512_set1_ps(asc[r][b]);
+            const __m512 sc = _mm512_mul_ps(wsc_v, asr);
+            f[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), sc, f[r]);
+        }
+    }
+    if (accum) {
+        for (int r = 0; r < R; ++r) out[r] += _mm512_reduce_add_ps(f[r]);
+    } else {
+        for (int r = 0; r < R; ++r) out[r] = _mm512_reduce_add_ps(f[r]);
+    }
+}
+
+template <bool InnerPf, bool Ash1>
+__attribute__((target("avx512f,avx512bw"))) inline void dot_1w_many_rows_w4nl64_avx512bw(
+    const uint8_t* w, const uint8_t* ws, int nb, const int8_t* const* aq_lo,
+    const int8_t* const* aq_hi, const float* const* asc, int nr, float* out, int pf) {
+    constexpr int kTileNb = kCtMaxEmbd / 128; /* 32 blocks = 4.8 KiB unpacked in L1D */
+    const float* lut_sc = ct_e4m3_w4_lut();
+    const __m512i mask0f = _mm512_set1_epi8(0x0F);
+    const __m512i sign_bit = _mm512_set1_epi8(0x08);
+    const __m512i lut_mag = _mm512_broadcast_i32x4(
+        _mm_setr_epi8(6, 17, 29, 42, 58, 74, 95, 116, 6, 17, 29, 42, 58, 74, 95, 116));
+    alignas(64) uint8_t mag_lo[kTileNb][64];
+    alignas(64) uint8_t mag_hi[kTileNb][64];
+    uint64_t neg_lo[kTileNb];
+    uint64_t neg_hi[kTileNb];
+    float wsc0[kTileNb];
+    float wsc1[kTileNb];
+
+    for (int b0 = 0; b0 < nb; b0 += kTileNb) {
+        const int nb_t = (nb - b0 < kTileNb) ? (nb - b0) : kTileNb;
+        for (int bt = 0; bt < nb_t; ++bt) {
+            const int b = b0 + bt;
+            if constexpr (InnerPf) {
+                if (b + 4 < nb) {
+                    ct_prefetch_line(w + (b + 4) * 64, pf);
+                    if (((2 * (b + 4)) & 63) == 0) ct_prefetch_line(ws + 2 * (b + 4), pf);
+                }
+            }
+            const __m512i raw = _mm512_loadu_si512((const void*)(w + b * 64));
+            const __m512i lo = _mm512_and_si512(raw, mask0f);
+            const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f);
+            _mm512_store_si512((void*)mag_lo[bt], _mm512_shuffle_epi8(lut_mag, lo));
+            _mm512_store_si512((void*)mag_hi[bt], _mm512_shuffle_epi8(lut_mag, hi));
+            neg_lo[bt] = (uint64_t)_mm512_test_epi8_mask(lo, sign_bit);
+            neg_hi[bt] = (uint64_t)_mm512_test_epi8_mask(hi, sign_bit);
+            wsc0[bt] = lut_sc[ws[2 * b + 0]];
+            wsc1[bt] = lut_sc[ws[2 * b + 1]];
+        }
+        const bool accum = b0 > 0;
+        int r = 0;
+        for (; r + 8 <= nr; r += 8)
+            dot_1w_unpacked_tile_avx512bw<8, Ash1>(mag_lo, mag_hi, neg_lo, neg_hi, wsc0, wsc1,
+                                                   b0, nb_t, aq_lo + r, aq_hi + r, asc + r,
+                                                   accum, out + r);
+        switch (nr - r) {
+        case 7: dot_1w_unpacked_tile_avx512bw<7, Ash1>(mag_lo, mag_hi, neg_lo, neg_hi, wsc0, wsc1, b0, nb_t, aq_lo + r, aq_hi + r, asc + r, accum, out + r); break;
+        case 6: dot_1w_unpacked_tile_avx512bw<6, Ash1>(mag_lo, mag_hi, neg_lo, neg_hi, wsc0, wsc1, b0, nb_t, aq_lo + r, aq_hi + r, asc + r, accum, out + r); break;
+        case 5: dot_1w_unpacked_tile_avx512bw<5, Ash1>(mag_lo, mag_hi, neg_lo, neg_hi, wsc0, wsc1, b0, nb_t, aq_lo + r, aq_hi + r, asc + r, accum, out + r); break;
+        case 4: dot_1w_unpacked_tile_avx512bw<4, Ash1>(mag_lo, mag_hi, neg_lo, neg_hi, wsc0, wsc1, b0, nb_t, aq_lo + r, aq_hi + r, asc + r, accum, out + r); break;
+        case 3: dot_1w_unpacked_tile_avx512bw<3, Ash1>(mag_lo, mag_hi, neg_lo, neg_hi, wsc0, wsc1, b0, nb_t, aq_lo + r, aq_hi + r, asc + r, accum, out + r); break;
+        case 2: dot_1w_unpacked_tile_avx512bw<2, Ash1>(mag_lo, mag_hi, neg_lo, neg_hi, wsc0, wsc1, b0, nb_t, aq_lo + r, aq_hi + r, asc + r, accum, out + r); break;
+        case 1: dot_1w_unpacked_tile_avx512bw<1, Ash1>(mag_lo, mag_hi, neg_lo, neg_hi, wsc0, wsc1, b0, nb_t, aq_lo + r, aq_hi + r, asc + r, accum, out + r); break;
+        default: break;
+        }
+    }
+}
+
 template <bool InnerPf, bool Ash1>
 __attribute__((target("avx512f,avx512bw"))) inline void dot_any_1w_dispatch(
     const uint8_t* w, const uint8_t* ws, int nb, const int8_t* const* aq_lo,
     const int8_t* const* aq_hi, const float* const* asc, int nr, float* out, int pf) {
-    int r = 0;
-    for (; r + 8 <= nr; r += 8)
-        dot_1w_rows_w4nl64_avx512bw<8, InnerPf, Ash1>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r,
-                                                      out + r, pf);
-    switch (nr - r) {
-    case 7: dot_1w_rows_w4nl64_avx512bw<7, InnerPf, Ash1>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, out + r, pf); break;
-    case 6: dot_1w_rows_w4nl64_avx512bw<6, InnerPf, Ash1>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, out + r, pf); break;
-    case 5: dot_1w_rows_w4nl64_avx512bw<5, InnerPf, Ash1>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, out + r, pf); break;
-    case 4: dot_1w_rows_w4nl64_avx512bw<4, InnerPf, Ash1>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, out + r, pf); break;
-    case 3: dot_1w_rows_w4nl64_avx512bw<3, InnerPf, Ash1>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, out + r, pf); break;
-    case 2: dot_1w_rows_w4nl64_avx512bw<2, InnerPf, Ash1>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, out + r, pf); break;
-    case 1: dot_1w_rows_w4nl64_avx512bw<1, InnerPf, Ash1>(w, ws, nb, aq_lo + r, aq_hi + r, asc + r, out + r, pf); break;
+    if (nr >= 9) {
+        dot_1w_many_rows_w4nl64_avx512bw<InnerPf, Ash1>(w, ws, nb, aq_lo, aq_hi, asc, nr, out, pf);
+        return;
+    }
+    switch (nr) {
+    case 8: dot_1w_rows_w4nl64_avx512bw<8, InnerPf, Ash1>(w, ws, nb, aq_lo, aq_hi, asc, out, pf); break;
+    case 7: dot_1w_rows_w4nl64_avx512bw<7, InnerPf, Ash1>(w, ws, nb, aq_lo, aq_hi, asc, out, pf); break;
+    case 6: dot_1w_rows_w4nl64_avx512bw<6, InnerPf, Ash1>(w, ws, nb, aq_lo, aq_hi, asc, out, pf); break;
+    case 5: dot_1w_rows_w4nl64_avx512bw<5, InnerPf, Ash1>(w, ws, nb, aq_lo, aq_hi, asc, out, pf); break;
+    case 4: dot_1w_rows_w4nl64_avx512bw<4, InnerPf, Ash1>(w, ws, nb, aq_lo, aq_hi, asc, out, pf); break;
+    case 3: dot_1w_rows_w4nl64_avx512bw<3, InnerPf, Ash1>(w, ws, nb, aq_lo, aq_hi, asc, out, pf); break;
+    case 2: dot_1w_rows_w4nl64_avx512bw<2, InnerPf, Ash1>(w, ws, nb, aq_lo, aq_hi, asc, out, pf); break;
+    case 1: dot_1w_rows_w4nl64_avx512bw<1, InnerPf, Ash1>(w, ws, nb, aq_lo, aq_hi, asc, out, pf); break;
     default: break;
     }
 }
@@ -910,23 +1018,61 @@ int ct_worker_cpu_list(const std::vector<int>& cpus, int rank, int nthr, int id)
     return k < (int64_t)cpus.size() ? cpus[(size_t)k] : -1;
 }
 
+namespace {
+struct CtCpuRange { long lo, hi; };
+
+std::vector<CtCpuRange> ct_parse_cpu_ranges(const std::string& s) {
+    std::vector<CtCpuRange> ranges;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ',' || s[i] == ' ' || s[i] == '\n' || s[i] == '\t' ||
+                                s[i] == '\r'))
+            ++i;
+        if (i >= s.size()) break;
+        if (s[i] < '0' || s[i] > '9') return {};
+        long lo = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') lo = lo * 10 + (s[i++] - '0');
+        long hi = lo;
+        if (i < s.size() && s[i] == '-') {
+            ++i;
+            if (i >= s.size() || s[i] < '0' || s[i] > '9') return {};
+            hi = 0;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') hi = hi * 10 + (s[i++] - '0');
+        }
+        if (i < s.size() && s[i] != ',' && s[i] != ' ' && s[i] != '\n' && s[i] != '\t' &&
+            s[i] != '\r')
+            return {};
+        if (hi < lo || hi >= CPU_SETSIZE) return {};
+        ranges.push_back({ lo, hi });
+    }
+    if (ranges.empty()) return ranges;
+    std::sort(ranges.begin(), ranges.end(), [](const CtCpuRange& a, const CtCpuRange& b) {
+        return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi;
+    });
+    std::vector<CtCpuRange> merged;
+    merged.push_back(ranges[0]);
+    for (size_t k = 1; k < ranges.size(); ++k) {
+        if (ranges[k].lo <= merged.back().hi + 1) {
+            if (ranges[k].hi > merged.back().hi) merged.back().hi = ranges[k].hi;
+        } else {
+            merged.push_back(ranges[k]);
+        }
+    }
+    return merged;
+}
+}  // namespace
+
 int ct_numa_phys_cpu_from_list(const std::string& s, int nthr, int id) {
     if (nthr <= 0 || id < 0 || id >= nthr) return -1;
-    size_t i = 0;
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t')) ++i;
-    if (i >= s.size() || s[i] < '0' || s[i] > '9') return -1;
-    long lo = 0;
-    while (i < s.size() && s[i] >= '0' && s[i] <= '9') lo = lo * 10 + (s[i++] - '0');
-    long hi = lo;
-    if (i < s.size() && s[i] == '-') {
-        ++i;
-        hi = 0;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') hi = hi * 10 + (s[i++] - '0');
-    }
-    if (hi < lo || hi >= CPU_SETSIZE) return -1;
-    const long len = hi - lo + 1;
+    const std::vector<CtCpuRange> merged = ct_parse_cpu_ranges(s);
+    if (merged.empty()) return -1;
+    /* All comma-separated ranges are parsed, validated, sorted, and coalesced. Pick the first
+     * contiguous physical-core range (lower CPU IDs on Linux x86_64 SMT layouts) so HT siblings
+     * in higher ranges (e.g. "0-23,48-71") are excluded. */
+    const CtCpuRange phys = merged[0];
+    const long len = phys.hi - phys.lo + 1;
     if ((long)nthr > len) return -1;
-    return (int)(lo + (len - nthr) + id);
+    return (int)(phys.lo + (len - nthr) + id);
 }
 
 namespace {
@@ -955,20 +1101,37 @@ std::string ct_numa_cpulist(int node) {
     return s;
 }
 
-int ct_numa_phys_count(int node) {
+std::vector<int> ct_numa_phys_cpus(int node) {
     const std::string s = ct_numa_cpulist(node);
-    size_t i = 0;
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t')) ++i;
-    if (i >= s.size() || s[i] < '0' || s[i] > '9') return 0;
-    long lo = 0;
-    while (i < s.size() && s[i] >= '0' && s[i] <= '9') lo = lo * 10 + (s[i++] - '0');
-    long hi = lo;
-    if (i < s.size() && s[i] == '-') {
-        ++i;
-        hi = 0;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') hi = hi * 10 + (s[i++] - '0');
+    const std::vector<int> all = ct_parse_cpulist(s);
+    if (all.empty()) return {};
+    /* Prefer exact physical cores via thread_siblings_list (lowest CPU id per SMT core); works
+     * across interleaved SMT and non-contiguous physical ranges. */
+    std::vector<int> phys;
+    bool have_topo = false;
+    for (int cpu : all) {
+        char path[128];
+        std::snprintf(path, sizeof path,
+                      "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        std::ifstream f(path);
+        std::string ts;
+        if (!std::getline(f, ts) || ts.empty()) continue;
+        const std::vector<int> sibs = ct_parse_cpulist(ts);
+        if (sibs.empty()) continue;
+        have_topo = true;
+        int min_cpu = sibs[0];
+        for (int sc : sibs) if (sc < min_cpu) min_cpu = sc;
+        if (cpu == min_cpu) phys.push_back(cpu);
     }
-    return hi >= lo ? (int)(hi - lo + 1) : 0;
+    if (have_topo && !phys.empty()) return phys;
+    const std::vector<CtCpuRange> merged = ct_parse_cpu_ranges(s);
+    if (merged.empty()) return {};
+    for (long c = merged[0].lo; c <= merged[0].hi; ++c) phys.push_back((int)c);
+    return phys;
+}
+
+int ct_numa_phys_count(int node) {
+    return (int)ct_numa_phys_cpus(node).size();
 }
 
 /* A hybrid Intel host lists its core types under /sys/devices/cpu_core (P) and cpu_atom (E). The
@@ -1059,7 +1222,11 @@ void ct_worker(CtState& x, int id) {
             cpu = ct_worker_cpu_list(hybrid, x.rank, x.nthr, id);
         } else if (base < 0 && ct_online_numa_nodes() >= 2) {
             const int node = x.rank % ct_online_numa_nodes();
-            cpu = ct_numa_phys_cpu_from_list(ct_numa_cpulist(node), x.nthr, id);
+            const std::vector<int> phys = ct_numa_phys_cpus(node);
+            if ((int)phys.size() >= x.nthr && id >= 0 && id < x.nthr)
+                cpu = phys[phys.size() - (size_t)x.nthr + (size_t)id];
+            else
+                cpu = ct_numa_phys_cpu_from_list(ct_numa_cpulist(node), x.nthr, id);
             if (cpu < 0) cpu = ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
         } else {
             cpu = ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
@@ -1070,6 +1237,24 @@ void ct_worker(CtState& x, int id) {
             CPU_SET(cpu, &s);
             pthread_setaffinity_np(pthread_self(), sizeof s, &s);
         }
+    }
+    /* First-touch scratch buffers on this rank's NUMA node AFTER thread pinning (never on the
+     * bring-up thread in ct_open()). Thread 0 executes before reading box->seq so helpers never
+     * race with zeroing. */
+    if (id == 0 && x.defer_scratch_zero) {
+        x.a_q.zero();
+        x.a_q_lo.zero();
+        x.a_q_hi.zero();
+        x.a_bias.zero();
+        x.a_sc.zero();
+        x.gbuf.zero();
+        x.q_q.zero();
+        x.q_q_lo.zero();
+        x.q_q_hi.zero();
+        x.q_bias.zero();
+        x.q_sc.zero();
+        x.defer_scratch_zero = false;
+        x.scratch_ready.store(true, std::memory_order_release);
     }
     uint32_t last = 0;
     uint64_t epoch = 0;
@@ -1196,20 +1381,25 @@ void ct_worker(CtState& x, int id) {
             x.item0[2][x.n_jobs] = ic;
             x.n_tail = ti;
             /* The activation rows, once: signed codes, per-lane bias (or lo/hi halves for w4nl64),
-             * and scales. */
-            const int nas = x.n_embd / x.a_group;
-            for (int r = 0; r < x.rows; ++r) {
-                if (x.fmt == kCtFmtW4nl64) {
-                    prep_w4_sel(isa, b->aq + (size_t)r * x.n_embd, x.n_embd,
-                                x.a_q_lo.data() + (size_t)r * (kCtMaxEmbd / 2),
-                                x.a_q_hi.data() + (size_t)r * (kCtMaxEmbd / 2));
-                } else {
-                    prep_sel(isa, b->aq + (size_t)r * x.n_embd, x.n_embd,
-                             x.a_q.data() + (size_t)r * kCtMaxEmbd,
-                             x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
+             * and scales. For rows > 8 with multiple workers, parallelize across the pool after
+             * publishing `go` instead of running sequentially on thread 0. */
+            const bool par_prep = x.rows > 8 && n_thr > 1;
+            x.par_prep = par_prep;
+            if (!par_prep) {
+                const int nas = x.n_embd / x.a_group;
+                for (int r = 0; r < x.rows; ++r) {
+                    if (x.fmt == kCtFmtW4nl64) {
+                        prep_w4_sel(isa, b->aq + (size_t)r * x.n_embd, x.n_embd,
+                                    x.a_q_lo.data() + (size_t)r * (kCtMaxEmbd / 2),
+                                    x.a_q_hi.data() + (size_t)r * (kCtMaxEmbd / 2));
+                    } else {
+                        prep_sel(isa, b->aq + (size_t)r * x.n_embd, x.n_embd,
+                                 x.a_q.data() + (size_t)r * kCtMaxEmbd,
+                                 x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
+                    }
+                    for (int s = 0; s < nas; ++s)
+                        x.a_sc[(size_t)r * (kCtMaxEmbd / 128) + s] = b->as[(size_t)r * nas + s];
                 }
-                for (int s = 0; s < nas; ++s)
-                    x.a_sc[(size_t)r * (kCtMaxEmbd / 128) + s] = b->as[(size_t)r * nas + s];
             }
             x.n_items[0] = ia; x.n_items[1] = ib; x.n_items[2] = ic;
             for (int p = 0; p < 3; ++p) x.base[p] = x.items[p].load(std::memory_order_relaxed);
@@ -1247,6 +1437,27 @@ void ct_worker(CtState& x, int id) {
         const int fmt = x.fmt;
         const float swiglu_lim = x.swiglu_limit;
         const bool swiglu_step = x.swiglu_step != 0 && swiglu_lim > 0.f;
+
+        if (x.par_prep) {
+            const int64_t r_lo = (int64_t)id * x.rows / n_thr;
+            const int64_t r_hi = (int64_t)(id + 1) * x.rows / n_thr;
+            const int nas = n_embd / x.a_group;
+            const CtBox* b = x.box;
+            for (int64_t r = r_lo; r < r_hi; ++r) {
+                if (fmt == kCtFmtW4nl64) {
+                    prep_w4_sel(isa, b->aq + (size_t)r * n_embd, n_embd,
+                                x.a_q_lo.data() + (size_t)r * (kCtMaxEmbd / 2),
+                                x.a_q_hi.data() + (size_t)r * (kCtMaxEmbd / 2));
+                } else {
+                    prep_sel(isa, b->aq + (size_t)r * n_embd, n_embd,
+                             x.a_q.data() + (size_t)r * kCtMaxEmbd,
+                             x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
+                }
+                for (int s = 0; s < nas; ++s)
+                    x.a_sc[(size_t)r * (kCtMaxEmbd / 128) + s] = b->as[(size_t)r * nas + s];
+            }
+            barrier();
+        }
 
         auto run_phase = [&](int p, auto&& fn) {
             const CtWorkSplit ws = ct_work_split(x.n_items[p], n_thr, id);
@@ -1471,7 +1682,10 @@ void ct_worker(CtState& x, int id) {
             barrier();
         }
 
-        /* Phase C: down, items of kDnChunk weight rows of one job, bf16 rows into the plane. */
+        /* Phase C: down, items of kDnChunk weight rows of one job, bf16 rows packed into an
+         * L1-resident contiguous tile before memcpy to pinned `x.plane`, avoiding 8 KiB-strided
+         * 2-byte stores to pinned host RAM. */
+        alignas(64) uint16_t pack[kNrTile][kDnChunk];
         run_phase(2, [&](int64_t k) {
             int j = 0;
             while (j + 1 < x.n_jobs && x.item0[2][j + 1] <= k) ++j;
@@ -1480,6 +1694,7 @@ void ct_worker(CtState& x, int id) {
             const int nb = (int)(fc / 128);
             const int64_t n0 = (k - x.item0[2][j]) * kDnChunk;
             const int64_t n1 = std::min<int64_t>(n0 + kDnChunk, n_embd);
+            const size_t copy_bytes = (size_t)(n1 - n0) * sizeof(uint16_t);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
             for (int r0 = 0; r0 < nr; r0 += kNrTile) {
                 const int rcnt = std::min(nr - r0, kNrTile);
@@ -1513,9 +1728,9 @@ void ct_worker(CtState& x, int id) {
                                 if (pf != 0 && n + 2 < n1) prefetch_dn_row(n + 2);
                                 dot_any_w4nl64_avx512bw(W + n * w_stride, S + n * s_stride, nb,
                                                         aq_lo, aq_hi, asc, 0, rcnt, out);
+                                const int64_t col = n - n0;
                                 for (int r = 0; r < rcnt; ++r)
-                                    x.plane[(size_t)x.ti_row[x.job_ti[j] + r0 + r] * n_embd + n] =
-                                        rad_f32_to_bf16(out[r]);
+                                    pack[r][col] = rad_f32_to_bf16(out[r]);
                             }
                         } else if (rcnt >= 3) {
                             float out2[2 * kNrTile];
@@ -1528,11 +1743,10 @@ void ct_worker(CtState& x, int id) {
                                 dot_any_2w_w4nl64_avx512bw(W + n * w_stride, w_stride,
                                                            S + n * s_stride, s_stride, nb, aq_lo,
                                                            aq_hi, asc, 0, rcnt, out2, kNrTile);
+                                const int64_t col = n - n0;
                                 for (int m = 0; m < 2; ++m)
                                     for (int r = 0; r < rcnt; ++r)
-                                        x.plane[(size_t)x.ti_row[x.job_ti[j] + r0 + r] * n_embd +
-                                                (n + m)] =
-                                            rad_f32_to_bf16(out2[m * kNrTile + r]);
+                                        pack[r][col + m] = rad_f32_to_bf16(out2[m * kNrTile + r]);
                             }
                         } else {
                             float out4[4 * kNrTile];
@@ -1545,20 +1759,19 @@ void ct_worker(CtState& x, int id) {
                                 dot_any_4w_w4nl64_avx512bw(W + n * w_stride, w_stride,
                                                            S + n * s_stride, s_stride, nb, aq_lo,
                                                            aq_hi, asc, 0, rcnt, out4, kNrTile);
+                                const int64_t col = n - n0;
                                 for (int m = 0; m < 4; ++m)
                                     for (int r = 0; r < rcnt; ++r)
-                                        x.plane[(size_t)x.ti_row[x.job_ti[j] + r0 + r] * n_embd +
-                                                (n + m)] =
-                                            rad_f32_to_bf16(out4[m * kNrTile + r]);
+                                        pack[r][col + m] = rad_f32_to_bf16(out4[m * kNrTile + r]);
                             }
                         }
                     }
                     for (; n < n1; ++n) {
                         dot_w4_sel(isa, W + n * w_stride, S + n * s_stride, nb, aq_lo, aq_hi, asc,
                                    0, rcnt, out);
+                        const int64_t col = n - n0;
                         for (int r = 0; r < rcnt; ++r)
-                            x.plane[(size_t)x.ti_row[x.job_ti[j] + r0 + r] * n_embd + n] =
-                                rad_f32_to_bf16(out[r]);
+                            pack[r][col] = rad_f32_to_bf16(out[r]);
                     }
                 } else {
                     const int8_t* aq[kNrTile];
@@ -1574,10 +1787,14 @@ void ct_worker(CtState& x, int id) {
                     const uint16_t* S = (const uint16_t*)(uintptr_t)jb.dns;
                     for (int64_t n = n0; n < n1; ++n) {
                         dot_sel(isa, W + n * fc, S + n * nb, nb, aq, abias, asc, 0, rcnt, out);
+                        const int64_t col = n - n0;
                         for (int r = 0; r < rcnt; ++r)
-                            x.plane[(size_t)x.ti_row[x.job_ti[j] + r0 + r] * n_embd + n] =
-                                rad_f32_to_bf16(out[r]);
+                            pack[r][col] = rad_f32_to_bf16(out[r]);
                     }
+                }
+                for (int r = 0; r < rcnt; ++r) {
+                    uint16_t* dst = x.plane + (size_t)x.ti_row[x.job_ti[j] + r0 + r] * n_embd + n0;
+                    std::memcpy(dst, pack[r], copy_bytes);
                 }
             }
         });
@@ -1639,6 +1856,9 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     }
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", def_thr), 1, 32);
     x->cap = std::clamp(env_int("RADIANCE_CPU_TAIL_MAX", kCtMaxJobs), 0, kCtMaxJobs);
+    x->gpu_share = std::clamp(env_int("RADIANCE_CPU_TAIL_GPU_SHARE", 0), 0, 4);
+    x->gpu_share_min_host = std::max(1, env_int("RADIANCE_CPU_TAIL_GPU_SHARE_MIN_HOST", 5));
+    x->prefill_max_exp_rows = std::max(0, env_int("RADIANCE_CPU_TAIL_PREFILL_MAX_EXPERT_ROWS", 0));
     x->check = env_int("RADIANCE_CPU_TAIL_CHECK", 0) != 0;
     {
         const char* fab = std::getenv("RADIANCE_CPU_TAIL_FUSE_AB");
@@ -1651,15 +1871,30 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     x->stall_after = (uint64_t)std::max(0, env_int("RADIANCE_CPU_TAIL_TEST_STALL_AFTER", 20000));
     const int watchdog_ms = env_int("RADIANCE_CPU_TAIL_WATCHDOG_MS", 2000);
     x->max_timeouts = std::max(1, env_int("RADIANCE_CPU_TAIL_MAX_TIMEOUTS", 3));
+    if (n > kCtMaxPools)
+        RAD_WARN("rank %d: cpu tail: %d pool extents exceed kCtMaxPools %d; truncating",
+                 rank_, n, kCtMaxPools);
+    uint64_t pool_tot_b = 0, pool_max_b = 0;
     for (int i = 0; i < n && x->pools.n < kCtMaxPools; ++i) {
         if (hi[i] <= lo[i]) continue;
+        const uint64_t sz = hi[i] - lo[i];
+        pool_tot_b += sz;
+        if (sz > pool_max_b) pool_max_b = sz;
         x->pools.lo[x->pools.n] = lo[i];
         x->pools.hi[x->pools.n] = hi[i];
         ++x->pools.n;
     }
     if (x->pools.n == 0) return;
+    RAD_INFO("rank %d: cpu tail: covering %d pool extent(s), total %.2f GiB (largest %.2f GiB)",
+             rank_, x->pools.n, (double)pool_tot_b / (1024.0 * 1024.0 * 1024.0),
+             (double)pool_max_b / (1024.0 * 1024.0 * 1024.0));
     if (rad_dev_set(device_) < 0) return;
     x->limit = ct_watchdog_ticks(watchdog_ms, rad_ct_wall_clock_khz(device_), &x->wall_khz);
+    const int ct_nodes = ct_online_numa_nodes();
+    struct PinnedNumaGuard {
+        PinnedNumaGuard(int node) { ::rad_dev_set_pinned_numa_override(node); }
+        ~PinnedNumaGuard() { ::rad_dev_set_pinned_numa_override(-1); }
+    } pin_numa(ct_nodes >= 2 ? (rank_ % ct_nodes) : -1);
     x->box   = (CtBox*)rad_dev_alloc((int64_t)sizeof(CtBox), RAD_MEM_HOST_PINNED);
     x->done  = (uint32_t*)rad_dev_alloc(64, RAD_MEM_HOST_PINNED);
     x->plane = (uint16_t*)rad_dev_alloc((int64_t)kCtMaxSlots * kCtMaxEmbd * 2, RAD_MEM_HOST_PINNED);
@@ -1685,27 +1920,36 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     std::memset((void*)x->maps, 0, (size_t)kCtMaxLayers * kCtMaxNe * 4 * 8);
     std::memset((void*)x->hst, 0, sizeof(CtStats));
     x->layers.resize(kCtMaxLayers);
-    x->a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
-    x->a_q_lo.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 2), 0);
-    x->a_q_hi.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 2), 0);
-    x->a_bias.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 8), 0);
-    x->a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 128), 0.f);
-    x->gbuf.assign((size_t)kCtMaxSlots * 2 * kCtMaxFf, 0.f);
-    x->q_q.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
-    x->q_q_lo.assign((size_t)kCtMaxSlots * (kCtMaxFf / 2), 0);
-    x->q_q_hi.assign((size_t)kCtMaxSlots * (kCtMaxFf / 2), 0);
-    x->q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
-    x->q_sc.assign((size_t)kCtMaxSlots * kCtQScStride, 0.f);
+    /* Allocate scratch without zeroing/first-touching on the bring-up thread. When dual-NUMA is
+     * active, bind virtual ranges to `rank % numa_nodes` via raw SYS_mbind, and defer zeroing
+     * (first-touch) to ct_worker thread 0 right after pthread_setaffinity_np. */
+    const int numa_nodes = ct_online_numa_nodes();
+    const int numa_node = numa_nodes >= 2 ? (rank_ % numa_nodes) : -1;
+    x->a_q.alloc_numa((size_t)kCtMaxRows * kCtMaxEmbd, numa_node);
+    x->a_q_lo.alloc_numa((size_t)kCtMaxRows * (kCtMaxEmbd / 2), numa_node);
+    x->a_q_hi.alloc_numa((size_t)kCtMaxRows * (kCtMaxEmbd / 2), numa_node);
+    x->a_bias.alloc_numa((size_t)kCtMaxRows * (kCtMaxEmbd / 8), numa_node);
+    x->a_sc.alloc_numa((size_t)kCtMaxRows * (kCtMaxEmbd / 128), numa_node);
+    x->gbuf.alloc_numa((size_t)kCtMaxSlots * 2 * kCtMaxFf, numa_node);
+    x->q_q.alloc_numa((size_t)kCtMaxSlots * kCtMaxFf, numa_node);
+    x->q_q_lo.alloc_numa((size_t)kCtMaxSlots * (kCtMaxFf / 2), numa_node);
+    x->q_q_hi.alloc_numa((size_t)kCtMaxSlots * (kCtMaxFf / 2), numa_node);
+    x->q_bias.alloc_numa((size_t)kCtMaxSlots * (kCtMaxFf / 8), numa_node);
+    x->q_sc.alloc_numa((size_t)kCtMaxSlots * kCtQScStride, numa_node);
+    x->defer_scratch_zero = true;
+    x->scratch_ready.store(false, std::memory_order_relaxed);
     x->last_log_ns = rad_mono_ns();
     x->group_key = registry_;
     x->group_dead = ct_group_dead_acquire(x->group_key);
     CtState* xs = x.get();
     RAD_INFO("rank %d: cpu tail armed (int8 / w4nl64 rotated experts): %d workers once a layer binds, at "
-             "most %d experts a layer%s, %d pool range(s), "
+             "most %d experts a layer%s, %d pool range(s), gpu_share %d (min_host %d), "
+             "prefill_max_exp_rows %d, "
              "workers block after %llu ms idle, watchdog %llu ms (%llu kHz wall clock) then the "
              "card recomputes, off after %d timeouts%s",
              rank_, xs->nthr, xs->cap, xs->check ? ", CHECK mode (the card computes them too)" : "",
-             xs->pools.n, (unsigned long long)(xs->idle_ns / 1000000ull),
+             xs->pools.n, xs->gpu_share, xs->gpu_share_min_host, xs->prefill_max_exp_rows,
+             (unsigned long long)(xs->idle_ns / 1000000ull),
              xs->limit / xs->wall_khz, xs->wall_khz, xs->max_timeouts,
              xs->stall_layer >= 0 ? fmt(", TEST STALL armed at layer %d after %llu layers",
                                         xs->stall_layer, (unsigned long long)xs->stall_after).c_str()
@@ -1885,8 +2129,10 @@ int Ctx::ct_refresh_layer(int layer, const std::vector<int32_t>& slots) {
 int Ctx::ct_post(const RadCpuTail* d) {
     if (!ct_ || !d) return 0;
     CtState& x = *ct_;
-    if (d->layer < 0 || d->layer >= kCtMaxLayers || d->rows <= 0 || d->rows > kCtMaxRows ||
-        d->rows * d->top_k > kCtMaxSlots || d->n_reg <= 0 || d->n_reg > kCtMaxNe ||
+    const int max_rows = x.prefill_max_exp_rows > 0 ? kCtMaxRows : 256;
+    const int max_slots = x.prefill_max_exp_rows > 0 ? kCtMaxPostSlots : kCtMaxSlots;
+    if (d->layer < 0 || d->layer >= kCtMaxLayers || d->rows <= 0 || d->rows > max_rows ||
+        d->rows * d->top_k > max_slots || d->n_reg <= 0 || d->n_reg > kCtMaxNe ||
         d->n_embd > kCtMaxEmbd || d->n_embd % 128 || (d->a_group != 128 && d->a_group != 256) ||
         d->n_embd % d->a_group || (d->fmt != kCtFmtI8 && d->fmt != kCtFmtW4nl64) ||
         d->wmax > kCtMaxFf || d->wq[0] % 128 || d->wq[1] % 128 || !d->parts ||
@@ -1936,7 +2182,8 @@ int Ctx::ct_post(const RadCpuTail* d) {
                            (void* const*)(x.maps + (size_t)d->layer * kCtMaxNe * 4), x.pools,
                            (const int8_t*)(aq + d->r0 * d->n_embd),
                            (const float*)(as + d->r0 * n_as * 4), (int)d->rows, (int)d->n_embd,
-                           (int)n_as, (int)d->top_k, eff_cap, x.check, x.box, x.done, x.ctl, d->layer,
+                           (int)n_as, (int)d->top_k, eff_cap, x.gpu_share, x.gpu_share_min_host,
+                           x.prefill_max_exp_rows, x.check, x.box, x.done, x.ctl, d->layer,
                            (int)d->wq[0], (int)d->wq[1], (int)d->wmax, d->fmt, d->swiglu_step,
                            d->swiglu_limit, (void*)cur_stream()))
         return RAD_E_DEVICE;
@@ -2028,6 +2275,15 @@ bool ct_dot_2w_w4nl64_test(const uint8_t* w0, int64_t w_stride, const uint8_t* w
     if (isa != 2 && isa != 3) return false;
     dot_any_2w_w4nl64_avx512bw(w0, w_stride, ws0, s_stride, nb, aq_lo, aq_hi, asc, ash, nr, out,
                                out_stride);
+    return true;
+}
+
+bool ct_dot_1w_w4nl64_test(const uint8_t* w, const uint8_t* ws, int nb,
+                           const int8_t* const* aq_lo, const int8_t* const* aq_hi,
+                           const float* const* asc, int ash, int nr, float* out) {
+    const int isa = ct_isa();
+    if (isa != 2 && isa != 3) return false;
+    dot_any_w4nl64_avx512bw(w, ws, nb, aq_lo, aq_hi, asc, ash, nr, out);
     return true;
 }
 

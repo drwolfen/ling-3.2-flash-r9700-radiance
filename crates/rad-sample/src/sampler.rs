@@ -12,15 +12,33 @@ static DRY_GEN_ONLY: OnceLock<bool> = OnceLock::new();
 static DRY_RESET_THINK: OnceLock<bool> = OnceLock::new();
 static DRY_SKIP_CONSTRAINED: OnceLock<bool> = OnceLock::new();
 static DRY_SKIP_THINK: OnceLock<bool> = OnceLock::new();
+static PEN_SKIP_THINK: OnceLock<bool> = OnceLock::new();
 static THINK_FREEZE_ON: OnceLock<bool> = OnceLock::new();
 static THINK_FREEZE_DIST: OnceLock<usize> = OnceLock::new();
+static THINK_FREEZE_MIN_TOK: OnceLock<usize> = OnceLock::new();
+static THINK_FREEZE_WINDOW: OnceLock<usize> = OnceLock::new();
+static THINK_NOVELTY_MIN_TOK: OnceLock<usize> = OnceLock::new();
+static THINK_NOVELTY_RATIO: OnceLock<f32> = OnceLock::new();
+static THINK_HESITATION_MAX_NGRAM_REPEAT: OnceLock<usize> = OnceLock::new();
+static THINK_HESITATION_MIN_TOK: OnceLock<usize> = OnceLock::new();
+static THINK_4GRAM_MIN_RATIO: OnceLock<f32> = OnceLock::new();
 static THINK_SOFT_CLOSE_FRAC: OnceLock<f32> = OnceLock::new();
 
-pub fn parse_think_soft_close_frac(raw: Option<&str>) -> f32 {
+pub fn parse_env_usize(raw: Option<&str>, default: usize, min_val: usize) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+        .max(min_val)
+}
+
+pub fn parse_env_ratio(raw: Option<&str>, default: f32) -> f32 {
     match raw.and_then(|s| s.trim().parse::<f32>().ok()) {
         Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
-        _ => 0.0,
+        _ => default,
     }
+}
+
+pub fn parse_think_soft_close_frac(raw: Option<&str>) -> f32 {
+    parse_env_ratio(raw, 0.0)
 }
 
 /// Returns `RADIANCE_THINK_SOFT_CLOSE_FRAC` clamped to `[0.0, 1.0]` (`0.0` = disabled).
@@ -115,6 +133,19 @@ pub extern "C" fn rad_rust_sampler_dry_skip_think() -> bool {
     )
 }
 
+/// Returns whether `RADIANCE_PEN_SKIP_THINK` / `AFF_PEN_SKIP_THINK` is active.
+/// When enabled, repetition/frequency/presence penalties are skipped inside
+/// `<think>...</think>` blocks for clean A/B testing of reasoning decisiveness.
+#[no_mangle]
+pub extern "C" fn rad_rust_sampler_pen_skip_think() -> bool {
+    env_bool_flag(
+        &PEN_SKIP_THINK,
+        "RADIANCE_PEN_SKIP_THINK",
+        "AFF_PEN_SKIP_THINK",
+        false,
+    )
+}
+
 /// Parameters for detecting degenerate repetition / novelty collapse inside reasoning blocks.
 #[derive(Clone, Copy, Debug)]
 pub struct ThinkFreezeParams {
@@ -128,6 +159,9 @@ pub struct ThinkFreezeParams {
     pub novelty_window: usize,
     pub novelty_min_ratio: f32,
     pub novelty_min_tokens: usize,
+    pub hesitation_max_4gram_repeat: usize,
+    pub hesitation_min_tokens: usize,
+    pub hesitation_4gram_min_ratio: f32,
 }
 
 impl Default for ThinkFreezeParams {
@@ -139,29 +173,73 @@ impl Default for ThinkFreezeParams {
             true,
         );
         let distinct_max = *THINK_FREEZE_DIST.get_or_init(|| {
-            std::env::var("RADIANCE_THINK_FREEZE_DISTINCT")
+            let v = std::env::var("RADIANCE_THINK_FREEZE_DISTINCT")
                 .ok()
-                .or_else(|| std::env::var("AFF_THINK_FREEZE_DISTINCT").ok())
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(56)
-                .max(1)
+                .or_else(|| std::env::var("AFF_THINK_FREEZE_DISTINCT").ok());
+            parse_env_usize(v.as_deref(), 56, 1)
+        });
+        let min_tokens = *THINK_FREEZE_MIN_TOK.get_or_init(|| {
+            let v = std::env::var("RADIANCE_THINK_FREEZE_MIN_TOK")
+                .ok()
+                .or_else(|| std::env::var("AFF_THINK_FREEZE_MIN_TOK").ok());
+            parse_env_usize(v.as_deref(), 512, 1)
+        });
+        let window = *THINK_FREEZE_WINDOW.get_or_init(|| {
+            let v = std::env::var("RADIANCE_THINK_FREEZE_WINDOW")
+                .ok()
+                .or_else(|| std::env::var("AFF_THINK_FREEZE_WINDOW").ok());
+            parse_env_usize(v.as_deref(), 256, 1)
+        });
+        let novelty_min_tokens = *THINK_NOVELTY_MIN_TOK.get_or_init(|| {
+            let v = std::env::var("RADIANCE_THINK_NOVELTY_MIN_TOK")
+                .ok()
+                .or_else(|| std::env::var("AFF_THINK_NOVELTY_MIN_TOK").ok());
+            parse_env_usize(v.as_deref(), 1024, 1)
+        });
+        let novelty_min_ratio = *THINK_NOVELTY_RATIO.get_or_init(|| {
+            let v = std::env::var("RADIANCE_THINK_NOVELTY_RATIO")
+                .ok()
+                .or_else(|| std::env::var("AFF_THINK_NOVELTY_RATIO").ok());
+            parse_env_ratio(v.as_deref(), 0.28)
+        });
+        let hesitation_max_4gram_repeat = *THINK_HESITATION_MAX_NGRAM_REPEAT.get_or_init(|| {
+            let v = std::env::var("RADIANCE_THINK_HESITATION_MAX_NGRAM_REPEAT")
+                .ok()
+                .or_else(|| std::env::var("AFF_THINK_HESITATION_MAX_NGRAM_REPEAT").ok());
+            parse_env_usize(v.as_deref(), 0, 0)
+        });
+        let hesitation_min_tokens = *THINK_HESITATION_MIN_TOK.get_or_init(|| {
+            let v = std::env::var("RADIANCE_THINK_HESITATION_MIN_TOK")
+                .ok()
+                .or_else(|| std::env::var("AFF_THINK_HESITATION_MIN_TOK").ok());
+            parse_env_usize(v.as_deref(), 384, 4)
+        });
+        let hesitation_4gram_min_ratio = *THINK_4GRAM_MIN_RATIO.get_or_init(|| {
+            let v = std::env::var("RADIANCE_THINK_4GRAM_MIN_RATIO")
+                .ok()
+                .or_else(|| std::env::var("AFF_THINK_4GRAM_MIN_RATIO").ok());
+            parse_env_ratio(v.as_deref(), 0.0)
         });
         Self {
             enabled,
-            min_tokens: 512,
-            window: 256,
+            min_tokens,
+            window,
             distinct_max,
             short_loop_span: 16,
             short_loop_repeats: 3,
             short_loop_window: 1024,
             novelty_window: 512,
-            novelty_min_ratio: 0.28,
-            novelty_min_tokens: 1024,
+            novelty_min_ratio,
+            novelty_min_tokens,
+            hesitation_max_4gram_repeat,
+            hesitation_min_tokens,
+            hesitation_4gram_min_ratio,
         }
     }
 }
 
-/// Detects periodic short loops, low distinct-token collapse, or low lexical novelty in `<think>` body tokens.
+/// Detects periodic short loops, low distinct-token collapse, low lexical novelty,
+/// or opt-in 4-gram hesitation loops in `<think>` body tokens.
 pub fn think_freeze_tripped(body: &[i32], p: &ThinkFreezeParams) -> bool {
     if !p.enabled || body.is_empty() {
         return false;
@@ -207,6 +285,33 @@ pub fn think_freeze_tripped(body: &[i32], p: &ThinkFreezeParams) -> bool {
         }
         if (uniq.len() as f32) / (w.len() as f32) < p.novelty_min_ratio {
             return true;
+        }
+    }
+    // 4. Opt-in 4-gram hesitation-loop detector (default off: hesitation_max_4gram_repeat == 0).
+    // Gated by hesitation_min_tokens (default 384) so short math/logic derivations are never cut.
+    if p.hesitation_max_4gram_repeat > 0 && n >= p.hesitation_min_tokens.max(4) && p.window >= 4 {
+        let w = &body[n - p.window.min(n)..];
+        if w.len() >= 4 {
+            let total = w.len() - 3;
+            let mut counts: HashMap<[i32; 4], usize> = HashMap::with_capacity(total);
+            for g in w.windows(4) {
+                let key = [g[0], g[1], g[2], g[3]];
+                // Skip uniform padding runs (e.g. repeated whitespace/newline tokens).
+                if key[0] == key[1] && key[1] == key[2] && key[2] == key[3] {
+                    continue;
+                }
+                let c = counts.entry(key).or_insert(0);
+                *c += 1;
+                if *c >= p.hesitation_max_4gram_repeat {
+                    return true;
+                }
+            }
+            if n >= p.min_tokens && p.hesitation_4gram_min_ratio > 0.0 && !counts.is_empty() {
+                let unique_ratio = (counts.len() as f32) / (total as f32);
+                if unique_ratio < p.hesitation_4gram_min_ratio {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -2583,6 +2688,9 @@ mod tests {
             novelty_window: 512,
             novelty_min_ratio: 0.28,
             novelty_min_tokens: 1024,
+            hesitation_max_4gram_repeat: 0,
+            hesitation_min_tokens: 384,
+            hesitation_4gram_min_ratio: 0.0,
         };
         // Healthy short reasoning must never freeze.
         let healthy: Vec<i32> = (0..120).collect();
@@ -2779,5 +2887,97 @@ mod tests {
         }
         assert_eq!(p_out.flags & RAD_SP_DRY, 0);
         assert_ne!(p_out.flags & RAD_SP_PENALTY, 0);
+    }
+
+    #[test]
+    fn think_freeze_env_parsers_and_4gram_hesitation_detector() {
+        assert_eq!(parse_env_usize(None, 512, 1), 512);
+        assert_eq!(parse_env_usize(Some(" 256 "), 512, 1), 256);
+        assert_eq!(parse_env_usize(Some("0"), 512, 1), 1);
+        assert_eq!(parse_env_usize(Some("0"), 0, 0), 0);
+        assert_eq!(parse_env_usize(Some("bad"), 1024, 1), 1024);
+
+        assert!((parse_env_ratio(None, 0.28) - 0.28).abs() < 1e-6);
+        assert!((parse_env_ratio(Some("0.42"), 0.28) - 0.42).abs() < 1e-6);
+        assert_eq!(parse_env_ratio(Some("1.5"), 0.28), 1.0);
+        assert_eq!(parse_env_ratio(Some("-0.1"), 0.28), 0.0);
+        assert!((parse_env_ratio(Some("nan"), 0.28) - 0.28).abs() < 1e-6);
+
+        let mut p = ThinkFreezeParams {
+            enabled: true,
+            min_tokens: 64,
+            window: 64,
+            distinct_max: 4,
+            short_loop_span: 4,
+            short_loop_repeats: 8,
+            short_loop_window: 64,
+            novelty_window: 64,
+            novelty_min_ratio: 0.0,
+            novelty_min_tokens: 1024,
+            hesitation_max_4gram_repeat: 0,
+            hesitation_min_tokens: 4,
+            hesitation_4gram_min_ratio: 0.0,
+        };
+
+        // Construct body with a 4-gram [900, 901, 902, 903] repeated 3 times separated by unique tokens.
+        let mut body = Vec::new();
+        for i in 0..10 {
+            body.push(i);
+        }
+        body.extend_from_slice(&[900, 901, 902, 903]);
+        for i in 10..20 {
+            body.push(i);
+        }
+        body.extend_from_slice(&[900, 901, 902, 903]);
+        for i in 20..30 {
+            body.push(i);
+        }
+        body.extend_from_slice(&[900, 901, 902, 903]);
+
+        // Disabled by default (hesitation_max_4gram_repeat == 0).
+        assert!(!think_freeze_tripped(&body, &p));
+
+        // Enabled with repeat threshold 3 -> trips.
+        p.hesitation_max_4gram_repeat = 3;
+        assert!(think_freeze_tripped(&body, &p));
+
+        // Enabled with repeat threshold 4 -> does not trip on 3 repeats.
+        p.hesitation_max_4gram_repeat = 4;
+        assert!(!think_freeze_tripped(&body, &p));
+
+        // Uniform padding 4-gram [7, 7, 7, 7] is ignored.
+        let pad_body: Vec<i32> = (0..12)
+            .flat_map(|i| [7, 7, 7, 7, 100 + i])
+            .collect();
+        p.hesitation_max_4gram_repeat = 2;
+        assert!(!think_freeze_tripped(&pad_body, &p));
+
+        // Low unique-4-gram ratio after min_tokens triggers when hesitation_4gram_min_ratio > 0.
+        let mut low_ratio = Vec::with_capacity(80);
+        for i in 0..20 {
+            low_ratio.push(i);
+        }
+        // Append 20 repeats of two 4-grams (distinct from short periodic loop of period <=4).
+        for i in 0..15 {
+            if i % 2 == 0 {
+                low_ratio.extend_from_slice(&[500, 501, 502, 503]);
+            } else {
+                low_ratio.extend_from_slice(&[600, 601, 602, 603]);
+            }
+        }
+        p.hesitation_max_4gram_repeat = 99;
+        p.hesitation_4gram_min_ratio = 0.85;
+        assert!(think_freeze_tripped(&low_ratio, &p));
+        p.hesitation_4gram_min_ratio = 0.0;
+        assert!(!think_freeze_tripped(&low_ratio, &p));
+
+        // Min-token floor prevents short derivations from tripping early.
+        p.hesitation_max_4gram_repeat = 3;
+        p.hesitation_min_tokens = 384;
+        assert!(!think_freeze_tripped(&body, &p));
+        let mut long_body: Vec<i32> = (1000..1360).collect();
+        long_body.extend_from_slice(&body);
+        assert!(long_body.len() >= 384);
+        assert!(think_freeze_tripped(&long_body, &p));
     }
 }

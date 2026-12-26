@@ -432,20 +432,21 @@ TEST(bf16_and_four_bit_containers_keep_their_graphs) {
      * native BF16 glm_router.weight with w_dtype="bf16" when stored BF16 +
      * Subtask 2B router_fuse = 1 (router_sigmoid_group_topk_scatter) +
      * v3.4.0 mw.sgate RAD_BUF_PERSIST + GlmMtp op_copy removal + RADIANCE_MTP_EH_SHARD=1 +
-     * L72 d.moe AR+RMSNorm fold into mt.op_norm. */
+     * L72 d.moe AR+RMSNorm fold into mt.op_norm +
+     * v3.5.0 step-local final_hidden and mtp.hidden declared RAD_BUF_TRANSIENT. */
     const Case cases[] = {
-        { false, false, 1, 0, (uint64_t)-6193943408519060258LL },
-        { false, false, 2, 0, 2789344251063963511ull },
-        { false, false, 2, 1, 5506492852536175183ull },
-        { false, true,  1, 0, 742338659840118129ull },
-        { false, true,  2, 0, (uint64_t)-1854644955002823645LL },
-        { false, true,  2, 1, 7302306357293521431ull },
-        { true,  false, 1, 0, (uint64_t)-1005322347240264023LL },
-        { true,  false, 2, 0, (uint64_t)-7132743354198156291LL },
-        { true,  false, 2, 1, (uint64_t)-2801349058287543505LL },
-        { true,  true,  1, 0, (uint64_t)-2008256228636228536LL },
-        { true,  true,  2, 0, 1921112994668030724ull },
-        { true,  true,  2, 1, 2818824376214224304ull },
+        { false, false, 1, 0, 127026761897358967ull },
+        { false, false, 2, 0, 562699873445606248ull },
+        { false, false, 2, 1, (uint64_t)-509225159279041796LL },
+        { false, true,  1, 0, 3905903503914634120ull },
+        { false, true,  2, 0, (uint64_t)-618853623282747476LL },
+        { false, true,  2, 1, 4172723336598421744ull },
+        { true,  false, 1, 0, (uint64_t)-6568829183061754631LL },
+        { true,  false, 2, 0, 3138701303521870321ull },
+        { true,  false, 2, 1, 2920601615577198227ull },
+        { true,  true,  1, 0, 1948660679255758392ull },
+        { true,  true,  2, 0, (uint64_t)-7568951285793584676LL },
+        { true,  true,  2, 1, (uint64_t)-8614132471115329496LL },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();
@@ -1194,7 +1195,7 @@ TEST(tiled_shape_probe_matches_real_declare_and_32768_plans) {
         CHECK_PASSES(real_b, v);
     }
 
-    /* real max_tok <= 8192 must keep tile_i32 undeclared (identical to main). */
+    /* real max_tok <= 8192 must keep tile_i32 and mrope_i32 undeclared. */
     {
         RadBuilder small_b;
         flash_w4nl64_encs(&small_b);
@@ -1202,6 +1203,243 @@ TEST(tiled_shape_probe_matches_real_declare_and_32768_plans) {
         small_ctx.max_tok = 8192;
         REQUIRE_EQ(bailing_hybrid::declare(&small_b, mk.meta(), &small_ctx), RAD_OK);
         CHECK(find_b(small_b, "tile_i32") == nullptr);
+        CHECK(find_b(small_b, "mrope_i32") == nullptr);
+    }
+}
+
+TEST(chunked_32k_and_step_local_transient_hidden) {
+    /* Default GlmMtp keeps persist_hidden=true for other callers (glm5next). */
+    CHECK(rad::arch::GlmMtp{}.persist_hidden);
+
+    MetaKV mk = ling32_meta();
+    RadBuilder b;
+    flash_w4nl64_encs(&b);
+    RadBuildCtx ctx = ling_ctx(0, 2);
+    ctx.max_tok = 32768;
+    ctx.max_seqs = 4;
+    ctx.max_spec = 3;
+    REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const bailing_hybrid::Model& m = bailing_hybrid::g_model[0];
+    CHECK_EQ(m.dense_tok, 8192LL);
+    CHECK_EQ(m.shexp_tok, 8192LL);
+    CHECK_EQ(m.mla_tok, 8192LL);
+
+    /* Step-local final_hidden and mtp.hidden are transient; only ecnt and shared_one persist. */
+    const RecBuf* fh = find_b(b, "final_hidden");
+    const RecBuf* mh = find_b(b, "mtp.hidden");
+    const RecBuf* ec = find_b(b, "expert_counts");
+    const RecBuf* sg = find_b(b, "shared_one");
+    REQUIRE(fh && mh && ec && sg);
+    CHECK_EQ(fh->d.kind, (int)RAD_BUF_TRANSIENT);
+    CHECK_EQ(mh->d.kind, (int)RAD_BUF_TRANSIENT);
+    CHECK_EQ(ec->d.kind, (int)RAD_BUF_PERSIST);
+    CHECK_EQ(sg->d.kind, (int)RAD_BUF_PERSIST);
+
+    /* Dense FFN, shared expert, and all 9 MLA buffers stay capped at 8192 rows at max_tok=32768. */
+    for (const char* n : { "dense_gate_up", "dense_ff", "dense_ff.q8",
+                           "shared_gate_up", "shared_ff", "shared_ff.q8", "shared_out",
+                           "mla_q_a", "mla_q_rope", "mla_q_nope", "mla_row",
+                           "mla_q_latent", "mla_gate", "mla_attn_latent",
+                           "mla_value", "mla_value.q8" }) {
+        const RecBuf* rb = find_b(b, n);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->d.shape[0], 8192LL);
+    }
+    REQUIRE(find_b(b, "mrope_i32") != nullptr);
+
+    /* Single-seq 32K, multi-seq 32K, tail-1 slice (16385), mixed M-RoPE 32K, and MTP kv_only. */
+    {
+        auto pf1 = kit(b, {}, { 32768 }, 0);
+        auto pf2 = kit(b, {}, { 16384, 16384 }, 0);
+        auto pf_tail = kit(b, {}, { 16385 }, 4096);
+        for (const Kit* k : { pf1.get(), pf2.get(), pf_tail.get() }) {
+            auto v = run_passes(b, bailing_hybrid::step, { k }, 0, 2);
+            CHECK_PASSES(b, v);
+        }
+    }
+    {
+        auto pf_mr = kit(b, {}, { 16384 }, 0);
+        std::vector<int32_t> rpos(3 * 16384, 0);
+        pf_mr->b.rope_pos = rpos.data();
+        pf_mr->b.rope_mixed = 1;
+        auto v = run_passes(b, bailing_hybrid::step, { pf_mr.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+    }
+    {
+        auto mtp_kv = kit(b, {}, { 16384 }, 0);
+        mtp_kv->b.draft_pass = -1;
+        mtp_kv->b.n_draft_out = 0;
+        mtp_kv->b.n_out = 0;
+        auto v = run_passes(b, bailing_hybrid::step, { mtp_kv.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+    }
+
+    /* Env overrides: custom 4096 dense/shexp caps and MLA chunking disabled. */
+    {
+        setenv("RADIANCE_LING_DENSE_PASS_ROWS", "4096", 1);
+        setenv("RADIANCE_LING_SHEXP_PASS_ROWS", "4096", 1);
+        setenv("RADIANCE_LING_MLA_CHUNK", "0", 1);
+        RadBuilder cb;
+        flash_w4nl64_encs(&cb);
+        REQUIRE_EQ(bailing_hybrid::declare(&cb, mk.meta(), &ctx), RAD_OK);
+        unsetenv("RADIANCE_LING_DENSE_PASS_ROWS");
+        unsetenv("RADIANCE_LING_SHEXP_PASS_ROWS");
+        unsetenv("RADIANCE_LING_MLA_CHUNK");
+        const bailing_hybrid::Model& cm = bailing_hybrid::g_model[0];
+        CHECK_EQ(cm.dense_tok, 4096LL);
+        CHECK_EQ(cm.shexp_tok, 4096LL);
+        CHECK_EQ(cm.mla_tok, 32768LL);
+        CHECK_EQ(find_b(cb, "dense_gate_up")->d.shape[0], 4096LL);
+        CHECK_EQ(find_b(cb, "shared_out")->d.shape[0], 4096LL);
+        CHECK_EQ(find_b(cb, "mla_q_latent")->d.shape[0], 32768LL);
+        CHECK_EQ(find_b(cb, "mla_attn_latent")->d.shape[0], 32768LL);
+        CHECK_EQ(cm.layers[4].moe.c.rows, 4096LL);
+        auto pf = kit(cb, {}, { 16384 }, 0);
+        auto v = run_passes(cb, bailing_hybrid::step, { pf.get() }, 0, 2);
+        CHECK_PASSES(cb, v);
+    }
+}
+
+TEST(ling32_mtp_coupled_declare_and_step) {
+    MetaKV mk = ling32_meta();
+
+    /* Uncoupled default declares zero coupled MTP ops or planes. */
+    {
+        RadBuilder b;
+        flash_w4nl64_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        ctx.max_spec = 3;
+        ctx.draft_coupling = 0;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "mtp_couple_propose"), 0);
+        CHECK_EQ(count_op(b, "row_topk"), 0);
+        CHECK_EQ(count_op(b, "row_topk_merge"), 0);
+        CHECK(find_b(b, "mtp.mtp_couple_draws") == nullptr);
+        CHECK(find_b(b, "mtp.mtp_couple_state") == nullptr);
+        CHECK(find_b(b, "mtp.didx") == nullptr);
+        CHECK_EQ(b.drafter.proposal, (rad_buf)0);
+    }
+
+    /* TP=1 coupled MTP: row_topk (f32, R=8, no merge), mtp_couple_propose x max_spec, persistent planes. */
+    {
+        RadBuilder b;
+        flash_w4nl64_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 1);
+        ctx.max_spec = 3;
+        ctx.draft_coupling = 1;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const bailing_hybrid::Model& m = bailing_hybrid::g_model[0];
+        CHECK(m.mtp.coupled);
+        CHECK_EQ(count_op(b, "row_topk"), 1);
+        CHECK_EQ(count_op(b, "all_gather"), 0);
+        CHECK_EQ(count_op(b, "row_topk_merge"), 0);
+        CHECK_EQ(count_op(b, "mtp_couple_propose"), 3);
+        const RecOp* topk = find_op(b, "row_topk");
+        REQUIRE(topk != nullptr);
+        CHECK_EQ(pstr(topk, "dtype"), std::string("f32"));
+        CHECK_EQ(param(topk, "R")->ival, 8);
+        for (int i = 0; i < 3; ++i) {
+            const RecOp* cp = find_op(b, "mtp_couple_propose", i);
+            REQUIRE(cp != nullptr);
+            CHECK_EQ(param(cp, "n_vocab")->ival, m.g.n_vocab_all);
+            CHECK_EQ(param(cp, "round")->ival, i + 1);
+            CHECK_EQ(param(cp, "max_rounds")->ival, 3);
+        }
+        const RecBuf* didx = find_b(b, "mtp.didx");
+        const RecBuf* draws = find_b(b, "mtp.mtp_couple_draws");
+        const RecBuf* state = find_b(b, "mtp.mtp_couple_state");
+        REQUIRE(didx && draws && state);
+        CHECK_EQ(didx->d.kind, (int)RAD_BUF_PERSIST);
+        CHECK_EQ(draws->d.kind, (int)RAD_BUF_PERSIST);
+        CHECK_EQ(state->d.kind, (int)RAD_BUF_PERSIST);
+        CHECK_EQ(b.drafter.proposal, m.mtp.didx);
+        CHECK_EQ(b.drafter.proposal_pitch, 8);
+    }
+
+    /* TP=2 coupled MTP at max_spec=3 and max_spec=7 (covers --draft-suffix on), plus shape_probe parity. */
+    for (int max_spec : { 3, 7 }) {
+        RadBuilder b;
+        flash_w4nl64_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        ctx.max_spec = max_spec;
+        ctx.draft_coupling = 1;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const bailing_hybrid::Model& m = bailing_hybrid::g_model[0];
+        CHECK_EQ(count_op(b, "row_topk"), 1);
+        CHECK_EQ(count_op(b, "row_topk_merge"), 1);
+        CHECK_EQ(count_op(b, "mtp_couple_propose"), max_spec);
+        const RecOp* topk = find_op(b, "row_topk");
+        const RecOp* merge = find_op(b, "row_topk_merge");
+        REQUIRE(topk && merge);
+        CHECK(param(topk, "vocab_off") != nullptr);
+        CHECK_EQ(pstr(merge, "dtype"), std::string("f32"));
+        bool found_ag16 = false;
+        for (const RecOp& o : b.ops)
+            if (o.op == "all_gather" && param(&o, "row") && param(&o, "row")->ival == 16)
+                found_ag16 = true;
+        CHECK(found_ag16);
+        CHECK_EQ(b.drafter.proposal, m.mtp.didx);
+        CHECK_EQ(b.drafter.proposal_pitch, 8);
+
+        /* shape_probe buffer-list parity for TP=2 coupled MTP. */
+        RadBuilder pb;
+        flash_w4nl64_encs(&pb);
+        RadBuildCtx pctx = ctx;
+        pctx.max_tok = 32;
+        pctx.shape_probe = 1;
+        REQUIRE_EQ(bailing_hybrid::declare(&pb, mk.meta(), &pctx), RAD_OK);
+        REQUIRE_EQ(pb.bufs.size(), b.bufs.size());
+        for (size_t i = 0; i < b.bufs.size(); ++i) CHECK_EQ(pb.bufs[i].name, b.bufs[i].name);
+
+        if (max_spec == 3) {
+            for (int rk = 0; rk < 2; ++rk) {
+                RadBuilder br;
+                flash_w4nl64_encs(&br);
+                RadBuildCtx rctx = ling_ctx(rk, 2);
+                rctx.max_spec = 3;
+                rctx.draft_coupling = 1;
+                REQUIRE_EQ(bailing_hybrid::declare(&br, mk.meta(), &rctx), RAD_OK);
+                std::vector<int32_t> sids = { 0 };
+                std::vector<int32_t> out_ids = { 0 };
+                std::vector<int32_t> d_out_ids = { 0 };
+                auto trunk = kit(br, {}, { 4 }, 0);
+                auto hist = kit(br, {}, { 4 }, 0);
+                hist->b.draft_pass = -1;
+                hist->b.n_out = 1;
+                hist->b.out_ids = out_ids.data();
+                hist->b.n_draft_out = 1;
+                hist->b.draft_out_ids = d_out_ids.data();
+                hist->b.seq_ids = sids.data();
+                auto dr2 = kit(br, { 1 }, {}, 4);
+                dr2->b.draft_pass = 2;
+                dr2->b.seq_ids = sids.data();
+                auto dr3 = kit(br, { 1 }, {}, 5);
+                dr3->b.draft_pass = 3;
+                dr3->b.seq_ids = sids.data();
+                auto v = run_passes(br, bailing_hybrid::step,
+                                    { trunk.get(), hist.get(), dr2.get(), dr3.get() }, rk, 2);
+                CHECK_PASSES(br, v);
+            }
+        }
+    }
+
+    /* Negative guards: depth > RAD_MTP_COUPLE_MAX_ROUNDS and missing mtp_couple_propose. */
+    {
+        RadBuilder b;
+        flash_w4nl64_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        ctx.max_spec = RAD_MTP_COUPLE_MAX_ROUNDS + 1;
+        ctx.draft_coupling = 1;
+        CHECK_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+    {
+        RadBuilder b;
+        flash_w4nl64_encs(&b);
+        b.undeclared.insert("mtp_couple_propose");
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        ctx.max_spec = 3;
+        ctx.draft_coupling = 1;
+        CHECK_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_E_UNSUPPORTED);
     }
 }
 

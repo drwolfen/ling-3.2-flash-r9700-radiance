@@ -2,6 +2,7 @@
 #include "place/stager.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace rad {
 
@@ -70,10 +71,13 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     if (layers_.empty()) return RAD_OK;
 
     first_of_.assign(prog.ops.size(), -1);
-    last_of_.assign(prog.ops.size(), -1);
+    span_of_.assign(prog.ops.size(), -1);
     for (size_t i = 0; i < layers_.size(); ++i) {
         if ((size_t)layers_[i].first_op < first_of_.size()) first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
-        if ((size_t)layers_[i].last_op < last_of_.size()) last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
+        /* Spans do not interleave (checked above), so an op is in at most one. */
+        for (int32_t op = std::max<int32_t>(layers_[i].first_op, 0);
+             op <= layers_[i].last_op && (size_t)op < span_of_.size(); ++op)
+            span_of_[(size_t)op] = (int32_t)i;
     }
 
     mover_ = mover;
@@ -228,7 +232,12 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     int64_t unit = 0;
     const int64_t need = mover_->stage_need(L.units, &unit);
     if (need <= 0) { *got = kNone; return RAD_OK; }
-    if (!now && need > (ring_ * 3) / 5) return RAD_OK;
+    static const int64_t max_frac = [] {
+        const char* s = std::getenv("RADIANCE_STAGER_MAX_FRAC");
+        const long v = (s && *s) ? std::atol(s) : 60L;
+        return (v >= 40 && v <= 95) ? (int64_t)v : 60L;
+    }();
+    if (!now && need > (ring_ * max_frac) / 100) return RAD_OK;
     /* A place that wraps past the region's end is two stretches, and the first may end with less
      * room than a unit, so it asks for one unit extra. */
     const int64_t want = head_ % ring_ + need > ring_ ? need + unit : need;
@@ -309,9 +318,8 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
         Place& p = place_[i];
         if (!p.retired && p.li == li) RAD_TRY(rad_event_wait(s, p.done));
     }
-    /* Earlier layers are done: every pass of rows issued their last op and recorded `free`, and
-     * layers do not interleave. They are retired here, not at their last op, which may repeat for
-     * another pass of rows. */
+    /* The next layer cannot interleave with previous ones. Only now is the last
+     * recorded read final, including any repeated passes over rows. */
     for (int32_t i : ring_order_) {
         Place& p = place_[i];
         if (!p.retired && p.li < li && p.read) retire(p);
@@ -324,12 +332,12 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     return RAD_OK;
 }
 
-/* A layer's last op: record `free` behind it so a lapping copy can start as early as possible.
- * The op may repeat for another pass of rows, moving `free` again, which is why the copies are
- * retired only when the next layer starts. */
+/* Alternative projections may skip the last declared reader. Move the free
+ * event behind each issued op in the span, on its own stream. The place stays
+ * published until the next layer starts, even across repeated row tiles. */
 int PrefillStager::after_op(rad_op h, RadStream s) {
-    if ((size_t)h >= last_of_.size()) return RAD_OK;
-    const int32_t li = last_of_[(size_t)h];
+    if ((size_t)h >= span_of_.size()) return RAD_OK;
+    const int32_t li = span_of_[(size_t)h];
     if (li < 0) return RAD_OK;
     for (int32_t i : ring_order_) {
         Place& p = place_[i];

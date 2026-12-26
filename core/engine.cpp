@@ -1200,7 +1200,7 @@ void Engine::tiering_dispatch(Rank& r, int step) {
             swaps.clear();
             if (r.heat.step(&swaps) < 0) return;
             /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
-            r.mover.swap_demand((int64_t)swaps.size());
+            r.mover.swap_demand(swaps);
             for (const Swap& s : swaps) {
                 /* Contract: every proposed unit is busy until `issue` takes it or `abandon`
                  * returns it; a dropped proposal stays busy forever. */
@@ -2749,6 +2749,7 @@ int Engine::arena_step(const RadBatch* b) {
      * step's end. Never for a step issued ahead (a decode step whose plan the scheduler does not
      * hold). */
     const bool more = b->phase != RAD_PHASE_DECODE && sched_.prefill_continues();
+    arena_prefill_cont_ = more;
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         auto& r = ranks_[ri];
         const int64_t allow = r->arena_lent[(size_t)level];
@@ -2799,13 +2800,27 @@ void Engine::issue_planned_copy(TierPump& P) {
 
 int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_, rows); }
 
+static uint64_t arena_hold_ns(bool prefill_cont) {
+    static const int64_t env_ms = []() -> int64_t {
+        const char* s = std::getenv("RADIANCE_ARENA_HOLD_MS");
+        if (!s || !*s) return -1;
+        char* end = nullptr;
+        const long long v = std::strtoll(s, &end, 10);
+        if (end == s || *end != '\0' || v < 0) return -1;
+        return (int64_t)v;
+    }();
+    if (env_ms >= 0) return (uint64_t)env_ms * 1000000ull;
+    return prefill_cont ? 2000000000ull : 50000000ull;
+}
+
 /* The arena loan grows only after large steps stop. A prefill is chunks with decode steps between,
  * and lending after every chunk would refill and recall the slab each time. So the floor (the
- * largest step seen) holds for two seconds after it was last reached, then falls to the latest
- * step's size. */
+ * largest step seen) holds for RADIANCE_ARENA_HOLD_MS (default 2000 ms while prefill continues,
+ * 50 ms otherwise) after it was last reached, then falls to the latest step's size. */
 void Engine::arena_tick(uint64_t now_ns) {
     if (arena_rows_.size() <= 1) return;
-    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > 2000000000ull) {
+    const uint64_t hold_ns = arena_hold_ns(arena_prefill_cont_);
+    if (arena_last_ < arena_floor_ && now_ns - arena_floor_ns_ > hold_ns) {
         arena_floor_ = arena_last_;
         arena_floor_ns_ = now_ns;
     }
@@ -3164,9 +3179,12 @@ void Engine::prefix_file_save() {
     while (ranks_[0]->tiers.writeback_waiting() && flush_copies()) {}
     PrefixCache::FileStats st;
     const int rc = ranks_[0]->prefix.save(cfg_.prefix_cache_save, id, ck_store_.mem_arena(), &st);
-    if (rc == RAD_OK)
-        note_prefix_file("saved", cfg_.prefix_cache_save, st, ranks_[0]->prefix.block_size(), t0);
-    else if (rc == RAD_E_UNSUPPORTED)
+    if (rc == RAD_OK) {
+        if (st.entries == 0 && st.snapshots == 0 && st.sessions == 0 && st.bytes == 0)
+            RAD_INFO("prefix cache: nothing saved to %s", cfg_.prefix_cache_save.c_str());
+        else
+            note_prefix_file("saved", cfg_.prefix_cache_save, st, ranks_[0]->prefix.block_size(), t0);
+    } else if (rc == RAD_E_UNSUPPORTED)
         RAD_WARN("prefix cache: --prefix-cache-save without a host tier (--prefix-cache-mib) "
                  "saves nothing");
 }
@@ -3205,7 +3223,10 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
         if (why) *why = fmt("writing %s failed (%s)", target.c_str(), rad_strerror(rc));
         return rc;
     }
-    note_prefix_file("saved", target, st, block, t0);
+    if (st.entries == 0 && st.snapshots == 0 && st.sessions == 0 && st.bytes == 0)
+        RAD_INFO("prefix cache: nothing saved to %s", target.c_str());
+    else
+        note_prefix_file("saved", target, st, block, t0);
     if (out) {
         out->path      = target;
         out->entries   = st.entries;

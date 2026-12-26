@@ -497,12 +497,13 @@ int Engine::depth_observe_upto(int round, int n, const StepOut& so) {
             const auto t2 = std::chrono::steady_clock::now();
             depth_stats_.wait_us += std::chrono::duration<double, std::micro>(t2 - t0).count();
             /* The card's cycle by the last step's depth: the host waits for every step's first
-             * statistic, so two of them in a row are one cycle apart. A gap of 30 ms or more is
-             * no decode cycle (an idle engine, or the next request's prefill, in between). */
+             * statistic, so two of them in a row are one cycle apart. A gap of 250 ms or more is
+             * no decode cycle (an idle engine, or a long prefill, in between). Previously 30 ms
+             * dropped 100% of samples on 400B+ MoE models whose decode cycle is ~45-70 ms. */
             if (r == 1) {
                 const double us = std::chrono::duration<double, std::micro>(t2 - depth_e1_).count();
                 if (q == 1 && depth_last_ >= 1 && depth_last_ <= (int)RAD_MTP_COUPLE_MAX_ROUNDS &&
-                    us > 0 && us < 30000.0) {
+                    us > 0 && us < 250000.0) {
                     depth_stats_.cyc_us[depth_last_] += us;
                     ++depth_stats_.cyc_n[depth_last_];
                 }

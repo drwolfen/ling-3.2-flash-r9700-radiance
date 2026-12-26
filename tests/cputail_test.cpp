@@ -1049,9 +1049,11 @@ TEST(static_first_work_split_covers_every_item_exactly_once) {
         }
     }
     CHECK_EQ(ct_prefill_max(), 256);
-    CHECK_EQ(kCtMaxRows, 256);
+    CHECK_EQ(kCtMaxRows, 4096);
     CHECK_EQ(kCtMaxSlots, 2048);
+    CHECK_EQ(kCtMaxPostSlots, 32768);
     CHECK_EQ(kCtMaxJobs, 512);
+    CHECK_EQ(kCtMaxPools, 16);
 }
 
 TEST(pool_w4nl64_multi_token_exercises_2w_and_phase_b_split) {
@@ -1521,6 +1523,378 @@ TEST(pool_wide_256_rows_2048_slots_matches_scalar_both_modes) {
         CHECK(rel < 1e-2);
     }
     p.stop();
+}
+
+TEST(dot_1w_w4nl64_unpacked_reuse_matches_scalar_for_nr_9_to_64) {
+    const int isa = ct_isa();
+    if (isa != 2 && isa != 3) SKIP("host lacks AVX-512BW");
+    static constexpr int8_t kMag[8] = { 6, 17, 29, 42, 58, 74, 95, 116 };
+    static constexpr float kUnit = 0x1p-13f * 0.18965f;
+    auto w4_val = [&](uint8_t nib) -> int {
+        const int m = kMag[nib & 7u];
+        return (nib & 8u) ? -m : m;
+    };
+    /* Cover nb=5 (Phase C fc=640), nb=32 (Phase A E=4096), and nb=40 (multi-chunk kTileNb=32). */
+    for (int nb : { 5, 32, 40 }) {
+        const int E = nb * 128;
+        const int64_t w_stride = E / 2;
+        const int64_t s_stride = E / 64;
+        std::vector<uint8_t> w((size_t)w_stride);
+        std::vector<uint8_t> ws((size_t)s_stride);
+        for (auto& c : w) c = (uint8_t)(rnd() & 0xFFu);
+        for (auto& s : ws) s = (uint8_t)(0x24u + (rnd() % 24u));
+
+        const int max_nr = 64;
+        std::vector<std::vector<int8_t>> aq_raw(max_nr, std::vector<int8_t>((size_t)E));
+        std::vector<CtAlignedBuf<int8_t>> aq_lo(max_nr), aq_hi(max_nr);
+        std::vector<std::vector<float>> asc(max_nr, std::vector<float>((size_t)nb));
+        const int8_t* lo_p[max_nr];
+        const int8_t* hi_p[max_nr];
+        const float* sc_p[max_nr];
+        for (int r = 0; r < max_nr; ++r) {
+            aq_lo[r].assign((size_t)(E / 2), 0);
+            aq_hi[r].assign((size_t)(E / 2), 0);
+            for (int i = 0; i < E; ++i) aq_raw[r][(size_t)i] = (int8_t)((int)(rnd() % 256u) - 128);
+            for (int g = 0; g < E; g += 8)
+                for (int j = 0; j < 4; ++j) {
+                    const int8_t a0 = aq_raw[r][(size_t)(g + j)];
+                    const int8_t a1 = aq_raw[r][(size_t)(g + 4 + j)];
+                    aq_lo[r][(size_t)((g >> 1) + j)] = a0 == (int8_t)-128 ? (int8_t)-127 : a0;
+                    aq_hi[r][(size_t)((g >> 1) + j)] = a1 == (int8_t)-128 ? (int8_t)-127 : a1;
+                }
+            for (int b = 0; b < nb; ++b)
+                asc[r][(size_t)b] = 0.005f + 0.01f * (float)(rnd() % 1000u) / 1000.0f;
+            lo_p[r] = aq_lo[r].data();
+            hi_p[r] = aq_hi[r].data();
+            sc_p[r] = asc[r].data();
+        }
+        for (int ash : { 0, 1 }) {
+            for (int nr : { 8, 9, 15, 16, 32, 64 }) {
+                float got[max_nr] = {};
+                REQUIRE(ct_dot_1w_w4nl64_test(w.data(), ws.data(), nb, lo_p, hi_p, sc_p, ash, nr,
+                                              got));
+                double d2 = 0.0, r2 = 0.0;
+                for (int r = 0; r < nr; ++r) {
+                    float ref = 0.0f;
+                    for (int g64 = 0; g64 < E / 64; ++g64) {
+                        int32_t s = 0;
+                        const uint8_t* wp = w.data() + g64 * 32;
+                        for (int dw = 0; dw < 8; ++dw)
+                            for (int j = 0; j < 4; ++j) {
+                                const uint8_t by = wp[dw * 4 + j];
+                                int c0 = aq_raw[r][(size_t)(g64 * 64 + dw * 8 + j)];
+                                int c1 = aq_raw[r][(size_t)(g64 * 64 + dw * 8 + 4 + j)];
+                                if (c0 == -128) c0 = -127;
+                                if (c1 == -128) c1 = -127;
+                                s += c0 * w4_val(by & 0xFu) + c1 * w4_val(by >> 4);
+                            }
+                        const float wsc = rad_fp8e4m3_to_f32(ws[(size_t)g64]) * kUnit;
+                        ref += (float)s * (asc[r][(size_t)((g64 / 2) >> ash)] * wsc);
+                    }
+                    const double diff = (double)got[r] - (double)ref;
+                    d2 += diff * diff;
+                    r2 += (double)ref * (double)ref;
+                }
+                const double rel = r2 > 0.0 ? std::sqrt(d2 / r2) : 0.0;
+                CHECK(rel < 1e-6);
+            }
+        }
+    }
+}
+
+TEST(pool_w4nl64_parallel_prep_and_phase_c_pack_match_scalar) {
+    if (!have_vnni()) SKIP("the host has no supported CPU-tail ISA");
+    static constexpr int8_t kMag[8] = { 6, 17, 29, 42, 58, 74, 95, 116 };
+    static constexpr float kUnit = 0x1p-13f * 0.18965f;
+    auto w4_val = [&](uint8_t nib) -> int {
+        const int m = kMag[nib & 7u];
+        return (nib & 8u) ? -m : m;
+    };
+    /* Exercise parallel prep_w4_sel (rows > 8 && n_thr > 1), unpacked weight reuse (nr >= 9),
+     * and Phase C contiguous output packing into x.plane at rows = 16, 64, 256. */
+    const int64_t E = 256, fc = 128;
+    const int n_ex = 4;
+    struct W4Ex { std::vector<uint8_t> gu, dn, gus, dns; };
+    std::vector<W4Ex> ex((size_t)n_ex);
+    for (int e = 0; e < n_ex; ++e) {
+        ex[(size_t)e].gu.resize((size_t)(2 * fc * (E / 2)));
+        ex[(size_t)e].dn.resize((size_t)(E * (fc / 2)));
+        ex[(size_t)e].gus.resize((size_t)(2 * fc * (E / 64)));
+        ex[(size_t)e].dns.resize((size_t)(E * (fc / 64)));
+        for (auto& c : ex[(size_t)e].gu) c = (uint8_t)(rnd() & 0xFFu);
+        for (auto& c : ex[(size_t)e].dn) c = (uint8_t)(rnd() & 0xFFu);
+        for (auto& s : ex[(size_t)e].gus) s = (uint8_t)(0x24u + (rnd() % 24u));
+        for (auto& s : ex[(size_t)e].dns) s = (uint8_t)(0x24u + (rnd() % 24u));
+    }
+    auto ref_dot = [&](const uint8_t* w, const uint8_t* ws, int nb, const int8_t* a,
+                       const float* asc) -> float {
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b)
+            for (int h = 0; h < 2; ++h) {
+                int32_t s = 0;
+                const uint8_t* wp = w + (size_t)b * 64 + h * 32;
+                const int8_t* ap = a + (size_t)b * 128 + h * 64;
+                for (int dw = 0; dw < 8; ++dw)
+                    for (int j = 0; j < 4; ++j) {
+                        const uint8_t by = wp[dw * 4 + j];
+                        int a0 = ap[dw * 8 + j];
+                        int a1 = ap[dw * 8 + 4 + j];
+                        if (a0 == -128) a0 = -127;
+                        if (a1 == -128) a1 = -127;
+                        s += a0 * w4_val(by & 0xFu) + a1 * w4_val(by >> 4);
+                    }
+                acc += (float)s * (asc[b] * (rad_fp8e4m3_to_f32(ws[2 * b + h]) * kUnit));
+            }
+        return acc;
+    };
+
+    Pool p(4);
+    const int layer = 8;
+    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = fc;
+    p.x.layers[(size_t)layer].wmax = fc;
+    p.x.layers[(size_t)layer].fmt = kCtFmtW4nl64;
+    p.start();
+
+    uint32_t seq = 0;
+    for (int rows : { 16, 64, 256 }) {
+        CtBox* b = p.box.get();
+        b->n_jobs = n_ex;
+        const int per = rows / n_ex;
+        int row0 = 0;
+        for (int e = 0; e < n_ex; ++e) {
+            b->jobs[e] = { (uint64_t)(uintptr_t)ex[(size_t)e].gu.data(),
+                           (uint64_t)(uintptr_t)ex[(size_t)e].gus.data(),
+                           (uint64_t)(uintptr_t)ex[(size_t)e].dn.data(),
+                           (uint64_t)(uintptr_t)ex[(size_t)e].dns.data(),
+                           e & 1, row0, per, 0 };
+            for (int i = 0; i < per; ++i) b->slot[row0 + i] = e * per + i;
+            row0 += per;
+        }
+        b->rows = rows; b->top_k = 1; b->layer = layer;
+        b->n_embd = (int32_t)E; b->a_group = 128; b->check = 0;
+        b->fmt = kCtFmtW4nl64; b->swiglu_step = 0; b->swiglu_limit = 0.0f;
+        for (int i = 0; i < rows * (int)E; ++i) b->aq[i] = (int8_t)((int)(rnd() % 256u) - 128);
+        for (int i = 0; i < rows * (int)(E / 128); ++i)
+            b->as[i] = 0.005f + 0.01f * (float)(rnd() % 1000u) / 1000.0f;
+        std::fill(p.plane.begin(), p.plane.begin() + (size_t)(rows + 1) * E, (uint16_t)0xFFFF);
+        __atomic_store_n(&b->seq, ++seq, __ATOMIC_RELEASE);
+        REQUIRE(p.wait_done(seq, 5000));
+
+        double d2 = 0.0, r2 = 0.0;
+        for (int e = 0; e < n_ex; ++e) {
+            for (int i = 0; i < per; ++i) {
+                const int r = e * per + i;
+                const int8_t* a = b->aq + (size_t)r * E;
+                const float* as = b->as + (size_t)r * (E / 128);
+                std::vector<float> g((size_t)(2 * fc)), v((size_t)fc);
+                for (int64_t n = 0; n < 2 * fc; ++n)
+                    g[(size_t)n] = bfr(ref_dot(ex[(size_t)e].gu.data() + (size_t)n * (E / 2),
+                                               ex[(size_t)e].gus.data() + (size_t)n * (E / 64),
+                                               (int)(E / 128), a, as));
+                for (int64_t j = 0; j < fc; ++j)
+                    v[(size_t)j] = bfr(g[(size_t)j] / (1.0f + std::exp(-g[(size_t)j])) *
+                                       g[(size_t)(fc + j)]);
+                float* ptr = v.data();
+                for (int h = 1; h < 128; h <<= 1)
+                    for (int ii = 0; ii < 128; ii += 2 * h)
+                        for (int jj = ii; jj < ii + h; ++jj) {
+                            const float l = ptr[jj], rr = ptr[jj + h];
+                            ptr[jj] = l + rr; ptr[jj + h] = l - rr;
+                        }
+                float amax = 0.f;
+                for (int j = 0; j < 128; ++j) amax = std::max(amax, std::fabs(ptr[j]));
+                const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
+                int8_t q[128];
+                for (int j = 0; j < 128; ++j)
+                    q[j] = (int8_t)std::nearbyint(std::clamp(ptr[j] * inv, -127.f, 127.f));
+                for (int64_t n = 0; n < E; ++n) {
+                    const double w = bfr(ref_dot(ex[(size_t)e].dn.data() + (size_t)n * (fc / 2),
+                                                 ex[(size_t)e].dns.data() + (size_t)n * (fc / 64),
+                                                 1, q, &sc));
+                    const double gg = rad_bf16_to_f32(p.plane[(size_t)r * E + n]);
+                    d2 += (gg - w) * (gg - w);
+                    r2 += w * w;
+                }
+            }
+        }
+        for (size_t i = (size_t)rows * E; i < (size_t)(rows + 1) * E; ++i)
+            CHECK_EQ(p.plane[i], (uint16_t)0xFFFF);
+        const double rel = r2 > 0.0 ? std::sqrt(d2 / r2) : 0.0;
+        std::printf("  w4nl64 par_prep+pack rows=%d: rel l2 %.3e\n", rows, rel);
+        CHECK(rel < 1e-2);
+    }
+    p.stop();
+}
+
+TEST(numa_phys_cpu_from_list_handles_comma_separated_ranges) {
+    /* Split physical ranges coalesced before separating HT siblings. */
+    for (int id = 0; id < 20; ++id)
+        CHECK_EQ(ct_numa_phys_cpu_from_list("0-11,12-23,48-71\n", 20, id), 4 + id);
+    CHECK_EQ(ct_numa_phys_cpu_from_list("0-11,12-23,48-71", 25, 0), -1);
+    /* Out-of-order ranges sorted & coalesced properly. */
+    for (int id = 0; id < 8; ++id)
+        CHECK_EQ(ct_numa_phys_cpu_from_list("48-71,0-23", 8, id), 16 + id);
+    /* Single-CPU comma entries coalesced. */
+    for (int id = 0; id < 4; ++id)
+        CHECK_EQ(ct_numa_phys_cpu_from_list("0,1,2,3,48,49,50,51", 4, id), id);
+    /* Malformed trailing token rejected cleanly. */
+    CHECK_EQ(ct_numa_phys_cpu_from_list("0-23,bad", 4, 0), -1);
+    CHECK_EQ(ct_numa_phys_cpu_from_list("0-23,", 4, 0), 20);
+}
+
+TEST(ct_aligned_buf_alloc_numa_and_deferred_first_touch_in_worker0) {
+    CtState x;
+    x.rank = 0;
+    x.nthr = 2;
+    std::unique_ptr<CtBox> box(new CtBox());
+    alignas(64) uint32_t done[16] = {};
+    x.box = box.get();
+    x.done = done;
+    x.hst = new CtStats{};
+    x.a_q.alloc_numa(4096, 0);
+    x.a_q_lo.alloc_numa(2048, 0);
+    x.a_q_hi.alloc_numa(2048, 0);
+    x.a_bias.alloc_numa(512, 0);
+    x.a_sc.alloc_numa(32, 0);
+    x.gbuf.alloc_numa(2048, 0);
+    x.q_q.alloc_numa(1024, 0);
+    x.q_q_lo.alloc_numa(512, 0);
+    x.q_q_hi.alloc_numa(512, 0);
+    x.q_bias.alloc_numa(128, 0);
+    x.q_sc.alloc_numa(64, 0);
+    x.defer_scratch_zero = true;
+    x.scratch_ready.store(false, std::memory_order_relaxed);
+    x.eng_idle.store(0);
+    CHECK(((uintptr_t)x.a_q.data() & 63u) == 0u);
+    CHECK(((uintptr_t)x.gbuf.data() & 63u) == 0u);
+    CtState* xs = &x;
+    for (int i = 0; i < x.nthr; ++i) x.thr.emplace_back([xs, i] { ct_worker(*xs, i); });
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!x.scratch_ready.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(x.scratch_ready.load(std::memory_order_acquire));
+    ct_stop_workers(x);
+    delete x.hst;
+}
+
+TEST(ct_select_host_experts_gpu_share_and_prefill_overflow_guards) {
+    /* gpu_share = 0 keeps all eligible host experts. */
+    {
+        int32_t cnt[6] = { 1, 5, 2, 7, 1, 3 };
+        int32_t host[6] = { 1, 1, 1, 1, 1, 1 };
+        int slots = 0;
+        const int nj = ct_select_host_experts(cnt, 6, 512, 0, 5, 0, host, &slots);
+        CHECK_EQ(nj, 6);
+        CHECK_EQ(slots, 19);
+    }
+    /* gpu_share = 2 with min_host = 5 drops top-2 highest-row experts (idx 3 cnt=7, idx 1 cnt=5). */
+    {
+        int32_t cnt[6] = { 1, 5, 2, 7, 1, 3 };
+        int32_t host[6] = { 1, 1, 1, 1, 1, 1 };
+        int slots = 0;
+        const int nj = ct_select_host_experts(cnt, 6, 512, 2, 5, 0, host, &slots);
+        CHECK_EQ(nj, 4);
+        CHECK_EQ(slots, 7);
+        CHECK_EQ(host[1], 0);
+        CHECK_EQ(host[3], 0);
+        CHECK_EQ(host[0], 1);
+        CHECK_EQ(host[2], 1);
+        CHECK_EQ(host[4], 1);
+        CHECK_EQ(host[5], 1);
+    }
+    /* gpu_share skipped when n_host < min_host. */
+    {
+        int32_t cnt[4] = { 1, 5, 2, 7 };
+        int32_t host[4] = { 1, 1, 1, 1 };
+        int slots = 0;
+        const int nj = ct_select_host_experts(cnt, 4, 512, 2, 5, 0, host, &slots);
+        CHECK_EQ(nj, 4);
+        CHECK_EQ(slots, 15);
+    }
+    /* prefill_max_exp_rows = 8 drops experts > 8 before gpu_share runs. */
+    {
+        int32_t cnt[6] = { 2, 12, 6, 20, 4, 8 };
+        int32_t host[6] = { 1, 1, 1, 1, 1, 1 };
+        int slots = 0;
+        /* Remaining after filter: {2, 6, 4, 8} (n_host=4 < min_host=5 -> gpu_share does not fire). */
+        const int nj = ct_select_host_experts(cnt, 6, 512, 1, 5, 8, host, &slots);
+        CHECK_EQ(nj, 4);
+        CHECK_EQ(slots, 20);
+        CHECK_EQ(host[1], 0);
+        CHECK_EQ(host[3], 0);
+        CHECK_EQ(host[5], 1);
+    }
+    /* kCtMaxSlots = 2048 overflow cleanly keeps tail experts on GPU without exceeding 2048. */
+    {
+        std::vector<int32_t> cnt(300, 8);
+        std::vector<int32_t> host(300, 1);
+        int slots = 0;
+        const int nj = ct_select_host_experts(cnt.data(), 300, 512, 0, 5, 8, host.data(), &slots);
+        CHECK_EQ(nj, 256);
+        CHECK_EQ(slots, kCtMaxSlots);
+        CHECK_EQ(host[255], 1);
+        CHECK_EQ(host[256], 0);
+    }
+    /* Mixed slot counts: once slot_pre + cnt[e] > 2048, overflow stops cleanly. */
+    {
+        std::vector<int32_t> cnt(258, 8);
+        cnt[255] = 10; /* 255*8 + 10 = 2050 > 2048 (would exceed if not filtered) */
+        cnt[256] = 2;
+        cnt[257] = 1;
+        std::vector<int32_t> host(258, 1);
+        int slots = 0;
+        const int nj = ct_select_host_experts(cnt.data(), 258, 512, 0, 5, 0, host.data(), &slots);
+        CHECK(slots <= kCtMaxSlots);
+        CHECK_EQ(nj, 255);
+        CHECK_EQ(slots, 255 * 8);
+        CHECK_EQ(host[255], 0);
+        CHECK_EQ(host[256], 0);
+        CHECK_EQ(host[257], 0);
+    }
+}
+
+TEST(pool_handles_rows_above_2048_up_to_4096) {
+    if (!have_vnni()) SKIP("the host has no supported CPU-tail ISA");
+    const int64_t E = 256;
+    const int rows = 3500;
+    const int top_k = 8;
+    std::vector<Expert> ex;
+    ex.push_back(make_expert(128, E));
+    Pool p(2);
+    const int layer = 4;
+    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = p.x.layers[(size_t)layer].wmax = 128;
+    p.start();
+
+    /* Exercise ct_select_host_experts with prefill_max_exp_rows = 16 at T=3500*8=28000 slots. */
+    {
+        std::vector<int32_t> cnt(256, 2);
+        cnt[10] = 32; /* exceeds 16 -> kept on GPU */
+        std::vector<int32_t> host(256, 1);
+        int slots = 0;
+        const int nj = ct_select_host_experts(cnt.data(), 256, 512, 0, 5, 16, host.data(), &slots);
+        CHECK_EQ(nj, 255);
+        CHECK_EQ(host[10], 0);
+        CHECK_EQ(slots, 510);
+    }
+
+    Pass ps;
+    ps.rows = rows;
+    ps.top_k = top_k;
+    ps.a_group = 128;
+    ps.aq.assign((size_t)rows * E, 0);
+    ps.as.assign((size_t)rows * (E / 128), 0.0f);
+    for (int r : { 0, 2048, 2500, 3499 }) {
+        for (int64_t i = 0; i < E; ++i)
+            ps.aq[(size_t)r * E + i] = (int8_t)((int)(rnd() % 121u) - 60);
+        for (int g = 0; g < E / 128; ++g)
+            ps.as[(size_t)r * (E / 128) + g] = 0.01f * (float)(1 + (r % 7));
+    }
+    /* Slot values reference tokens >= 2048 to prove ti_tok does not clamp at old 2048 cap. */
+    ps.jobs.push_back({ 0, 0, { 0 * top_k + 1, 2048 * top_k + 3, 2500 * top_k + 5, 3499 * top_k + 7 } });
+    double rel = 1.0;
+    run_pass(p, ps, ex, layer, 1, &rel);
+    CHECK(rel < 0.02);
 }
 
 RAD_TEST_MAIN()

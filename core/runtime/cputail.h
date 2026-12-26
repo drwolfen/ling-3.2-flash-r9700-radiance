@@ -51,14 +51,15 @@
 
 namespace rad {
 
-constexpr int kCtMaxRows  = 256;     /* tokens a pass */
-constexpr int kCtMaxSlots = 2048;    /* rows * top_k */
-constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
-constexpr int kCtMaxJobs  = 512;
-constexpr int kCtMaxEmbd  = 4096;
-constexpr int kCtMaxFf    = 1024;    /* widest class slice of an expert on a rank */
-constexpr int kCtMaxPools = 4;
-constexpr int kCtMaxLayers = 128;
+constexpr int kCtMaxRows      = 4096;    /* tokens a pass (supports T <= 4096 heterogeneous prefill) */
+constexpr int kCtMaxSlots     = 2048;    /* max offloaded tail rows (rows * top_k capped here) */
+constexpr int kCtMaxPostSlots = 32768;   /* max total pass routing slots accepted by ct_post_k */
+constexpr int kCtMaxNe        = 512;     /* experts a rank's layer */
+constexpr int kCtMaxJobs      = 512;
+constexpr int kCtMaxEmbd      = 4096;
+constexpr int kCtMaxFf        = 1024;    /* widest class slice of an expert on a rank */
+constexpr int kCtMaxPools     = 16;
+constexpr int kCtMaxLayers    = 128;
 /* The largest layer the merge's on-card fallback serves (its LDS tile); ct_post engages only
  * layers within it, so a timeout always has the fallback. */
 constexpr int kCtFbEmbd = 4096;
@@ -157,14 +158,57 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
 
 #if !defined(__HIP_DEVICE_COMPILE__)
 /* Maximum pass rows eligible for medium-tail CPU-TAIL chunked MoE execution
- * (RADIANCE_CPU_TAIL_PREFILL_MAX, default 256, clamped to [0, 2048]). */
+ * (RADIANCE_CPU_TAIL_PREFILL_MAX, default 256, clamped to [0, 4096]). */
 inline int ct_prefill_max() {
     static const int v = [] {
         const char* s = std::getenv("RADIANCE_CPU_TAIL_PREFILL_MAX");
         const int n = (s && *s) ? std::atoi(s) : 256;
-        return n < 0 ? 0 : (n > 2048 ? 2048 : n);
+        return n < 0 ? 0 : (n > 4096 ? 4096 : n);
     }();
     return v;
+}
+
+/* Host mirror of ct_post_k's expert-selection policy (prefill_max_exp_rows filter,
+ * gpu_share top-G drop when remaining n_host >= gpu_share_min_host, cap/kCtMaxJobs limit,
+ * and kCtMaxSlots overflow guard). Mutates `is_host[0..ne-1]` in place (1 = CPU-TAIL,
+ * 0 = GPU zero-copy). Returns total offloaded job count; sets `*out_slots` if non-null. */
+inline int ct_select_host_experts(const int32_t* cnt, int ne, int cap, int gpu_share,
+                                  int gpu_share_min_host, int prefill_max_exp_rows,
+                                  int32_t* is_host, int* out_slots = nullptr) {
+    int n_host = 0;
+    for (int e = 0; e < ne; ++e) {
+        if (cnt[e] <= 0 || (prefill_max_exp_rows > 0 && cnt[e] > prefill_max_exp_rows))
+            is_host[e] = 0;
+        if (is_host[e]) ++n_host;
+    }
+    if (gpu_share > 0 && n_host >= gpu_share_min_host && n_host > 1) {
+        const int g_drop = gpu_share < (n_host - 1) ? gpu_share : (n_host - 1);
+        for (int g = 0; g < g_drop; ++g) {
+            int bc = -1, bi = -1;
+            for (int e = 0; e < ne; ++e) {
+                if (!is_host[e]) continue;
+                if (cnt[e] > bc || (cnt[e] == bc && e < bi)) {
+                    bc = cnt[e];
+                    bi = e;
+                }
+            }
+            if (bi >= 0) is_host[bi] = 0;
+        }
+    }
+    int nj = 0, slot_pre = 0;
+    bool overflow = false;
+    for (int e = 0; e < ne; ++e) {
+        if (!is_host[e]) continue;
+        if (nj >= cap || nj >= kCtMaxJobs || overflow || slot_pre + cnt[e] > kCtMaxSlots) {
+            is_host[e] = 0;
+            overflow = true;
+            continue;
+        }
+        slot_pre += cnt[e];
+        ++nj;
+    }
+    if (out_slots) *out_slots = slot_pre;
+    return nj;
 }
 #endif
 
@@ -174,9 +218,11 @@ extern "C" int rad_ct_wall_clock_khz(int device);
 extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
                                   int ne, void* const* map, rad::CtPools pools, const int8_t* aq,
                                   const float* as, int rows, int n_embd, int n_as, int top_k,
-                                  int cap, int check, rad::CtBox* box, const uint32_t* done,
-                                  rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
-                                  int fmt, int swiglu_step, float swiglu_limit, void* stream);
+                                  int cap, int gpu_share, int gpu_share_min_host,
+                                  int prefill_max_exp_rows, int check, rad::CtBox* box,
+                                  const uint32_t* done, rad::CtCtl* ctl, int layer, int wq0,
+                                  int wq1, int wmax, int fmt, int swiglu_step, float swiglu_limit,
+                                  void* stream);
 extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint16_t* plane,
                                    uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,
                                    const rad::CtBox* box, float* fb, unsigned long long limit,

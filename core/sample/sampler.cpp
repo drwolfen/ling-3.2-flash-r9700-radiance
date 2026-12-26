@@ -677,7 +677,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         const bool dry_reset_think      = rad_rust_sampler_dry_reset_on_think_close();
         const bool dry_skip_constrained = rad_rust_sampler_dry_skip_constrained();
         const bool dry_skip_think       = rad_rust_sampler_dry_skip_think();
-        const bool walk_think           = budget || (dry_skip_think && track_think);
+        const bool pen_skip_think       = rad_rust_sampler_pen_skip_think();
+        const bool walk_think           = budget || ((dry_skip_think || pen_skip_think) && track_think);
         ReasoningCount think;
         if (track_think) {
             if (st->think_seen > (size_t)n_out) {
@@ -761,6 +762,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             const bool constrained_row   = gr && !dead && !row_dead && gr->constrains();
             const bool clean_constrained = constrained_row && dry_skip_constrained;
             const bool skip_dry_think    = dry_skip_think && track_think && think.inside();
+            const bool skip_pen_think    = pen_skip_think && track_think && think.inside();
 
             DeviceSampleParams& p = params_stage_[row];
             RadRustSamplerStageRowIn sr{};
@@ -793,7 +795,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             sr.n_probs            = sp.n_probs;
             sr.greedy             = sp.greedy();
             sr.temp_last          = sp.temp_last;
-            sr.pen                = pen && !clean_constrained;
+            sr.pen                = pen && !clean_constrained && !skip_pen_think;
             sr.dry                = dry && !clean_constrained && !skip_dry_think;
             sr.ngram              = ngram;
             sr.prompt             = r->prompt.data();
