@@ -421,10 +421,10 @@ struct GbnfProgram {
     mutable std::unordered_map<GbnfState, Entry, GbnfStateHash, GbnfStateEq> masks;
     mutable uint64_t clock = 0;
 
-    /* A tool-calling schema's working set is about a hundred states; 512 leaves room for one
-     * several times larger, at a few MB of host memory for a large vocabulary. Past it, the least
-     * recently used entry is evicted by a linear scan, which runs only after a computed mask. */
-    static constexpr size_t kMaxMasks = 512;
+    /* A tool-calling schema's working set is about a hundred states; 4096 leaves room for large
+     * multi-tool schemas across speculative rows without thrashing. Past it, the least recently
+     * used entry is evicted by a linear scan, which runs only after a computed mask. */
+    static constexpr size_t kMaxMasks = 4096;
 
     bool lookup(const GbnfStateView& k, uint32_t* dst, int64_t n_words) const {
         std::lock_guard<std::mutex> lk(mu);
@@ -797,11 +797,12 @@ int GbnfGrammar::accept_token_piece_impl(int32_t token, const std::string& piece
     return RAD_OK;
 }
 
-int GbnfGrammar::accept_token(int32_t token) {
+int GbnfGrammar::accept_token(int32_t token, bool allow_trigger) {
     if (!vocab_) return RAD_E_STATE;
     const std::string& piece = vocab_->token_piece(token);
 
     if (awaiting_trigger_) {
+        if (!allow_trigger) return RAD_OK;
         if (std::find(trigger_tokens_.begin(), trigger_tokens_.end(), token)
             != trigger_tokens_.end()) {
             awaiting_trigger_ = false;

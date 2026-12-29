@@ -51,8 +51,9 @@ public:
     /* Advance over the token the sampler just emitted. RAD_E_STATE means the token was not
      * admissible: the mask and the pick disagreed, a bug here rather than a bad request.
      * RAD_E_FULL or RAD_E_NOMEM means the parse outgrew the backend's bounds; the backend is then
-     * dead and its next fill_mask fails. */
-    virtual int accept_token(int32_t token) = 0;
+     * dead and its next fill_mask fails. When `allow_trigger` is false, a lazy grammar awaiting
+     * its trigger ignores the token (e.g. while inside a reasoning block). */
+    virtual int accept_token(int32_t token, bool allow_trigger = true) = 0;
 
     /* Fill `bitmask` ([n_words] words, bit set = admissible). RAD_E_STATE if nothing is
      * admissible, RAD_E_FULL or RAD_E_NOMEM if the state is past the backend's bounds; each fails

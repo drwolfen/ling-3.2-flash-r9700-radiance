@@ -2222,6 +2222,78 @@ TEST(a_thinking_budget_forces_the_close_from_the_position_that_spends_it) {
     CHECK_EQ(tok[2], 1);
 }
 
+/* When think_freeze trips with no thinking budget, walking the draft window must still flip
+ * think.inside() off after draft[0] == </think> so rows k >= 1 do not fire duplicate force_close. */
+TEST(think_freeze_walks_draft_window_and_stops_forcing_after_close_draft) {
+    HostChain ch(8, 1, 6);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.reasoning.close = 5;
+    sp.reasoning.starts_open = true;
+    sp.thinking_budget = -1;
+    std::vector<float> lg(7 * 8, 0.0f);
+    for (int r = 0; r < 7; ++r) lg[(size_t)r * 8 + 1] = 5.0f;
+    std::vector<int32_t> tok;
+
+    Request a = make_req(1, { 3 }, sp);
+    a.output.assign(48, 1);                /* triggers think_freeze short_loop detector */
+    int32_t da[6] = { 5, 2, 2, 2, 2, 2 };  /* draft[0] closes reasoning */
+    a.n_draft = 6;
+    a.draft = da;
+    CHECK_OK(ch.step({ &a }, lg, &tok));
+    CHECK_EQ(tok[0], 5);                   /* frozen inside <think>: forced close at k = 0 */
+    for (int k = 1; k <= 6; ++k)
+        CHECK_EQ(tok[(size_t)k], 1);       /* draft[0] closed the block: no duplicate force_close */
+}
+
+/* Lazy tool-call triggers must not fire on mentions inside <think>...</think>, either during
+ * speculative draft walks or on committed accept_token calls. */
+TEST(lazy_grammar_trigger_is_suppressed_inside_think_block) {
+    SimpleVocab v({ "a", "ok", "<think>", "</think>", "<tool_call>", "z" });
+    HostChain ch(6, 1, 2, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.reasoning.open = 2;
+    sp.reasoning.close = 3;
+    sp.reasoning.starts_open = false;
+    sp.grammar = "root ::= \"<tool_call>\" \"ok\"";
+    sp.grammar_lazy = true;
+    sp.grammar_triggers = { { 1, "<tool_call>" } };
+
+    std::string err;
+    CHECK_OK(ch.s.begin_request(1, sp, &err));
+    CHECK(ch.s.allows_speculation(1));
+    /* Committed tokens inside <think> must not arm the lazy grammar. */
+    CHECK_OK(ch.s.accept_token(1, 2));     /* <think> */
+    CHECK_OK(ch.s.accept_token(1, 4));     /* <tool_call> inside think */
+    CHECK(ch.s.allows_speculation(1));
+    Request r = make_req(1, { 0 }, sp);
+    r.output = { 2, 4 };
+    std::vector<float> lg(3 * 6, 0.0f);
+    for (int row = 0; row < 3; ++row) lg[(size_t)row * 6 + 5] = 5.0f;  /* prefers "z" */
+    int32_t d[2] = { 4, 5 };               /* draft[0] = <tool_call> still inside think */
+    r.n_draft = 2;
+    r.draft = d;
+    int64_t n = 0;
+    CHECK_OK(ch.s.build_step({ &r }, 0));
+    const DeviceSampleParams* p0 = ch.s.staged_params(&n);
+    REQUIRE_EQ(n, (int64_t)3);
+    CHECK_EQ(p0[0].flags & RAD_SP_MASK, 0);
+    CHECK_EQ(p0[1].flags & RAD_SP_MASK, 0);
+    CHECK_EQ(p0[2].flags & RAD_SP_MASK, 0);
+    /* Closing </think> and emitting <tool_call> after it DOES trigger the grammar. */
+    CHECK_OK(ch.s.accept_token(1, 3));     /* </think> */
+    CHECK_OK(ch.s.accept_token(1, 4));     /* <tool_call> outside think */
+    r.output = { 2, 4, 3, 4 };
+    r.n_draft = 0;
+    r.draft = nullptr;
+    CHECK_OK(ch.s.build_step({ &r }, 1));
+    const DeviceSampleParams* p1 = ch.s.staged_params(&n);
+    REQUIRE_EQ(n, (int64_t)1);
+    CHECK((p1[0].flags & RAD_SP_MASK) != 0);
+    ch.s.end_request(1);
+}
+
 /* The committed reply is counted across steps, and only from where the block opens: a reply that
  * opens its own block counts from its opener, and one that starts any other way has no block to
  * budget. Sampled, not greedy, so the mask decides rather than an argmax that happens to agree. */
@@ -3688,6 +3760,19 @@ TEST(accept_tree_invalid_args_and_accept_cut_at_eog_boundaries) {
     CHECK_EQ(accept_cut_at_eog(e2, 3, is_eog), 2);
     CHECK_EQ(accept_cut_at_eog(e3, 3, is_eog), 3);
     CHECK_EQ(accept_cut_at_eog(en, 3, is_eog), 3);
+}
+
+TEST(effective_thinking_budget_clamps_to_max_tokens_fraction_above_128) {
+    CHECK_EQ(effective_thinking_budget(-1, 1024, 0.75f), -1);
+    CHECK_EQ(effective_thinking_budget(0, 1024, 0.75f), 0);
+    CHECK_EQ(effective_thinking_budget(2048, 1024, 0.0f), 2048);
+    CHECK_EQ(effective_thinking_budget(2048, 64, 0.75f), 2048);
+    CHECK_EQ(effective_thinking_budget(2048, 1024, 0.75f), 768);
+    CHECK_EQ(effective_thinking_budget(2048, 2048, 0.75f), 1536);
+    CHECK_EQ(effective_thinking_budget(4096, 2048, 0.75f), 1536);
+    CHECK_EQ(effective_thinking_budget(4096, 4096, 0.75f), 3072);
+    CHECK_EQ(effective_thinking_budget(4096, 32768, 0.75f), 4096);
+    CHECK_EQ(effective_thinking_budget(4096, 1000, 0.99f), 950);
 }
 
 RAD_TEST_MAIN()

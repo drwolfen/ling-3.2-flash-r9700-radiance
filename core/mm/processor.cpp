@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <list>
+#include <mutex>
 #include <sstream>
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
@@ -2754,6 +2756,194 @@ int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::strin
     return RAD_OK;
 }
 
+namespace {
+std::shared_ptr<Item> clone_item_data(const Item& src) {
+    auto dst = std::make_shared<Item>();
+    dst->kind = src.kind;
+    dst->grid_t = src.grid_t;
+    dst->grid_h = src.grid_h;
+    dst->grid_w = src.grid_w;
+    dst->n_patch = src.n_patch;
+    dst->patch_dim = src.patch_dim;
+    dst->pixels = src.pixels;
+    dst->n_seg = src.n_seg;
+    dst->seg_rows = src.seg_rows;
+    dst->rows_w = src.rows_w;
+    dst->rows_h = src.rows_h;
+    dst->valid = src.valid;
+    dst->chunk_staged = src.chunk_staged;
+    dst->chunk_read = src.chunk_read;
+    dst->segments = src.segments;
+    dst->rope_1d = src.rope_1d;
+    dst->patch_raster = src.patch_raster;
+    dst->seg_prefix = src.seg_prefix;
+    dst->prefix_at_origin = src.prefix_at_origin;
+    dst->expand = src.expand;
+    dst->seg_at = src.seg_at;
+    dst->row_tokens = src.row_tokens;
+    dst->types = src.types;
+    dst->span_rows = src.span_rows;
+    dst->key_hi = src.key_hi;
+    dst->key_lo = src.key_lo;
+    dst->embd = src.embd;
+    dst->aux_embd = src.aux_embd;
+    dst->encoded = false;
+    dst->queued = false;
+    return dst;
+}
+void mix_bytes(uint64_t& h, const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 0x100000001b3ull;
+    }
+}
+template <typename T>
+void mix_val(uint64_t& h, const T& v) {
+    mix_bytes(h, &v, sizeof(T));
+}
+void mix_str(uint64_t& h, const std::string& s) {
+    const size_t n = s.size();
+    mix_val(h, n);
+    if (n > 0) mix_bytes(h, s.data(), n);
+}
+uint64_t hash_decode_cfg(const VisionConfig& c, const ImageMode& m) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    mix_val(h, c.family);
+    mix_val(h, c.patch);
+    mix_val(h, c.merge);
+    mix_val(h, c.temporal);
+    mix_val(h, c.image_soft_tokens);
+    mix_val(h, c.unit_pixels);
+    mix_val(h, c.image_min_pixels);
+    mix_val(h, c.image_max_pixels);
+    mix_val(h, c.min_image_tokens);
+    mix_val(h, c.max_image_tokens);
+    for (int i = 0; i < 3; ++i) {
+        mix_val(h, c.mean[i]);
+        mix_val(h, c.stdv[i]);
+    }
+    mix_val(h, c.tok_image);
+    mix_val(h, c.tok_start);
+    mix_val(h, c.tok_end);
+    mix_val(h, c.tok_break);
+    mix_val(h, c.min_tiles);
+    mix_val(h, c.max_tiles);
+    mix_val(h, c.tile);
+    mix_val(h, c.use_thumbnail);
+    mix_val(h, c.radio_min_patches);
+    mix_val(h, c.radio_max_patches);
+    mix_val(h, c.radio_max_len);
+    mix_val(h, c.radio_prefix);
+    mix_val(h, c.max_pixels_tolerance);
+    mix_val(h, c.max_segment_patches);
+    mix_val(h, c.base_size);
+    mix_val(h, c.image_size);
+    mix_val(h, c.downsample);
+    mix_val(h, c.crop_mode);
+    mix_val(h, c.pixtral_longest_edge);
+    mix_val(h, c.max_patches);
+    mix_val(h, c.max_source_pixels);
+    mix_str(h, c.image_token);
+    mix_str(h, c.image_break_token);
+    mix_str(h, c.image_end_token);
+    mix_val(h, m.kind);
+    mix_val(h, m.base_size);
+    mix_val(h, m.image_size);
+    mix_val(h, m.several);
+    return h;
+}
+struct DecodeCacheKey {
+    uint64_t h0 = 0, h1 = 0;
+    uint64_t cfg_hash = 0;
+    size_t raw_size = 0;
+    int64_t max_pixels = 0;
+    int32_t image_tokens = 0;
+    int mode_kind = 0;
+    int family = 0;
+    bool operator==(const DecodeCacheKey& o) const {
+        return h0 == o.h0 && h1 == o.h1 && cfg_hash == o.cfg_hash &&
+               raw_size == o.raw_size && max_pixels == o.max_pixels &&
+               image_tokens == o.image_tokens && mode_kind == o.mode_kind &&
+               family == o.family;
+    }
+};
+struct DecodeCacheEntry {
+    DecodeCacheKey key;
+    std::vector<uint8_t> raw;
+    std::shared_ptr<Item> item;
+    size_t bytes = 0;
+};
+struct DecodeCache {
+    std::mutex mu;
+    std::list<DecodeCacheEntry> lru;
+    size_t used = 0;
+    static constexpr size_t kMaxEntries = 32;
+    static constexpr size_t kMaxBytes = 64u << 20;
+    static constexpr size_t kMaxRawBytes = 8u << 20;
+    static bool enabled() {
+        static const bool on = [] {
+            const char* e = std::getenv("RADIANCE_MEDIA_DECODE_CACHE");
+            return !e || std::strcmp(e, "0") != 0;
+        }();
+        return on;
+    }
+    static void hash_raw(const uint8_t* p, size_t n, uint64_t* h0, uint64_t* h1) {
+        uint64_t a = 0xcbf29ce484222325ull;
+        uint64_t b = 0x84222325cbf29ce4ull ^ (uint64_t)n;
+        for (size_t i = 0; i < n; ++i) {
+            a ^= p[i];
+            a *= 0x100000001b3ull;
+            b ^= (uint64_t)p[i] + (i & 255u);
+            b *= 0x100000001b3ull;
+        }
+        *h0 = a;
+        *h1 = b;
+    }
+    std::shared_ptr<Item> get(const DecodeCacheKey& k, const uint8_t* raw, size_t n) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = lru.begin(); it != lru.end(); ++it) {
+            if (it->key == k && it->raw.size() == n && std::memcmp(it->raw.data(), raw, n) == 0) {
+                lru.splice(lru.begin(), lru, it);
+                return clone_item_data(*it->item);
+            }
+        }
+        return nullptr;
+    }
+    void put(const DecodeCacheKey& k, const uint8_t* raw, size_t n, const Item& item) {
+        if (n > kMaxRawBytes || item.encoded || item.pixels.empty()) return;
+        const size_t item_bytes = item.pixels.size() * sizeof(uint16_t) +
+                                  item.embd.size() * sizeof(uint16_t) +
+                                  item.types.size() +
+                                  (item.expand.size() + item.row_tokens.size()) * sizeof(int32_t);
+        const size_t charge = sizeof(DecodeCacheEntry) + n + item_bytes;
+        if (charge > kMaxBytes) return;
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = lru.begin(); it != lru.end(); ++it) {
+            if (it->key == k && it->raw.size() == n && std::memcmp(it->raw.data(), raw, n) == 0) {
+                lru.splice(lru.begin(), lru, it);
+                return;
+            }
+        }
+        while (used > kMaxBytes - charge || lru.size() >= kMaxEntries) {
+            used -= lru.back().bytes;
+            lru.pop_back();
+        }
+        DecodeCacheEntry e;
+        e.key = k;
+        e.raw.assign(raw, raw + n);
+        e.item = clone_item_data(item);
+        e.bytes = charge;
+        used += charge;
+        lru.push_front(std::move(e));
+    }
+};
+DecodeCache& image_decode_cache() {
+    static DecodeCache c;
+    return c;
+}
+}  /* namespace */
+
 int Processor::image(const uint8_t* bytes, size_t n, int32_t image_tokens,
                      std::shared_ptr<Item>* out, std::string* why, int64_t max_pixels,
                      const ImageMode& mode) const {
@@ -2780,6 +2970,22 @@ int Processor::image(const uint8_t* bytes, size_t n, int32_t image_tokens,
             return RAD_E_INVAL;
         }
     }
+    const bool use_cache = DecodeCache::enabled() && bytes && n > 0 &&
+                           n <= DecodeCache::kMaxRawBytes && out != nullptr;
+    DecodeCacheKey dkey{};
+    if (use_cache) {
+        DecodeCache::hash_raw(bytes, n, &dkey.h0, &dkey.h1);
+        dkey.cfg_hash = hash_decode_cfg(cfg_, mode);
+        dkey.raw_size = n;
+        dkey.max_pixels = max_pixels;
+        dkey.image_tokens = image_tokens;
+        dkey.mode_kind = (int)mode.kind;
+        dkey.family = (int)cfg_.family;
+        if (auto hit = image_decode_cache().get(dkey, bytes, n)) {
+            *out = std::move(hit);
+            return RAD_OK;
+        }
+    }
     Frame f;
     if (cfg_.family == Family::Inkling2) {
         /* The reference keeps a picture's alpha and composites it onto its checkerboard; an
@@ -2795,9 +3001,12 @@ int Processor::image(const uint8_t* bytes, size_t n, int32_t image_tokens,
         cap_area(f, max_pixels, &capped);
         f = std::move(capped);
     }
-    if (cfg_.family == Family::Gemma4)
-        return image_gemma4(f, image_tokens ? image_tokens : cfg_.image_soft_tokens, out, why);
-    return image_from(f, out, why, mode);
+    const int rc = (cfg_.family == Family::Gemma4)
+                       ? image_gemma4(f, image_tokens ? image_tokens : cfg_.image_soft_tokens, out, why)
+                       : image_from(f, out, why, mode);
+    if (rc == RAD_OK && use_cache && *out)
+        image_decode_cache().put(dkey, bytes, n, **out);
+    return rc;
 }
 
 namespace {

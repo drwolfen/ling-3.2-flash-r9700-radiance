@@ -273,6 +273,11 @@ private:
         size_t                          think_seen = 0;
         int64_t                         think_start_out = -1;
         int64_t                         dry_floor = 0;
+        /* Separate reasoning tracker for committed tokens passed to Sampler::accept_token()
+         * so lazy grammar triggers never fire inside <think>...</think>. */
+        ReasoningSpan                   reasoning{};
+        ReasoningCount                  accept_think{};
+        bool                            track_think = false;
         /* --draft-coupling: the linear draft's per-round states for the window the scheduler
          * published, bound by set_mtp_couple and consumed by build_step. `couple_n` is how many of
          * `couple` are live; 0 for a request whose drafts carry no coupled proposal. */
@@ -438,5 +443,17 @@ private:
  * rank contributes. W = 1 is valid. Used by Sampler::logprobs_for. */
 int merge_logprob_rows(const float* st, int W, int k, double* log_z, int32_t* ids, float* vals,
                        int cap);
+
+/* Clamp a request's thinking_budget to at most floor(max_tokens * max_frac) when opt-in
+ * RADIANCE_THINK_MAX_FRAC > 0 and max_tokens >= 128, reserving room for the visible reply after
+ * </think>. Leaves thinking_budget <= 0, max_frac <= 0, and short max_tokens (< 128) untouched. */
+inline int32_t effective_thinking_budget(int32_t thinking_budget, int32_t max_tokens,
+                                         float max_frac) {
+    if (thinking_budget <= 0 || max_tokens < 128 || !(max_frac > 0.0f)) return thinking_budget;
+    const double f = max_frac > 0.95f ? 0.95 : (double)max_frac;
+    const int64_t cap = (int64_t)((double)max_tokens * f);
+    const int64_t eff = cap < 1 ? 1 : cap;
+    return eff < (int64_t)thinking_budget ? (int32_t)eff : thinking_budget;
+}
 
 }  /* namespace rad */

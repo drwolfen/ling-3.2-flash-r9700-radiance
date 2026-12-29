@@ -185,8 +185,9 @@ public:
     /* Advance over one accepted token. RAD_E_STATE means the token left no stack alive: the
      * sampler emitted a forbidden token, a mask bug rather than a bad request. RAD_E_FULL or
      * RAD_E_NOMEM means the parse outgrew the bounds in gbnf_internal.h; the grammar is left dead
-     * and the request cannot continue. */
-    int accept_token(int32_t token);
+     * and the request cannot continue. When `allow_trigger` is false, a lazy grammar awaiting its
+     * trigger ignores the token (used while inside a reasoning block so mentions do not fire). */
+    int accept_token(int32_t token, bool allow_trigger = true);
 
     /* Advance over a raw string, for replaying a prompt prefix into the grammar. */
     int accept_str(const std::string& piece);

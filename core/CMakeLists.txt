@@ -37,6 +37,13 @@ list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp
                               ${CMAKE_CURRENT_SOURCE_DIR}/util/json.cpp)
 add_library(rad_core STATIC ${RAD_CORE_SRC})
 target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads)
+# Hash request identities without retaining authorization headers or cookies.
+target_compile_definitions(rad_core PUBLIC RAD_HAVE_VISION_DIGEST=1)
+find_package(OpenSSL QUIET COMPONENTS Crypto)
+if(TARGET OpenSSL::Crypto)
+  target_link_libraries(rad_core PUBLIC OpenSSL::Crypto)
+  target_compile_definitions(rad_core PUBLIC RAD_HAVE_OPENSSL_CRYPTO=1)
+endif()
 
 if(RAD_RUST)
   find_program(RAD_CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" /usr/local/cargo/bin ENV CARGO_HOME REQUIRED)

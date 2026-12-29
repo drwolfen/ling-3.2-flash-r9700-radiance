@@ -1991,6 +1991,34 @@ TEST(gbnf_lazy_trigger_word_and_token_activation_and_rollback) {
         CHECK(has(m, tok_o));
         CHECK(!has(m, tok_z));
     }
+
+    /* allow_trigger=false suppresses both trigger_tokens and trigger_words while awaiting. */
+    {
+        const int32_t trig = bv->by_piece.at("!");
+        const int32_t tok_o = bv->by_piece.at("o");
+        const int32_t tok_z = bv->by_piece.at("z");
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, true, { "<call>" }, { trig },
+                                       &g, &err),
+                   RAD_OK);
+        CHECK(g->awaiting_trigger());
+        CHECK_OK(g->accept_token(trig, /*allow_trigger=*/false));
+        CHECK(g->awaiting_trigger());
+        for (char ch : std::string("<call>"))
+            CHECK_OK(g->accept_token(bv->by_piece.at(std::string(1, ch)),
+                                     /*allow_trigger=*/false));
+        CHECK(g->awaiting_trigger());
+        /* Once allow_trigger flips true, a clean trigger fires immediately. */
+        for (char ch : std::string("<call>"))
+            CHECK_OK(g->accept_token(bv->by_piece.at(std::string(1, ch)),
+                                     /*allow_trigger=*/true));
+        CHECK(!g->awaiting_trigger());
+        std::vector<uint32_t> m((size_t)((bv->v.n_tokens() + 31) / 32), 0);
+        g->fill_mask(m.data(), (int64_t)m.size());
+        CHECK(has(m, tok_o));
+        CHECK(!has(m, tok_z));
+    }
 }
 
 TEST(gbnf_refuses_malformed_syntax_and_left_recursion) {
@@ -2169,6 +2197,29 @@ TEST(gbnf_rejects_overlong_surrogate_and_out_of_range_utf8) {
         std::unique_ptr<GbnfGrammar> g;
         std::string err;
         CHECK(GbnfGrammar::create(bad, "root", &v, false, {}, {}, &g, &err) < 0);
+    }
+}
+
+TEST(schema_cache_lru_handles_over_256_distinct_schemas_without_error) {
+    std::vector<std::string> schemas;
+    std::vector<std::string> expected;
+    schemas.reserve(270);
+    expected.reserve(270);
+    for (int i = 0; i < 270; ++i) {
+        const std::string s =
+            R"({"type":"object","properties":{"k)" + std::to_string(i) +
+            R"(":{"type":"integer"}},"required":["k)" + std::to_string(i) + R"("]})";
+        std::string gbnf, err;
+        REQUIRE_EQ(grammar_from_json_schema(s, "root", &gbnf, &err), RAD_OK);
+        CHECK(!gbnf.empty());
+        schemas.push_back(s);
+        expected.push_back(gbnf);
+    }
+    /* Hits (still cached) and evicted entries (re-converted) both return identical GBNF. */
+    for (int i : { 269, 250, 0, 15, 269 }) {
+        std::string gbnf, err;
+        REQUIRE_EQ(grammar_from_json_schema(schemas[(size_t)i], "root", &gbnf, &err), RAD_OK);
+        CHECK_EQ(gbnf, expected[(size_t)i]);
     }
 }
 
