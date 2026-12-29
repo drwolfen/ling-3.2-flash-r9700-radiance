@@ -2107,14 +2107,20 @@ void Engine::probe_arena_levels() {
     int64_t lo = 1;
     const int64_t rows_min = cfg_.max_seqs * (1 + std::max(cfg_.n_spec, 0));
     while (lo < rows_min) lo <<= 1;
+    int64_t min_level = 32;
+    if (const char* ev = std::getenv("RADIANCE_ARENA_MIN_LEVEL")) {
+        char* endp = nullptr;
+        const long long v = std::strtoll(ev, &endp, 10);
+        if (endp != ev && v >= 1) min_level = (int64_t)v;
+    }
     std::vector<int64_t> want;
-    const int64_t decode_lo = std::max<int64_t>(lo, 32);
+    const int64_t decode_lo = std::max<int64_t>(lo, min_level);
     if (decode_lo < 256 && decode_lo < cfg_.max_tok) want.push_back(decode_lo);
-    lo = std::max<int64_t>(lo, 256);
+    lo = std::max<int64_t>(lo, std::max<int64_t>(min_level, 256));
     for (int64_t R = lo; R < cfg_.max_tok; R *= 4) want.push_back(R);
     arena_span_rows_ = 0;
     const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
-    if (span_rows >= lo && span_rows < cfg_.max_tok &&
+    if (span_rows >= decode_lo && span_rows < cfg_.max_tok &&
         std::find(want.begin(), want.end(), span_rows) == want.end()) {
         want.push_back(span_rows);
         std::sort(want.begin(), want.end());
