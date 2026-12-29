@@ -2,7 +2,38 @@
 
 All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` + `v2.7–v2.12` upstream ports & [Affinity](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) optimizations, tuned for dual AMD Radeon AI PRO R9700 `gfx1201` + dual Xeon AVX-512 hosts serving **OpenUncensored/Ling-3.2-flash-Uncensored**).
 
-## [v3.5.0] - 2026-12-26 ([compare `v3.4.0...v3.5.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.4.0...v3.5.0))
+## [v3.6.0] - 2026-12-29 ([code `99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/99973b8c) · [compare `v3.5.0...99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.5.0...99973b8c))
+
+> **Status: Offline Tests Passed — Track-4 Dual-R9700 GPU Verification Pending.** Live GPU verification, throughput/agentic re-benchmarks, `CPU_TAIL_CHECK=1`, `r4d_selftest`, and image build/tag remain pending; baseline verified GPU numbers remain **`v3.5.0`**.
+
+### Ling-3.3 / Cross-Engine Backports, Grammar/SchemaCache Hardening, SHA-256 `VisionCache` & `Dockerfile` Defaults ([`99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/99973b8c), [`6b4649e5`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/6b4649e5))
+- **Proportional Thinking Budget & `think_frozen` Draft-Window Walk (`core/sample/sampler.{h,cpp}`, `Dockerfile`, `tests/sample_test.cpp`):**
+  - Added `effective_thinking_budget(thinking_budget, max_tokens, max_frac)` and `read_think_max_frac()`, clamping `thinking_budget` to `floor(max_tokens * min(max_frac, 0.95))` when `RADIANCE_THINK_MAX_FRAC > 0` and `max_tokens >= 128` to reserve room for visible output after `</think>` (`RADIANCE_THINK_MAX_FRAC=0.75` baked into `Dockerfile`).
+  - Added `walk_think` tracking on `think_frozen` with no thinking budget so `draft[0] == </think>` exits `think.inside()` during the draft-window walk and avoids duplicate `force_close` calls on rows `k >= 1`.
+- **Lazy Grammar Trigger Deferral & `GbnfProgram::kMaxMasks` (`core/sample/gbnf.{h,cpp}`, `core/sample/grammar.{h,cpp}`, `core/sample/sampler.{h,cpp}`, `tests/gbnf_test.cpp`, `tests/sample_test.cpp`):**
+  - Added `allow_trigger = true` to `GbnfGrammar::accept_token` / `GrammarBackend::accept_token` / `GbnfBackend::accept_token`, plus per-request `ReasoningSpan reasoning`, `ReasoningCount accept_think`, and `track_think` in `Sampler`. Mentions of tool triggers inside `<think>...</think>` no longer arm lazy grammars during committed accepts or speculative/tree draft walks.
+  - Raised `GbnfProgram::kMaxMasks` from `512` to `4096` to avoid mask-cache thrashing across large multi-tool schemas and speculative rows.
+- **O(1) LRU `SchemaCache` (`core/sample/grammar.cpp`, `tests/gbnf_test.cpp`):**
+  - Replaced `std::map` linear-scan eviction (`kMaxEntries = 32`) with `std::unordered_map` + `std::list` O(1) LRU (`kMaxEntries = 256`, `kMaxBytes = 64 MiB`) with pre-allocated list nodes for strong exception safety. Verified with `schema_cache_lru_handles_over_256_distinct_schemas_without_error`.
+- **Staged Prefill `CPU-TAIL` Guard (`core/runtime/ctx.h`):**
+  - Guarded `Ctx::ct_on()` with `ct_ != nullptr && !staging_` so staged prefill passes never engage `CPU-TAIL` concurrently.
+- **Generalized Scoped SHA-256 `VisionCache` & Media Decode LRU (`core/vision_cache.h`, `core/vision_tag.h`, `core/transport_scope.h`, `core/server/request_scope.h`, `core/engine.{h,cpp}`, `core/engine_mm.cpp`, `core/mm/{media,processor}.cpp`, `core/server/{http,server}.{h,cpp}`, `core/CMakeLists.txt`, `tests/CMakeLists.txt`, `tests/vision_cache_test.cpp`):**
+  - Backported `rad::ds41vision::Cache` (budget via `RADIANCE_DS41_VISION_MIB`, default `256 MiB` when `RAD_HAVE_VISION_DIGEST` is defined; `max_entries = 128`, 30-minute TTL, byte-exact pixel/layout verification) supporting both DS41 typed-span (`span_rows`) and untyped single-segment image paths (`(e.modalities & RAD_MM_IMAGE) != 0`, `seg_at[0]` in `{0, 1}` including Pixtral and QwenVL).
+  - Scoped cache keys via `request_scope.h` (connection socket ID, session headers, or first completed tool-call/result exchange) with self-contained FIPS 180-4 `sha256_bytes` fallback when `OpenSSL::Crypto` is absent.
+  - Added `YUVJ*` → `YUV*` pixel-format mapping in `core/mm/media.cpp` and LRU `DecodeCache` (`kMaxEntries = 32`, `kMaxBytes = 64 MiB`, `kMaxRawBytes = 8 MiB`, `clone_item_data()`, `hash_decode_cfg()`, gated by `RADIANCE_MEDIA_DECODE_CACHE`, default `1` baked into `Dockerfile`) in `core/mm/processor.cpp`.
+- **`Dockerfile` & `.dockerignore` Updates ([`99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/99973b8c), [`6b4649e5`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/6b4649e5)):**
+  - Updated `Dockerfile` runtime `ENV` defaults: `RADIANCE_ARENA_MIN_LEVEL=32`, `RADIANCE_MLA_PAGED_MR=1` (changed from `0`; pending Track-4 GPU verification), `RADIANCE_MEDIA_DECODE_CACHE=1`, and `RADIANCE_THINK_MAX_FRAC=0.75`.
+  - Updated `.dockerignore` to exclude root `README.md`, `CHANGELOG.md`, `docs/charts`, `docs/assets`, `docs/benchmarks*`, `scratch`, and `scripts/gen_*.py` from Docker build contexts.
+  - **Note on `RADIANCE_ARENA_MIN_LEVEL`:** Baked in `Dockerfile` (`32`), but no runtime reader exists in `core/`/`crates/`/`arch/` on this branch yet (documented for Track-4 review).
+
+### Verified (Offline Only — `99973b8c`)
+- **C++ Unit & Integration Tests:** `vision_cache_test` **`8/8`**, `sample_test` **`134/134`**, `server_test` **`221/221`**, `gbnf_test` **`34/34`**, `bailing_hybrid_arch_test` **`21/21`**, plus `mm_test`, `nemotron35_test`, and `runtime_test` passed.
+- **Rust Workspace Tests:** **`244/244`** Rust tests passed.
+- **Pending (Track-4):** Live Dual-R9700 GPU verification (`RADIANCE_MLA_PAGED_MR=1`, `RADIANCE_THINK_MAX_FRAC=0.75`, `RADIANCE_MEDIA_DECODE_CACHE=1`, `VisionCache`, `CPU_TAIL_CHECK=1`, `r4d_selftest`, throughput/agentic/IQ/NIAH suite, and Docker image build/publish).
+
+---
+
+## [v3.5.0] - 2026-12-26 ([merge `77656230`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/77656230) · [docs `8ec91869`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/8ec91869) · [compare `v3.4.0...v3.5.0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.4.0...v3.5.0))
 
 ### Pass 10 & Pass 11 Optimization Release: Coupled `GlmMtp` (`64.06%` Accept), `4096`-Row `CPU-TAIL` (`2.0×` @ `3.2K`), `91.67 s` Agentic Wall, Atomic Prefix Cache, `-30.9%` IQ Chatter & `66–72 s` Boot ([`docs/benchmarks-v3.5.0.md`](docs/benchmarks-v3.5.0.md), [`docs/pass10-pass11-retrospective-v3.5.md`](docs/pass10-pass11-retrospective-v3.5.md))
 - **Prefix Cache Persistence Fix & Atomic Rotation ([`7c172df0`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/7c172df0), [`d139a59d`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/d139a59d)):**

@@ -1,115 +1,80 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#111827"/>
-    </linearGradient>
-    <linearGradient id="b33" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#64748b"/>
-      <stop offset="100%" stop-color="#475569"/>
-    </linearGradient>
-    <linearGradient id="b34" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#0284c7"/>
-    </linearGradient>
-    <linearGradient id="b35" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#059669"/>
-    </linearGradient>
-  </defs>
-  <rect width="960" height="430" rx="14" fill="url(#bg)"/>
-  <text x="36" y="42" fill="#f8fafc" font-size="20" font-weight="700">True 0%-Cached Cold Prefill Scaling (v3.3.0 vs v3.4.0 vs v3.5.0)</text>
-  <text x="36" y="64" fill="#94a3b8" font-size="12.5">PM=16 + kCtMaxRows=4096 (2049–4096 fix) + 32K spanmin=8192 + RB=0 Spill Fix · Higher Is Better (tok/s)</text>
-
-  <!-- Gridlines: 0, 500, 1000, 1500, 2000 tok/s (y=346 -> y=106, 0.12px per tok/s) -->
-  <g stroke="#1e293b" stroke-width="1">
-    <line x1="75" y1="346" x2="920" y2="346"/>
-    <line x1="75" y1="286" x2="920" y2="286"/>
-    <line x1="75" y1="226" x2="920" y2="226"/>
-    <line x1="75" y1="166" x2="920" y2="166"/>
-    <line x1="75" y1="106" x2="920" y2="106"/>
-  </g>
-  <g fill="#94a3b8" font-size="11.5" text-anchor="end">
-    <text x="65" y="350">0</text>
-    <text x="65" y="290">500</text>
-    <text x="65" y="230">1000</text>
-    <text x="65" y="170">1500</text>
-    <text x="65" y="110">2000 tok/s</text>
-  </g>
-
-  <!-- Legend -->
-  <rect x="615" y="79" width="12" height="12" rx="2" fill="url(#b33)"/>
-  <text x="633" y="89" fill="#cbd5e1" font-size="11.5">v3.3.0</text>
-  <rect x="695" y="79" width="12" height="12" rx="2" fill="url(#b34)"/>
-  <text x="713" y="89" fill="#bae6fd" font-size="11.5">v3.4.0</text>
-  <rect x="775" y="79" width="12" height="12" rx="2" fill="url(#b35)"/>
-  <text x="793" y="89" fill="#a7f3d0" font-size="11.5" font-weight="700">v3.5.0 (PM=16/4096)</text>
-
-  <!-- 1.1K: v3.4 193.1, v3.5 505.8 -->
-  <rect x="92" y="322.8" width="28" height="23.2" rx="3" fill="url(#b34)"/>
-  <text x="106" y="317" text-anchor="middle" fill="#bae6fd" font-size="9.5">193</text>
-  <rect x="124" y="285.3" width="28" height="60.7" rx="3" fill="url(#b35)"/>
-  <text x="138" y="279" text-anchor="middle" fill="#a7f3d0" font-size="10" font-weight="700">506</text>
-  <text x="122" y="368" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">1.1K</text>
-  <text x="122" y="384" text-anchor="middle" fill="#a7f3d0" font-size="9.5">2.62x</text>
-
-  <!-- 3.2K (dead-zone fix): v3.4 ~430 (4.2K ref), v3.5 851.0 -->
-  <rect x="188" y="294.4" width="28" height="51.6" rx="3" fill="url(#b34)"/>
-  <text x="202" y="288" text-anchor="middle" fill="#bae6fd" font-size="9.5">~430</text>
-  <rect x="220" y="243.9" width="28" height="102.1" rx="3" fill="url(#b35)"/>
-  <text x="234" y="238" text-anchor="middle" fill="#a7f3d0" font-size="10" font-weight="700">851</text>
-  <text x="218" y="368" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">3.2K</text>
-  <text x="218" y="384" text-anchor="middle" fill="#a7f3d0" font-size="9.5">2.0x fix</text>
-
-  <!-- 8.4K: v3.3 591.8, v3.4 817.6, v3.5 819.1 -->
-  <rect x="284" y="275.0" width="26" height="71.0" rx="3" fill="url(#b33)"/>
-  <text x="297" y="269" text-anchor="middle" fill="#cbd5e1" font-size="9">592</text>
-  <rect x="313" y="247.9" width="26" height="98.1" rx="3" fill="url(#b34)"/>
-  <text x="326" y="242" text-anchor="middle" fill="#bae6fd" font-size="9">818</text>
-  <rect x="342" y="247.7" width="26" height="98.3" rx="3" fill="url(#b35)"/>
-  <text x="355" y="241" text-anchor="middle" fill="#a7f3d0" font-size="10" font-weight="700">819</text>
-  <text x="326" y="368" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">8.4K</text>
-  <text x="326" y="384" text-anchor="middle" fill="#64748b" font-size="9">10.29s (0.29s)</text>
-
-  <!-- 19.6K: 1638.7, 1631.4, 1672.1 -->
-  <rect x="418" y="149.4" width="26" height="196.6" rx="3" fill="url(#b33)"/>
-  <text x="431" y="143" text-anchor="middle" fill="#cbd5e1" font-size="9">1,639</text>
-  <rect x="447" y="150.2" width="26" height="195.8" rx="3" fill="url(#b34)"/>
-  <text x="460" y="144" text-anchor="middle" fill="#bae6fd" font-size="9">1,631</text>
-  <rect x="476" y="145.3" width="26" height="200.7" rx="3" fill="url(#b35)"/>
-  <text x="489" y="139" text-anchor="middle" fill="#a7f3d0" font-size="10" font-weight="700">1,672</text>
-  <text x="460" y="368" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">19.6K</text>
-  <text x="460" y="384" text-anchor="middle" fill="#64748b" font-size="9">11.73s (0.33s)</text>
-
-  <!-- 33.9K: 1734.0, 1661.9, 1943.8 -->
-  <rect x="552" y="137.9" width="26" height="208.1" rx="3" fill="url(#b33)"/>
-  <text x="565" y="132" text-anchor="middle" fill="#cbd5e1" font-size="9">1,734</text>
-  <rect x="581" y="146.6" width="26" height="199.4" rx="3" fill="url(#b34)"/>
-  <text x="594" y="140" text-anchor="middle" fill="#bae6fd" font-size="9">1,662</text>
-  <rect x="610" y="112.7" width="26" height="233.3" rx="3" fill="url(#b35)"/>
-  <text x="623" y="106" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="700">1,944</text>
-  <text x="594" y="368" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">33.9K</text>
-  <text x="594" y="384" text-anchor="middle" fill="#a7f3d0" font-size="9">+17.0% (0.32s)</text>
-
-  <!-- 67.7K: 1721.1, 1660.2, 1793.3 -->
-  <rect x="686" y="139.5" width="26" height="206.5" rx="3" fill="url(#b33)"/>
-  <text x="699" y="133" text-anchor="middle" fill="#cbd5e1" font-size="9">1,721</text>
-  <rect x="715" y="146.8" width="26" height="199.2" rx="3" fill="url(#b34)"/>
-  <text x="728" y="140" text-anchor="middle" fill="#bae6fd" font-size="9">1,660</text>
-  <rect x="744" y="130.8" width="26" height="215.2" rx="3" fill="url(#b35)"/>
-  <text x="757" y="124" text-anchor="middle" fill="#a7f3d0" font-size="10" font-weight="700">1,793</text>
-  <text x="728" y="368" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">67.7K</text>
-  <text x="728" y="384" text-anchor="middle" fill="#a7f3d0" font-size="9">+8.0% (0.29s)</text>
-
-  <!-- 130.1K: 1529.4, 1474.5, 1514.5 -->
-  <rect x="816" y="162.5" width="26" height="183.5" rx="3" fill="url(#b33)"/>
-  <text x="829" y="156" text-anchor="middle" fill="#cbd5e1" font-size="9">1,529</text>
-  <rect x="845" y="169.1" width="26" height="176.9" rx="3" fill="url(#b34)"/>
-  <text x="858" y="163" text-anchor="middle" fill="#bae6fd" font-size="9">1,475</text>
-  <rect x="874" y="164.3" width="26" height="181.7" rx="3" fill="url(#b35)"/>
-  <text x="887" y="158" text-anchor="middle" fill="#a7f3d0" font-size="10" font-weight="700">1,515</text>
-  <text x="858" y="368" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">130.1K</text>
-  <text x="858" y="384" text-anchor="middle" fill="#64748b" font-size="9">85.91s (0.37s)</text>
-
-  <text x="36" y="413" fill="#64748b" font-size="10.5">bench_ling32.py (cold_cached_tokens == 0 on all cells, 12/12 NIAH PASS). 3.2K &amp; 1.7K (638.1 tok/s, 2.25x) from std_v350.json.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 514" width="1120" height="514" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <rect width="1120" height="514" rx="12" fill="#0d1117"/>
+  <rect x="16" y="16" width="1088" height="482" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="42" y="52" fill="#e6edf3" font-size="20.5" font-weight="700">True 0%-Cached Cold Prefill Scaling (v3.3.0 -&gt; v3.5.0, v3.6.0* Pending)</text>
+  <text x="42" y="75" fill="#8b949e" font-size="12.0">Dual R9700 gfx1201 TP=2 | cold_cached_tokens == 0 | PM=16 + kCtMaxRows=4096 + RB=0 Spill Fix | Higher is better ↑</text>
+  <line x1="86" y1="394.0" x2="1068" y2="394.0" stroke="#30363d" stroke-width="1"/>
+  <text x="74" y="398.0" fill="#8b949e" font-size="12" text-anchor="end">0</text>
+  <line x1="86" y1="334.9" x2="1068" y2="334.9" stroke="#30363d" stroke-width="1"/>
+  <text x="74" y="338.9" fill="#8b949e" font-size="12" text-anchor="end">500</text>
+  <line x1="86" y1="275.8" x2="1068" y2="275.8" stroke="#30363d" stroke-width="1"/>
+  <text x="74" y="279.8" fill="#8b949e" font-size="12" text-anchor="end">1000</text>
+  <line x1="86" y1="216.7" x2="1068" y2="216.7" stroke="#30363d" stroke-width="1"/>
+  <text x="74" y="220.7" fill="#8b949e" font-size="12" text-anchor="end">1500</text>
+  <line x1="86" y1="157.6" x2="1068" y2="157.6" stroke="#30363d" stroke-width="1"/>
+  <text x="74" y="161.6" fill="#8b949e" font-size="12" text-anchor="end">2000</text>
+  <line x1="86" y1="394.0" x2="1068" y2="394.0" stroke="#30363d" stroke-width="1.2"/>
+  <text x="34" y="264.0" fill="#8b949e" font-size="12" text-anchor="middle" transform="rotate(-90 34 264.0)">tok/s</text>
+  <rect x="126.9" y="371.2" width="27.0" height="22.8" rx="3.5" fill="#58a6ff" opacity="0.93"/>
+  <text x="140.4" y="366.2" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">193</text>
+  <rect x="158.4" y="334.2" width="27.0" height="59.8" rx="3.5" fill="#3fb950" opacity="0.93"/>
+  <text x="171.9" y="329.2" fill="#3fb950" font-size="8.9" font-weight="700" text-anchor="middle">506</text>
+  <text x="156.1" y="417" fill="#e6edf3" font-size="12.2" font-weight="600" text-anchor="middle">1.1K</text>
+  <text x="156.1" y="433" fill="#3fb950" font-size="9.4" font-weight="600" text-anchor="middle">2.62x</text>
+  <rect x="267.2" y="343.1" width="27.0" height="50.9" rx="3.5" fill="#58a6ff" opacity="0.93"/>
+  <text x="280.7" y="338.1" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">~430</text>
+  <rect x="298.7" y="293.4" width="27.0" height="100.6" rx="3.5" fill="#3fb950" opacity="0.93"/>
+  <text x="312.2" y="288.4" fill="#3fb950" font-size="8.9" font-weight="700" text-anchor="middle">851</text>
+  <text x="296.4" y="417" fill="#e6edf3" font-size="12.2" font-weight="600" text-anchor="middle">3.2K*</text>
+  <text x="296.4" y="433" fill="#3fb950" font-size="9.4" font-weight="600" text-anchor="middle">2.0x fix</text>
+  <rect x="391.7" y="324.1" width="27.0" height="69.9" rx="3.5" fill="#6e7681" opacity="0.93"/>
+  <text x="405.2" y="319.1" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">592</text>
+  <rect x="423.2" y="297.4" width="27.0" height="96.6" rx="3.5" fill="#58a6ff" opacity="0.93"/>
+  <text x="436.7" y="292.4" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">818</text>
+  <rect x="454.7" y="297.2" width="27.0" height="96.8" rx="3.5" fill="#3fb950" opacity="0.93"/>
+  <text x="468.2" y="292.2" fill="#3fb950" font-size="8.9" font-weight="700" text-anchor="middle">819</text>
+  <text x="436.7" y="417" fill="#e6edf3" font-size="12.2" font-weight="600" text-anchor="middle">8.4K</text>
+  <text x="436.7" y="433" fill="#8b949e" font-size="9.4" font-weight="400" text-anchor="middle">10.29s (0.29s)</text>
+  <rect x="532.0" y="200.3" width="27.0" height="193.7" rx="3.5" fill="#6e7681" opacity="0.93"/>
+  <text x="545.5" y="195.3" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">1,639</text>
+  <rect x="563.5" y="201.2" width="27.0" height="192.8" rx="3.5" fill="#58a6ff" opacity="0.93"/>
+  <text x="577.0" y="196.2" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">1,631</text>
+  <rect x="595.0" y="196.4" width="27.0" height="197.6" rx="3.5" fill="#3fb950" opacity="0.93"/>
+  <text x="608.5" y="191.4" fill="#3fb950" font-size="8.9" font-weight="700" text-anchor="middle">1,672</text>
+  <text x="577.0" y="417" fill="#e6edf3" font-size="12.2" font-weight="600" text-anchor="middle">19.6K</text>
+  <text x="577.0" y="433" fill="#8b949e" font-size="9.4" font-weight="400" text-anchor="middle">11.73s (0.33s)</text>
+  <rect x="672.3" y="189.1" width="27.0" height="204.9" rx="3.5" fill="#6e7681" opacity="0.93"/>
+  <text x="685.8" y="184.1" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">1,734</text>
+  <rect x="703.8" y="197.6" width="27.0" height="196.4" rx="3.5" fill="#58a6ff" opacity="0.93"/>
+  <text x="717.3" y="192.6" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">1,662</text>
+  <rect x="735.3" y="164.3" width="27.0" height="229.7" rx="3.5" fill="#3fb950" opacity="0.93"/>
+  <text x="748.8" y="159.3" fill="#3fb950" font-size="8.9" font-weight="700" text-anchor="middle">1,944</text>
+  <text x="717.3" y="417" fill="#e6edf3" font-size="12.2" font-weight="600" text-anchor="middle">33.9K</text>
+  <text x="717.3" y="433" fill="#3fb950" font-size="9.4" font-weight="600" text-anchor="middle">+17.0% (0.32s)</text>
+  <rect x="812.6" y="190.6" width="27.0" height="203.4" rx="3.5" fill="#6e7681" opacity="0.93"/>
+  <text x="826.1" y="185.6" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">1,721</text>
+  <rect x="844.1" y="197.8" width="27.0" height="196.2" rx="3.5" fill="#58a6ff" opacity="0.93"/>
+  <text x="857.6" y="192.8" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">1,660</text>
+  <rect x="875.6" y="182.1" width="27.0" height="211.9" rx="3.5" fill="#3fb950" opacity="0.93"/>
+  <text x="889.1" y="177.1" fill="#3fb950" font-size="8.9" font-weight="700" text-anchor="middle">1,793</text>
+  <text x="857.6" y="417" fill="#e6edf3" font-size="12.2" font-weight="600" text-anchor="middle">67.7K</text>
+  <text x="857.6" y="433" fill="#3fb950" font-size="9.4" font-weight="600" text-anchor="middle">+8.0% (0.29s)</text>
+  <rect x="952.9" y="213.3" width="27.0" height="180.7" rx="3.5" fill="#6e7681" opacity="0.93"/>
+  <text x="966.4" y="208.3" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">1,529</text>
+  <rect x="984.4" y="219.7" width="27.0" height="174.3" rx="3.5" fill="#58a6ff" opacity="0.93"/>
+  <text x="997.9" y="214.7" fill="#e6edf3" font-size="8.9" font-weight="600" text-anchor="middle">1,475</text>
+  <rect x="1015.9" y="215.0" width="27.0" height="179.0" rx="3.5" fill="#3fb950" opacity="0.93"/>
+  <text x="1029.4" y="210.0" fill="#3fb950" font-size="8.9" font-weight="700" text-anchor="middle">1,515</text>
+  <text x="997.9" y="417" fill="#e6edf3" font-size="12.2" font-weight="600" text-anchor="middle">130.1K</text>
+  <text x="997.9" y="433" fill="#8b949e" font-size="9.4" font-weight="400" text-anchor="middle">85.91s (0.37s)</text>
+  <rect x="478" y="95" width="590" height="24" rx="6" fill="#172b20" stroke="#3fb950" stroke-width="1"/>
+  <text x="773" y="111" fill="#3fb950" font-size="10.9" font-weight="700" text-anchor="middle">12/12 NIAH PASS | 33.9K: 1,943.8 (+17.0%) | 130.1K Warm: 0.37s (232.2x vs cold)</text>
+  <rect x="86" y="449" width="12" height="12" rx="3" fill="#6e7681"/>
+  <text x="103" y="459" fill="#e6edf3" font-size="11.2" font-weight="400">v3.3.0 (32K tiled)</text>
+  <rect x="281" y="449" width="12" height="12" rx="3" fill="#58a6ff"/>
+  <text x="298" y="459" fill="#e6edf3" font-size="11.2" font-weight="400">v3.4.0 (PM=256)</text>
+  <rect x="476" y="449" width="12" height="12" rx="3" fill="#3fb950"/>
+  <text x="493" y="459" fill="#3fb950" font-size="11.2" font-weight="700">v3.5.0 (PM=16/4096)</text>
+  <text x="1068" y="459" fill="#8b949e" font-size="9.8" text-anchor="end">*v3.4.0 3.2K bar uses 4.2K stager ref (430.4 tok/s); 1.7K v3.5.0 = 638.1 tok/s (2.25x).</text>
+  <text x="86" y="481" fill="#d29922" font-size="9.8">*v3.6.0 (99973b8c): adds !staging_ guard on Ctx::ct_on(), RADIANCE_ARENA_MIN_LEVEL=32, RADIANCE_MLA_PAGED_MR=1 — v3.5.0 numbers kept unchanged (Track-4 pending).</text>
 </svg>
