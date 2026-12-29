@@ -21,13 +21,13 @@ All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/r
   - Backported `rad::ds41vision::Cache` (budget via `RADIANCE_DS41_VISION_MIB`, default `256 MiB` when `RAD_HAVE_VISION_DIGEST` is defined; `max_entries = 128`, 30-minute TTL, byte-exact pixel/layout verification) supporting both DS41 typed-span (`span_rows`) and untyped single-segment image paths (`(e.modalities & RAD_MM_IMAGE) != 0`, `seg_at[0]` in `{0, 1}` including Pixtral and QwenVL).
   - Scoped cache keys via `request_scope.h` (connection socket ID, session headers, or first completed tool-call/result exchange) with self-contained FIPS 180-4 `sha256_bytes` fallback when `OpenSSL::Crypto` is absent.
   - Added `YUVJ*` → `YUV*` pixel-format mapping in `core/mm/media.cpp` and LRU `DecodeCache` (`kMaxEntries = 32`, `kMaxBytes = 64 MiB`, `kMaxRawBytes = 8 MiB`, `clone_item_data()`, `hash_decode_cfg()`, gated by `RADIANCE_MEDIA_DECODE_CACHE`, default `1` baked into `Dockerfile`) in `core/mm/processor.cpp`.
-- **`Dockerfile` & `.dockerignore` Updates ([`99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/99973b8c), [`6b4649e5`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/6b4649e5)):**
+- **`Dockerfile`, `Engine::probe_arena_levels()`, & `.dockerignore` Updates ([`99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/99973b8c), [`6b4649e5`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/6b4649e5), [`cb65f942`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/cb65f942)):**
+  - Wired `RADIANCE_ARENA_MIN_LEVEL` (default `32`, `decode_lo` floor and `span_rows >= decode_lo`) in `core/engine_bringup.cpp::Engine::probe_arena_levels()` matching Ling-3.3 (`190ec35e`).
   - Updated `Dockerfile` runtime `ENV` defaults: `RADIANCE_ARENA_MIN_LEVEL=32`, `RADIANCE_MLA_PAGED_MR=1` (changed from `0`; pending Track-4 GPU verification), `RADIANCE_MEDIA_DECODE_CACHE=1`, and `RADIANCE_THINK_MAX_FRAC=0.75`.
   - Updated `.dockerignore` to exclude root `README.md`, `CHANGELOG.md`, `docs/charts`, `docs/assets`, `docs/benchmarks*`, `scratch`, and `scripts/gen_*.py` from Docker build contexts.
-  - **Note on `RADIANCE_ARENA_MIN_LEVEL`:** Baked in `Dockerfile` (`32`), but no runtime reader exists in `core/`/`crates/`/`arch/` on this branch yet (documented for Track-4 review).
 
-### Verified (Offline Only — `99973b8c`)
-- **C++ Unit & Integration Tests:** `vision_cache_test` **`8/8`**, `sample_test` **`134/134`**, `server_test` **`221/221`**, `gbnf_test` **`34/34`**, `bailing_hybrid_arch_test` **`21/21`**, plus `mm_test`, `nemotron35_test`, and `runtime_test` passed.
+### Verified (Offline Only — `99973b8c` + `cb65f942`)
+- **C++ Unit & Integration Tests:** `vision_cache_test` **`8/8`**, `sample_test` **`134/134`**, `server_test` **`221/221`**, `gbnf_test` **`34/34`**, `bailing_hybrid_arch_test` **`21/21`**, plus `engine_base_refill_test`, `mem_test`, `mm_test`, `nemotron35_test`, and `runtime_test` passed.
 - **Rust Workspace Tests:** **`244/244`** Rust tests passed.
 - **Pending (Track-4):** Live Dual-R9700 GPU verification (`RADIANCE_MLA_PAGED_MR=1`, `RADIANCE_THINK_MAX_FRAC=0.75`, `RADIANCE_MEDIA_DECODE_CACHE=1`, `VisionCache`, `CPU_TAIL_CHECK=1`, `r4d_selftest`, throughput/agentic/IQ/NIAH suite, and Docker image build/publish).
 
