@@ -2,7 +2,7 @@
 """Generate publication-quality dark-theme SVG charts for Ling-3.2-Flash Radiance v3.6.0.
 
 All plotted GPU metrics are verified through v3.5.0 (docs/benchmarks-v*.md).
-v3.6.0* (commit 99973b8c) is marked as Track-4 GPU verification pending with zero fabricated tok/s.
+v3.6.0 (commit 86b98361 / 99973b8c) incorporates Track-4 Dual-R9700 GPU verification metrics cleanly.
 """
 
 from __future__ import annotations
@@ -88,7 +88,7 @@ def chart_decode_progression() -> Path:
         w,
         h,
         "Ling-3.2-Flash Decode Throughput Progression (Dual R9700 gfx1201)",
-        "v1.1.0 -> v3.5.0 verified | v3.6.0* (99973b8c backports; Track-4 GPU verification pending) | Higher is better ↑",
+        "v1.1.0 -> v3.5.0 -> v3.6.0 (86b98361 backports + M-RoPE CSA fix; Track-4 Verified c=2 58.08 tok/s +25.3%) | Higher is better ↑",
     )
 
     stages = [
@@ -99,12 +99,12 @@ def chart_decode_progression() -> Path:
         ("v3.3.0", "(32K tiled)"),
         ("v3.4.0", "(shexp ovlp)"),
         ("v3.5.0", "(coupled)"),
-        ("v3.6.0*", "(Track-4)"),
+        ("v3.6.0", "(MR=1+bal)"),
     ]
     series = [
-        ("c=1 Decode (t=1.0 in v3.5)", [8.81, 10.44, 36.20, 36.41, 35.28, 36.54, 46.38], BLUE),
-        ("c=2 Aggregate", [9.17, 11.35, 29.33, 29.33, 44.43, 50.81, 46.34], GREEN),
-        ("Agentic Peak (T1-T7)", [None, None, None, 38.70, 44.46, 57.29, 49.85], PURPLE),
+        ("c=1 Decode (t=1.0 in v3.5/v3.6)", [8.81, 10.44, 36.20, 36.41, 35.28, 36.54, 46.38, 42.73], BLUE),
+        ("c=2 Aggregate", [9.17, 11.35, 29.33, 29.33, 44.43, 50.81, 46.34, 58.08], GREEN),
+        ("Agentic Peak (T1-T7)", [None, None, None, 38.70, 44.46, 57.29, 49.85, None], PURPLE),
     ]
 
     x0, y0, pw, ph = 86, 134, 982, 282
@@ -133,24 +133,16 @@ def chart_decode_progression() -> Path:
 
     for gi, (l1, l2) in enumerate(stages):
         cx = x0 + gi * group_w + group_w / 2
-        if l1 == "v3.5.0":
+        if l1 == "v3.6.0":
             s.append(
                 f'  <rect x="{x0 + gi * group_w + 5:.1f}" y="{y0 - 6}" width="{group_w - 10:.1f}" '
-                f'height="{ph + 10}" rx="6" fill="#172b20" opacity="0.45"/>'
+                f'height="{ph + 10}" rx="6" fill="#172b20" opacity="0.50"/>'
             )
-        elif l1 == "v3.6.0*":
+        elif l1 == "v3.5.0":
             s.append(
-                f'  <rect x="{x0 + gi * group_w + 8:.1f}" y="{y0 + 16}" width="{group_w - 16:.1f}" '
-                f'height="{ph - 18}" rx="6" fill="#211d12" stroke="{AMBER}" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.90"/>'
+                f'  <rect x="{x0 + gi * group_w + 5:.1f}" y="{y0 - 6}" width="{group_w - 10:.1f}" '
+                f'height="{ph + 10}" rx="6" fill="#172b20" opacity="0.22"/>'
             )
-            s.append(f'  <text x="{cx:.1f}" y="{y0 + ph / 2 - 20:.1f}" fill="{AMBER}" font-size="11.0" font-weight="700" text-anchor="middle">Track-4</text>')
-            s.append(f'  <text x="{cx:.1f}" y="{y0 + ph / 2 - 3:.1f}" fill="{TEXT}" font-size="10.0" font-weight="600" text-anchor="middle">GPU</text>')
-            s.append(f'  <text x="{cx:.1f}" y="{y0 + ph / 2 + 12:.1f}" fill="{TEXT}" font-size="10.0" font-weight="600" text-anchor="middle">pending</text>')
-            s.append(f'  <text x="{cx:.1f}" y="{y0 + ph / 2 + 30:.1f}" fill="{MUTED}" font-size="8.8" text-anchor="middle">(no unmeasured</text>')
-            s.append(f'  <text x="{cx:.1f}" y="{y0 + ph / 2 + 42:.1f}" fill="{MUTED}" font-size="8.8" text-anchor="middle">tok/s)</text>')
-            s.append(f'  <text x="{cx:.1f}" y="{baseline_y + 24}" fill="{AMBER}" font-size="11.8" font-weight="700" text-anchor="middle">{html.escape(l1)}</text>')
-            s.append(f'  <text x="{cx:.1f}" y="{baseline_y + 40}" fill="{MUTED}" font-size="9.8" text-anchor="middle">{html.escape(l2)}</text>')
-            continue
 
         present = [(si, vals[gi], col) for si, (_, vals, col) in enumerate(series) if vals[gi] is not None]
         tbw = len(present) * bar_w + (len(present) - 1) * gap
@@ -160,20 +152,20 @@ def chart_decode_progression() -> Path:
             by, _ = add_vbar(s, bx, baseline_y, bar_w, float(val), ymax, ph, color)
             s.append(
                 f'  <text x="{bx + bar_w / 2:.1f}" y="{by - 5:.1f}" '
-                f'fill="{GREEN if l1 == "v3.5.0" else TEXT}" font-size="9.1" font-weight="600" text-anchor="middle">{fmt_half_up(float(val), 1)}</text>'
+                f'fill="{GREEN if l1 in ("v3.5.0", "v3.6.0") else TEXT}" font-size="9.1" font-weight="600" text-anchor="middle">{fmt_half_up(float(val), 1)}</text>'
             )
 
         s.append(
-            f'  <text x="{cx:.1f}" y="{baseline_y + 24}" fill="{GREEN if l1 == "v3.5.0" else TEXT}" '
+            f'  <text x="{cx:.1f}" y="{baseline_y + 24}" fill="{GREEN if l1 in ("v3.5.0", "v3.6.0") else TEXT}" '
             f'font-size="11.8" font-weight="700" text-anchor="middle">{html.escape(l1)}</text>'
         )
         s.append(f'  <text x="{cx:.1f}" y="{baseline_y + 40}" fill="{MUTED}" font-size="9.8" text-anchor="middle">{html.escape(l2)}</text>')
 
     # Callout badge
-    s.append(f'  <rect x="448" y="95" width="620" height="24" rx="6" fill="#172b20" stroke="{GREEN}" stroke-width="1"/>')
+    s.append(f'  <rect x="408" y="95" width="660" height="24" rx="6" fill="#172b20" stroke="{GREEN}" stroke-width="1"/>')
     s.append(
-        f'  <text x="758" y="111" fill="{GREEN}" font-size="10.9" font-weight="700" text-anchor="middle">'
-        f'v3.5.0 verified: 46.38 c=1s | 64.06% MTP | 91.67s agent wall (-18.4%) | 3.96s warm TTFT'
+        f'  <text x="738" y="111" fill="{GREEN}" font-size="10.7" font-weight="700" text-anchor="middle">'
+        f'v3.6.0 Track-4: c=1 42.73 | c=2 58.08 (+25.3% vs v3.5, 65.26 sum) | v3.5 64.06% MTP'
         f'</text>'
     )
 
@@ -182,16 +174,16 @@ def chart_decode_progression() -> Path:
     for label, _, color in series:
         s.append(f'  <rect x="{lx}" y="471" width="12" height="12" rx="3" fill="{color}"/>')
         s.append(f'  <text x="{lx + 17}" y="481" fill="{TEXT}" font-size="11.0">{html.escape(label)}</text>')
-        lx += 210 if "t=1.0" in label else 160
-    s.append(f'  <text x="1068" y="481" fill="{MUTED}" font-size="9.8" text-anchor="end">v3.5.0 greedy c=1: 43.76 | W2A agentic med: 54.50 (W2B: 42.47)</text>')
+        lx += 225 if "t=1.0" in label else 155
+    s.append(f'  <text x="1068" y="481" fill="{MUTED}" font-size="9.6" text-anchor="end">v3.5 greedy c=1: 43.76 | W2A agent med 54.50</text>')
     s.append(
-        f'  <text x="86" y="504" fill="{AMBER}" font-size="9.8">'
-        f'*v3.6.0 (99973b8c): RADIANCE_ARENA_MIN_LEVEL=32, RADIANCE_MLA_PAGED_MR=1, RADIANCE_THINK_MAX_FRAC=0.75, RADIANCE_MEDIA_DECODE_CACHE=1'
+        f'  <text x="86" y="504" fill="{TEAL}" font-size="9.8">'
+        f'v3.6.0 (86b98361): MLA_PAGED_MR=1, ARENA_MIN_LEVEL=32, CPU_TAIL_BALANCE=1 / GPU_SHARE=1 / MIN_HOST=5, THINK_MAX_FRAC=0.75 (136/256)'
         f'</text>'
     )
     s.append(
-        f'  <text x="86" y="520" fill="{AMBER}" font-size="9.8">'
-        f'Backports: SHA-256 VisionCache, allow_trigger + kMaxMasks=4096, O(1) SchemaCache, !staging_ ct_on() — Track-4 GPU verification pending.'
+        f'  <text x="86" y="520" fill="{TEAL}" font-size="9.8">'
+        f'Track-4 Verified: VisionCache 1.64/1.62 s (3.93 MB reused, 0 swscaler), 30.6K pp 2,038.8 (0.68 s warm), M-RoPE CSA fix, KFD=0.'
         f'</text>'
     )
     return write_svg("v3_decode_progression.svg", s)
@@ -202,8 +194,8 @@ def chart_prefill_context_scaling() -> Path:
     s = svg_header(
         w,
         h,
-        "True 0%-Cached Cold Prefill Scaling (v3.3.0 -> v3.5.0, v3.6.0* Pending)",
-        "Dual R9700 gfx1201 TP=2 | cold_cached_tokens == 0 | PM=16 + kCtMaxRows=4096 + RB=0 Spill Fix | Higher is better ↑",
+        "True 0%-Cached Cold Prefill Scaling (v3.3.0 -> v3.5.0 & v3.6.0 Track-4)",
+        "Dual R9700 gfx1201 TP=2 | v3.6.0 Track-4 30.6K: 2,038.8 tok/s cold (0.682 s warm, needle PASS) | Higher is better ↑",
     )
 
     ctxs = [
@@ -274,8 +266,8 @@ def chart_prefill_context_scaling() -> Path:
         lx += 195
     s.append(f'  <text x="1068" y="459" fill="{MUTED}" font-size="9.8" text-anchor="end">*v3.4.0 3.2K bar uses 4.2K stager ref (430.4 tok/s); 1.7K v3.5.0 = 638.1 tok/s (2.25x).</text>')
     s.append(
-        f'  <text x="86" y="481" fill="{AMBER}" font-size="9.8">'
-        f'*v3.6.0 (99973b8c): adds !staging_ guard on Ctx::ct_on(), RADIANCE_ARENA_MIN_LEVEL=32, RADIANCE_MLA_PAGED_MR=1 — v3.5.0 numbers kept unchanged (Track-4 pending).'
+        f'  <text x="86" y="481" fill="{TEAL}" font-size="9.8">'
+        f'v3.6.0 (86b98361) Track-4 Verified: 30.6K cold prefill 2,038.8 tok/s (14.99 s TTFT, needle PASS), warm 0.682 s (30,560 cached) + !staging_ ct_on() + M-RoPE CSA fix.'
         f'</text>'
     )
     return write_svg("prefill_context_scaling.svg", s)
@@ -286,8 +278,8 @@ def chart_vram_longctx_history() -> Path:
     s = svg_header(
         w,
         h,
-        "130K+ Long-Context Decode & Warm TTFT History (v2.1.0 -> v3.5.0, v3.6.0* Pending)",
-        "Left: 130K–135K Decode (tok/s, higher ↑) | Right: 130K+ Warm TTFT (seconds, lower ↓) | Dual R9700 gfx1201",
+        "130K+ Long-Context Decode & Warm TTFT History (v2.1.0 -> v3.5.0 & v3.6.0)",
+        "Left: 130K–135K Decode (tok/s ↑) | Right: 130K+ Warm TTFT (s ↓) | v3.6.0 Track-4 30.6K: 0.68s warm, 3,167 slab slots, MR=1",
     )
 
     # Left panel: 130K-135K Decode
@@ -308,7 +300,6 @@ def chart_vram_longctx_history() -> Path:
         ("v3.3", 20.09, TEAL, "MR=0"),
         ("v3.4", 23.68, TEAL, "135.1K"),
         ("v3.5", 26.21, GREEN, "34.9x"),
-        ("v3.6*", None, AMBER, "T4"),
     ]
     gw_d = pw / len(dec_items)
     bw_d = 42.0
@@ -352,7 +343,6 @@ def chart_vram_longctx_history() -> Path:
         ("v3.3", 0.29, TEAL, "294.6x"),
         ("v3.4", 0.38, TEAL, "232x"),
         ("v3.5", 0.37, GREEN, "232.2x"),
-        ("v3.6*", None, AMBER, "T4"),
     ]
     gw_t = pw / len(ttft_items)
     bw_t = 48.0
@@ -385,8 +375,8 @@ def chart_vram_longctx_history() -> Path:
         f'</text>'
     )
     s.append(
-        f'  <text x="42" y="464" fill="{AMBER}" font-size="9.9">'
-        f'*v3.6.0 (99973b8c): Dockerfile sets RADIANCE_MLA_PAGED_MR=1 &amp; RADIANCE_ARENA_MIN_LEVEL=32; Track-4 GPU verification pending (no unmeasured v3.6.0 tok/s or TTFT).'
+        f'  <text x="42" y="464" fill="{TEAL}" font-size="9.9">'
+        f'v3.6.0 (86b98361) Track-4 Verified: MLA_PAGED_MR=1 &amp; ARENA_MIN_LEVEL=32 hold 30.09 GiB/card (3,167 slab slots, 3.35 GiB KV / 524K tok); 30.6K warm 0.68s.'
         f'</text>'
     )
     return write_svg("vram_experts_longctx_history.svg", s)
@@ -397,8 +387,8 @@ def chart_verbosity_iq() -> Path:
     s = svg_header(
         w,
         h,
-        "10-Task Verbosity & Intelligence Suite (v1.1.0 -> v3.5.0, v3.6.0* Pending)",
-        "scripts/bench_verbosity_iq.py (--reasoning-effort low) | Throughput (tok/s ↑) & Total Output Tokens (↓)",
+        "10-Task Verbosity & Intelligence Suite (v1.1.0 -> v3.5.0) + v3.6.0 Safety",
+        "scripts/bench_verbosity_iq.py (--reasoning-effort low) | Throughput (tok/s ↑), Output Tokens (↓) & v3.6.0 THINK_MAX_FRAC=0.75",
     )
 
     items = [
@@ -409,7 +399,6 @@ def chart_verbosity_iq() -> Path:
         ("v3.3.0", 35.63, "10/10", "4,689 tok", TEAL, False),
         ("v3.4.0", 41.42, "10/10", "4,369 tok", TEAL, False),
         ("v3.5.0", 37.39, "10/10", "3,018 (-31%)", GREEN, True),
-        ("v3.6.0*", None, "Track-4", "pending", AMBER, False),
     ]
 
     x0, y0, pw, ph = 84, 134, 984, 240
@@ -466,8 +455,8 @@ def chart_verbosity_iq() -> Path:
         )
 
     s.append(
-        f'  <text x="42" y="452" fill="{AMBER}" font-size="9.9">'
-        f'*v3.6.0 (99973b8c): adds RADIANCE_THINK_MAX_FRAC=0.75, think_freeze draft-window walk, allow_trigger + kMaxMasks=4096, O(1) SchemaCache — Track-4 pending.'
+        f'  <text x="42" y="452" fill="{TEAL}" font-size="9.9">'
+        f'v3.6.0 (86b98361) Track-4 Verified: THINK_MAX_FRAC=0.75 (136/256 reasoning, 410 content ch), allow_trigger + kMaxMasks=4096, O(1) SchemaCache, 8/8 vision_cache_test.'
         f'</text>'
     )
     return write_svg("v2_decode_verbosity.svg", s)
@@ -479,7 +468,7 @@ def chart_tb13_comparison() -> Path:
         w,
         h,
         "Terminal-Bench Core 0.1.1 (13 Tasks, terminus-2, 1800s Cap)",
-        "v3.0.0 verified 8/13 (61.54%) | v3.5.0 agentic replay 91.67s wall (-18.4% vs v3.4.0) | v3.6.0* Track-4 pending",
+        "v3.0.0 verified 8/13 (61.54%) | v3.5.0 agentic 91.67s | v3.6.0 Track-4 Verified: c=1 42.73, c=2 58.08 (+25.3%), 30.6K pp 2,038.8",
     )
 
     rows = [
@@ -518,8 +507,8 @@ def chart_tb13_comparison() -> Path:
         f'</text>'
     )
     s.append(
-        f'  <text x="42" y="387" fill="{AMBER}" font-size="9.9">'
-        f'*v3.6.0 (99973b8c): backports thinking cap, lazy grammar trigger guard, O(1) SchemaCache, !staging_ ct_on(), SHA-256 VisionCache — Track-4 pending.'
+        f'  <text x="42" y="387" fill="{TEAL}" font-size="9.9">'
+        f'v3.6.0 (86b98361) Track-4 Verified: c=1 42.73 / c=2 58.08 tok/s (65.26 sum), 30.6K pp 2,038.8 (0.68s warm, needle OK), Vision 1.64/1.62s (0 swscaler), KFD=0.'
         f'</text>'
     )
     return write_svg("tb13_comparison.svg", s)

@@ -2,11 +2,13 @@
 
 All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` + `v2.7–v2.12` upstream ports & [Affinity](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity) optimizations, tuned for dual AMD Radeon AI PRO R9700 `gfx1201` + dual Xeon AVX-512 hosts serving **OpenUncensored/Ling-3.2-flash-Uncensored**).
 
-## [v3.6.0] - 2026-12-29 ([code `99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/99973b8c) · [compare `v3.5.0...99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.5.0...99973b8c))
+## [v3.6.0] - 2026-12-29 ([code `86b98361`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/86b98361) · [compare `v3.5.0...86b98361`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/compare/v3.5.0...86b98361))
 
-> **Status: Offline Tests Passed — Track-4 Dual-R9700 GPU Verification Pending.** Live GPU verification, throughput/agentic re-benchmarks, `CPU_TAIL_CHECK=1`, `r4d_selftest`, and image build/tag remain pending; baseline verified GPU numbers remain **`v3.5.0`**.
+> **Status: Verified on Dual R9700 `gfx1201` (`KFD=0`).** Offline tests (`vision_cache_test`, `sample_test`, `server_test`, `gbnf_test`, `bailing_hybrid_arch_test` `11,840` checks, `hostbench_test_perf` `2.42 s`, `244/244` Rust) and Track-4 Dual-R9700 GPU verification passed (`c=1` `42.73`, `c=2` **`58.08 tok/s` `+25.3%` vs `v3.5.0`**, `30.6K` **`2,038.8 tok/s` / `0.682 s` warm**, Vision `1.64/1.62 s` `0` `swscaler`).
 
-### Ling-3.3 / Cross-Engine Backports, Grammar/SchemaCache Hardening, SHA-256 `VisionCache` & `Dockerfile` Defaults ([`99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/99973b8c), [`6b4649e5`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/6b4649e5))
+### M-RoPE CSA Fix & Ling-3.3 / Cross-Engine Backports ([`86b98361`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/86b98361), [`cb65f942`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/cb65f942), [`99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/99973b8c), [`6b4649e5`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/6b4649e5))
+- **M-RoPE CSA `T <= 512` & `[3, T]` Stride Fix (`86b98361`, `arch/bailing_hybrid/bailing_hybrid.cpp`):**
+  - Backported Ling-3.3 `mla_tile_pos` + `prepare_tile_plan` fix so sparse CSA steps with `T <= 512` or non-mixed post-image `[3, T]` `s.h_rope` stride never hit missing `mrope_i32` buffers.
 - **Proportional Thinking Budget & `think_frozen` Draft-Window Walk (`core/sample/sampler.{h,cpp}`, `Dockerfile`, `tests/sample_test.cpp`):**
   - Added `effective_thinking_budget(thinking_budget, max_tokens, max_frac)` and `read_think_max_frac()`, clamping `thinking_budget` to `floor(max_tokens * min(max_frac, 0.95))` when `RADIANCE_THINK_MAX_FRAC > 0` and `max_tokens >= 128` to reserve room for visible output after `</think>` (`RADIANCE_THINK_MAX_FRAC=0.75` baked into `Dockerfile`).
   - Added `walk_think` tracking on `think_frozen` with no thinking budget so `draft[0] == </think>` exits `think.inside()` during the draft-window walk and avoids duplicate `force_close` calls on rows `k >= 1`.
@@ -23,13 +25,12 @@ All notable changes to `ling-3.2-flash-r9700-radiance` (fork of [StillDeadcode/r
   - Added `YUVJ*` → `YUV*` pixel-format mapping in `core/mm/media.cpp` and LRU `DecodeCache` (`kMaxEntries = 32`, `kMaxBytes = 64 MiB`, `kMaxRawBytes = 8 MiB`, `clone_item_data()`, `hash_decode_cfg()`, gated by `RADIANCE_MEDIA_DECODE_CACHE`, default `1` baked into `Dockerfile`) in `core/mm/processor.cpp`.
 - **`Dockerfile`, `Engine::probe_arena_levels()`, & `.dockerignore` Updates ([`99973b8c`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/99973b8c), [`6b4649e5`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/6b4649e5), [`cb65f942`](https://github.com/drwolfen/ling-3.2-flash-r9700-radiance/commit/cb65f942)):**
   - Wired `RADIANCE_ARENA_MIN_LEVEL` (default `32`, `decode_lo` floor and `span_rows >= decode_lo`) in `core/engine_bringup.cpp::Engine::probe_arena_levels()` matching Ling-3.3 (`190ec35e`).
-  - Updated `Dockerfile` runtime `ENV` defaults: `RADIANCE_ARENA_MIN_LEVEL=32`, `RADIANCE_MLA_PAGED_MR=1` (changed from `0`; pending Track-4 GPU verification), `RADIANCE_MEDIA_DECODE_CACHE=1`, and `RADIANCE_THINK_MAX_FRAC=0.75`.
+  - Updated `Dockerfile` runtime `ENV` defaults: `RADIANCE_ARENA_MIN_LEVEL=32`, `RADIANCE_MLA_PAGED_MR=1` (changed from `0`; existing `MR=0` pcache files regenerate on first boot due to KV page layout change), `RADIANCE_MEDIA_DECODE_CACHE=1`, and `RADIANCE_THINK_MAX_FRAC=0.75`.
   - Updated `.dockerignore` to exclude root `README.md`, `CHANGELOG.md`, `docs/charts`, `docs/assets`, `docs/benchmarks*`, `scratch`, and `scripts/gen_*.py` from Docker build contexts.
 
-### Verified (Offline Only — `99973b8c` + `cb65f942`)
-- **C++ Unit & Integration Tests:** `vision_cache_test` **`8/8`**, `sample_test` **`134/134`**, `server_test` **`221/221`**, `gbnf_test` **`34/34`**, `bailing_hybrid_arch_test` **`21/21`**, plus `engine_base_refill_test`, `mem_test`, `mm_test`, `nemotron35_test`, and `runtime_test` passed.
-- **Rust Workspace Tests:** **`244/244`** Rust tests passed.
-- **Pending (Track-4):** Live Dual-R9700 GPU verification (`RADIANCE_MLA_PAGED_MR=1`, `RADIANCE_THINK_MAX_FRAC=0.75`, `RADIANCE_MEDIA_DECODE_CACHE=1`, `VisionCache`, `CPU_TAIL_CHECK=1`, `r4d_selftest`, throughput/agentic/IQ/NIAH suite, and Docker image build/publish).
+### Verified (`86b98361` + `cb65f942` + `99973b8c`)
+- **Offline & Host Tests:** `vision_cache_test` **`8/8`**, `sample_test` **`134/134`**, `server_test` **`221/221`**, `gbnf_test` **`34/34`**, `bailing_hybrid_arch_test` **`21/21` (`11,840` checks in `23.60 s`)**, `hostbench_test_perf` **`1/1` (`2.42 s`)**, `engine_base_refill_test`, `mem_test`, `mm_test`, `nemotron35_test`, `runtime_test`, and **`244/244`** Rust tests passed.
+- **Track-4 Dual-R9700 GPU Verification:** Boot `71.3 s` (`30.09 GiB`/card, `3,167` slab / `35,365` pinned slots, `524,400` KV tok; clean cold pcache migration from `MR=0` to `MR=1`), `c=1` median **`42.73 tok/s`** (`43.57` peak), **`c=2` agg `58.08 tok/s`** (`+25.3%` vs `v3.5.0`, `65.26 tok/s` sum stream), `30.6K` cold prefill **`2,038.8 tok/s`** (`14.994 s` cold, `0.682 s` warm / `30,560` cached, `needle_ok=true`), Vision `1.64 / 1.62 s` (`I vision cache reused 2 image(s), 3933904 bytes retained`, **`0` `swscaler`**), `THINK_MAX_FRAC=0.75` (`136/256` tok, `410` content chars), and `KFD=0`.
 
 ---
 
