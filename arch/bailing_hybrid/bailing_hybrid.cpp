@@ -140,11 +140,14 @@ struct TilePlan {
     MlaEntry mla[kMaxEntries]{};
 };
 
-/* Slices Rotary positions for a tiled MLA pass [r0, r0+sub). When M-RoPE carries mixed [3, T]
- * components, packs the 3 strips into the step's scratch buffer [3, kScratchRows]. */
+/* Slices Rotary positions for a tiled MLA pass [r0, r0+sub). When M-RoPE supplies [3, T]
+ * components (whether mixed or text-shifted), fast-path the full un-tiled slice or pack the 3
+ * strips into the step's scratch buffer [3, kScratchRows]. */
 static RadOperand mla_tile_pos(RadCtx* c, const Geom& g, const RadBatch* batch,
                                int64_t T, int64_t r0, int64_t sub, const TilePlan* tp) {
-    if (g.rope_mc && batch->rope_pos && batch->rope_mixed) {
+    if (g.rope_mc && batch->rope_pos) {
+        if (r0 == 0 && sub == T)
+            return praw2(batch->rope_pos, RAD_I32, 3, sub);
         if (!tp || !tp->mrope_dev) {
             rad_step_fail(c, "bailing_hybrid MLA tiled prefill missing mrope_i32 buffer");
             return RAD_NONE;
@@ -1914,6 +1917,7 @@ static void dump(RadCtx* c, const RadBatch* batch, rad_buf x, int64_t E, int lay
 static bool prepare_tile_plan(RadCtx* c, Model& m, const RadBatch* batch, bool need_kda,
                               TilePlan* tp) {
     *tp = TilePlan{};
+    tp->mrope_dev = m.b_mrope_i32 ? static_cast<int32_t*>(rad_buf_ptr(c, m.b_mrope_i32)) : nullptr;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     if (T <= LingMla::kScratchRows) return true;
     if (!m.b_tile_i32) {
